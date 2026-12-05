@@ -32,7 +32,7 @@ Block origins are in 8 × 8 luma units. A prediction block smaller than 8 × 8 u
 
 Block size codes 0 through 12 denote 4×4, 4×8, 8×4, 8×8, 8×16, 16×8, 16×16, 16×32, 32×16, 32×32, 32×64, 64×32, and 64×64. Modes 0 through 9 are DC, V, H, D45, D135, D117, D153, D207, D63, and TM. Modes 10 through 13 are NEAREST, NEAR, ZERO, and NEW. Filter codes 0 through 3 are regular, smooth, sharp, and bilinear. References −1, 0, 1, 2, and 3 denote absent, intra, LAST, GOLDEN, and ALTREF. Map inter references to decoder slots through the frame record. The motion vector units are eighth luma pixels. Use `P` for subblock prediction, since a sub-8×8 `B` carries the mode and motion vectors of its bottom-right subblock. Inactive motion entries, intra filter entries, and inter chroma mode entries are zero. The show-existing slot is −1 for coded pictures. A show-existing record has base Q and inter reference slots set to −1, with delta and tile fields set to zero.
 
-Normative source. [VP9 Bitstream and Decoding Process Specification v0.7](https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.7-20170222-draft.pdf)
+Normative source. [VP9 Bitstream and Decoding Process Specification v0.7](https://www.webmproject.org/vp9/#draft-vp9-bitstream-and-decoding-process-specification)
 
 ### H.264
 

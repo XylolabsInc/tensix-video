@@ -60,21 +60,28 @@ typedef struct {
     int high_precision, filter, tx_mode, q, refresh_mask;
 } Frame;
 
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+static void recon_header(Frame *f, int existing);
+static void recon_tile(Frame *f, unsigned ordinal, int top, int bottom, int finish);
+static void recon_superblock(Frame *f, int finish);
+static void recon_block(Frame *f, const Vp9Mi *b, int y, int x, int coded_skip, int quant);
+#endif
+
 static int min_int(int a, int b) { return a < b ? a : b; }
 static int max_int(int a, int b) { return a > b ? a : b; }
 static int clip(int x, int lo, int hi) { return min_int(max_int(x, lo), hi); }
 
 static void zero_bytes(void *dst, size_t len)
 {
-    volatile uint8_t *out = dst;
+    volatile uint8_t *out = (uint8_t *)dst;
     while (len--)
         *out++ = 0;
 }
 
 static void copy_bytes(void *dst, const void *src, size_t len)
 {
-    volatile uint8_t *out = dst;
-    const uint8_t *in = src;
+    volatile uint8_t *out = (uint8_t *)dst;
+    const uint8_t *in = (const uint8_t *)src;
     while (len--)
         *out++ = *in++;
 }
@@ -175,7 +182,7 @@ static int tree(Frame *f, const int8_t *nodes, const uint8_t *p, int counted)
 static void defaults(Vp9Probs *p)
 {
 #define DEFAULT(member, table) copy_bytes(&p->member, default_##table, sizeof(p->member))
-    DEFAULT(coef, coef_probs);
+    copy_bytes(&p->coef, VIDEO_L1_TABLE(default_coef_probs), sizeof(p->coef));
     DEFAULT(part, partition_probs);
     DEFAULT(y, y_mode_probs);
     DEFAULT(uv, uv_mode_probs);
@@ -418,7 +425,7 @@ static int recenter(int v, int midpoint)
 
 static void update(Frame *f, void *dst, size_t n, int mv)
 {
-    uint8_t *p = dst;
+    uint8_t *p = (uint8_t *)dst;
     Reader *r = &f->bools;
     while (n--) {
         if (boolean(r, 252)) {
@@ -937,7 +944,7 @@ static void mode_info(Frame *f, Vp9Mi *b, int y, int x)
             if (f->intra) {
                 int am = sy ? b->mode[sx] : a ? a->mode[2 + sx] : 0;
                 int lm = sx ? b->mode[2 * sy] : l ? l->mode[2 * sy + 1] : 0;
-                mode = tree(f, intra_tree, kf_y_mode_probs[am][lm], 0);
+                mode = tree(f, intra_tree, VIDEO_L1_TABLE(kf_y_mode_probs)[am][lm], 0);
             } else {
                 mode = tree(f, intra_tree, p->y[size_group[b->size]], 1);
             }
@@ -961,12 +968,22 @@ static const uint8_t cat_probs[][14] = {
     {180,157,141,134,130},
     {254,254,254,252,249,243,230,196,177,153,140,133,130,129},
 };
-static const uint16_t *const scans[4][4] = {
-    {default_scan_4x4, row_scan_4x4, col_scan_4x4, default_scan_4x4},
-    {default_scan_8x8, row_scan_8x8, col_scan_8x8, default_scan_8x8},
-    {default_scan_16x16, row_scan_16x16, col_scan_16x16, default_scan_16x16},
-    {default_scan_32x32, default_scan_32x32, default_scan_32x32, default_scan_32x32},
-};
+static const uint16_t *coefficient_scan(int size, int type)
+{
+    static const uint16_t *const small[2][4] = {
+        {default_scan_4x4, row_scan_4x4, col_scan_4x4, default_scan_4x4},
+        {default_scan_8x8, row_scan_8x8, col_scan_8x8, default_scan_8x8},
+    };
+    if (size < 2)
+        return small[size][type];
+    if (size == 3)
+        return VIDEO_L1_TABLE(default_scan_32x32);
+    if (type == ADST_DCT)
+        return VIDEO_L1_TABLE(row_scan_16x16);
+    if (type == DCT_ADST)
+        return VIDEO_L1_TABLE(col_scan_16x16);
+    return VIDEO_L1_TABLE(default_scan_16x16);
+}
 
 static int token(Frame *f, const uint8_t *p)
 {
@@ -978,9 +995,9 @@ static int token(Frame *f, const uint8_t *p)
     int node = 4;
     do {
         int idx = (node >> 1) - 2;
-        unsigned prob = pareto_table[base][idx];
+        unsigned prob = VIDEO_L1_TABLE(pareto_table)[base][idx];
         if (!(p[2] & 1u))
-            prob = (prob + pareto_table[base + 1][idx]) >> 1;
+            prob = (prob + VIDEO_L1_TABLE(pareto_table)[base + 1][idx]) >> 1;
         node = token_tree[node + boolean(&f->bools, prob)];
     } while (node > 0);
     return -node;
@@ -1001,7 +1018,7 @@ static int transform(Frame *f, const Vp9Mi *b, int y, int x,
     int type = DCT_DCT;
     if (!plane && size != 3 && (size || (!f->lossless && !inter)))
         type = mode_transform[b->mode[b->size < B8X8 ? idx : 3]];
-    const uint16_t *scan = scans[size][type];
+    const uint16_t *scan = coefficient_scan(size, type);
     int span = 4 << size, step = 1 << size;
     int max_y = f->rows << !plane, max_x = f->cols << !plane;
     int left = 0, above = 0, ctx, eob = 1, i;
@@ -1088,6 +1105,9 @@ static void block(Frame *f, int y, int x, int size)
     if (f->bools.bad)
         return;
     int inter = b.ref[0] > INTRA;
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    int coded_skip = b.skip;
+#endif
     int any = residual(f, &b, y, x);
     if (inter && size >= B8X8 && !any)
         b.skip = 1;
@@ -1107,6 +1127,9 @@ static void block(Frame *f, int y, int x, int size)
             output(f, 'P', sub, sizeof(sub) / sizeof(sub[0]));
         }
     }
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    recon_block(f, &b, y, x, coded_skip, q);
+#endif
     for (int dy = 0; dy < mi_height(size) && y + dy < f->rows; ++dy)
         for (int dx = 0; dx < mi_width(size) && x + dx < f->cols; ++dx)
             copy_bytes(&s->grid[s->current][y + dy][x + dx], &b, sizeof(b));
@@ -1205,18 +1228,32 @@ static void tiles(Frame *f, const uint8_t *buf, uint32_t len)
             f->tile_left = tile_offset(tx, f->cols, f->tile_cols);
             f->tile_right = tile_offset(tx + 1, f->cols, f->tile_cols);
             int end = tile_offset(ty + 1, f->rows, f->tile_rows);
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+            recon_tile(f, (unsigned)(ty * cols + tx), tile_offset(ty, f->rows, f->tile_rows), end, 0);
+#endif
             for (int y = tile_offset(ty, f->rows, f->tile_rows);
                  y < end && !f->bools.bad && !s->status; y += 8) {
                 zero_bytes(s->part_left + y, 8);
                 zero_bytes(s->seg_left + y, 8);
                 for (int plane = 0; plane < 3; ++plane)
                     zero_bytes(s->nz_left[plane] + (y << !plane), 8u << !plane);
-                for (int x = f->tile_left; x < f->tile_right; x += 8)
+                for (int x = f->tile_left; x < f->tile_right; x += 8) {
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+                    recon_superblock(f, 0);
+#endif
                     partition(f, y, x, 3);
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+                    if (!f->bools.bad && !s->status)
+                        recon_superblock(f, 1);
+#endif
+                }
             }
             finish_bool(&f->bools);
             if (f->bools.bad || s->status)
                 return;
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+            recon_tile(f, 0, 0, 0, 1);
+#endif
             buf += size;
             len -= size;
         }
@@ -1287,6 +1324,9 @@ static int frame(Vp9State *s, const uint8_t *buf, uint32_t len, Vp9Emit emit, vo
                              (int32_t)ref->render_width,(int32_t)ref->render_height,
                              1,0,0,existing,-1,0,0,0,0,0,-1,-1,-1};
         output(&f, 'F', v, sizeof(v) / sizeof(v[0]));
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+        recon_header(&f, existing);
+#endif
         ++s->frame;
         return s->status;
     }
@@ -1305,6 +1345,9 @@ static int frame(Vp9State *s, const uint8_t *buf, uint32_t len, Vp9Emit emit, vo
                          1<<f.tile_cols,1<<f.tile_rows,f.ref_index[LAST],f.ref_index[GOLDEN],
                          f.ref_index[ALT]};
     output(&f, 'F', v, sizeof(v) / sizeof(v[0]));
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    recon_header(&f, -1);
+#endif
     for (int y = 0; y < f.rows; ++y)
         zero_bytes(s->grid[s->current][y], (size_t)f.cols * sizeof(Vp9Mi));
     tiles(&f, buf + r.byte + compressed, len - r.byte - compressed);

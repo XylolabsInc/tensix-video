@@ -5,8 +5,8 @@
 
 #include <stddef.h>
 
-#include "cavlc_tables.inc"
 #include "cabac_tables.inc"
+#include "cavlc_tables.inc"
 
 enum { P_SLICE, B_SLICE, I_SLICE };
 enum { INTRA_NXN, PCM = 25 };
@@ -16,6 +16,9 @@ typedef struct {
     const uint8_t *data;
     uint32_t size, next;
     unsigned byte, left, zeros;
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    int unescaped;
+#endif
     int bad;
 } Bits;
 
@@ -37,8 +40,22 @@ typedef struct {
     unsigned ref_count[2];
     int lists[2][H264_REF_LIST];
     uint32_t modification[2][H264_REF_LIST][2];
+    int16_t weight[2][H264_REF_LIST][3][2];
+    int denom[2], disable, alpha, beta;
     int type, direct_spatial, cabac_id, qp, last_delta;
 } Slice;
+
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+static H264Mb *recon_neighbor(const Slice *sl, unsigned addr);
+static void recon_slice(Slice *sl);
+static void recon_mb(Slice *sl, const H264Mb *mb);
+static void recon_pcm(Slice *sl, unsigned i, unsigned sample);
+static uint8_t *recon_syntax(void *opaque);
+static Slice *recon_slice_storage(void *opaque);
+static H264Picture *recon_gap_storage(void *opaque);
+static void recon_level(Slice *sl, int plane, int x, int y, int kind, int index, int level);
+static H264Colocated *colocated(Slice *sl, int slot, unsigned cell, int write);
+#endif
 
 typedef struct {
     uint8_t x, y, w, h, use, group;
@@ -51,15 +68,15 @@ static int abs_int(int v) { return v < 0 ? -v : v; }
 
 static void clear(void *dst, size_t size)
 {
-    volatile uint8_t *p = dst;
+    volatile uint8_t *p = (uint8_t *)dst;
     while (size--)
         *p++ = 0;
 }
 
 static void copy(void *dst, const void *src, size_t size)
 {
-    volatile uint8_t *out = dst;
-    const uint8_t *in = src;
+    volatile uint8_t *out = (uint8_t *)dst;
+    const uint8_t *in = (const uint8_t *)src;
     while (size--)
         *out++ = *in++;
 }
@@ -72,6 +89,10 @@ static unsigned rbsp_byte(Bits *b)
         return 0;
     }
     unsigned v = b->data[b->next++];
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    if (b->unescaped)
+        return v;
+#endif
     if (b->zeros == 2) {
         if (v == 3) {
             b->zeros = 0;
@@ -206,7 +227,7 @@ static void hrd(Bits *b)
 }
 
 /* ITU-T H.264 (06/2026), Annex E.1. */
-static void vui(Bits *b)
+static void vui(Bits *b, H264Sps *sps)
 {
     if (bit(b) && u(b, 8) == 255)
         u(b, 32);
@@ -237,8 +258,13 @@ static void vui(Bits *b)
     bit(b);
     if (bit(b)) {
         bit(b);
-        for (unsigned i = 0; i < 6; ++i)
+        for (unsigned i = 0; i < 4; ++i)
             ue(b);
+        sps->restriction = 1;
+        sps->reorder = (uint8_t)ue_max(b, 16);
+        sps->buffering = (uint8_t)ue_max(b, 16);
+        if (sps->reorder > sps->buffering)
+            b->bad = 1;
     }
 }
 
@@ -249,7 +275,8 @@ static int sps_nal(H264State *s, Bits *b)
     p.profile = (uint8_t)u(b, 8);
     if (p.profile != 66 && p.profile != 77 && p.profile != 100)
         return b->bad ? H264_INVALID : H264_UNSUPPORTED;
-    if (u(b, 8) & 3)
+    p.constraints = (uint8_t)u(b, 8);
+    if (p.constraints & 3)
         return H264_INVALID;
     p.level = (uint8_t)u(b, 8);
     unsigned id = ue_max(b, 31);
@@ -257,7 +284,8 @@ static int sps_nal(H264State *s, Bits *b)
         if (ue(b) != 1 || ue(b) != 0 || ue(b) != 0)
             return b->bad ? H264_INVALID : H264_UNSUPPORTED;
         p.transform_bypass = (uint8_t)bit(b);
-        if (bit(b))
+        p.matrix_present = (uint8_t)bit(b);
+        if (p.matrix_present)
             for (unsigned i = 0; i < 8; ++i)
                 if (bit(b))
                     scaling_list(b, &p.scaling[i], i < 6 ? 16 : 64);
@@ -301,11 +329,12 @@ static int sps_nal(H264State *s, Bits *b)
         unsigned bot = ue_max(b, p.display_height / 2);
         if ((l + r) * 2 >= p.display_width || (t + bot) * 2 >= p.display_height)
             return H264_INVALID;
+        p.crop[0] = l; p.crop[1] = r; p.crop[2] = t; p.crop[3] = bot;
         p.display_width -= 2 * (l + r);
         p.display_height -= 2 * (t + bot);
     }
     if (bit(b))
-        vui(b);
+        vui(b, &p);
     trailing(b);
     if (b->bad)
         return H264_INVALID;
@@ -328,8 +357,8 @@ static int pps_nal(H264State *s, Bits *b)
     p.bottom_poc = (uint8_t)bit(b);
     if (ue(b))
         return H264_UNSUPPORTED;
-    p.l0 = (uint8_t)(ue_max(b, 15) + 1);
-    p.l1 = (uint8_t)(ue_max(b, 15) + 1);
+    p.l0 = (uint8_t)(ue_max(b, 31) + 1);
+    p.l1 = (uint8_t)(ue_max(b, 31) + 1);
     p.weighted = (uint8_t)bit(b);
     p.bipred = (uint8_t)u(b, 2);
     if (p.bipred > 2)
@@ -342,7 +371,8 @@ static int pps_nal(H264State *s, Bits *b)
     p.redundant = (uint8_t)bit(b);
     if (more_rbsp(b)) {
         p.tx8 = (uint8_t)bit(b);
-        if (bit(b))
+        p.matrix_present = (uint8_t)bit(b);
+        if (p.matrix_present)
             for (unsigned i = 0; i < 6u + 2u * p.tx8; ++i)
                 if (bit(b))
                     scaling_list(b, &p.scaling[i], i < 6 ? 16 : 64);
@@ -380,19 +410,18 @@ static void list_modifications(Slice *sl)
 static void weight_table(Slice *sl)
 {
     Bits *b = &sl->bits;
-    ue_max(b, 7);
-    ue_max(b, 7);
+    sl->denom[0] = (int)ue_max(b, 7);
+    sl->denom[1] = (int)ue_max(b, 7);
     for (int list = 0; list < (sl->type == B_SLICE ? 2 : 1); ++list)
         for (unsigned i = 0; i < sl->ref_count[list]; ++i) {
-            if (bit(b)) {
-                se_range(b, -128, 127);
-                se_range(b, -128, 127);
-            }
-            if (bit(b))
-                for (int c = 0; c < 2; ++c) {
-                    se_range(b, -128, 127);
-                    se_range(b, -128, 127);
-                }
+            for (int c = 0; c < 3; ++c)
+                sl->weight[list][i][c][0] = (int16_t)(1 << sl->denom[c != 0]);
+            for (int group = 0; group < 2; ++group)
+                if (bit(b))
+                    for (int c = group; c < (group ? 3 : 1); ++c) {
+                        sl->weight[list][i][c][0] = (int16_t)se_range(b, -128, 127);
+                        sl->weight[list][i][c][1] = (int16_t)se_range(b, -128, 127);
+                    }
         }
 }
 
@@ -401,7 +430,7 @@ static void marking(Slice *sl)
     H264Picture *p = &sl->pic;
     Bits *b = &sl->bits;
     if (p->idr) {
-        bit(b);
+        p->discard_prior = bit(b);
         p->long_term = bit(b);
         return;
     }
@@ -450,6 +479,7 @@ static int slice_header(Slice *sl, unsigned nal, unsigned ref, unsigned *redunda
     const H264Pps *pps = sl->pps;
     p->number = (int32_t)u(b, sps->log_frame_num);
     p->idr = nal == 5;
+    p->priority = ref;
     p->ref = ref != 0;
     if (p->idr) {
         if (p->number || !ref || sl->type != I_SLICE)
@@ -473,9 +503,9 @@ static int slice_header(Slice *sl, unsigned nal, unsigned ref, unsigned *redunda
         sl->ref_count[0] = pps->l0;
         sl->ref_count[1] = sl->type == B_SLICE ? pps->l1 : 0;
         if (bit(b)) {
-            sl->ref_count[0] = ue_max(b, 15) + 1;
+            sl->ref_count[0] = ue_max(b, 31) + 1;
             if (sl->type == B_SLICE)
-                sl->ref_count[1] = ue_max(b, 15) + 1;
+                sl->ref_count[1] = ue_max(b, 31) + 1;
         }
         list_modifications(sl);
     }
@@ -487,9 +517,10 @@ static int slice_header(Slice *sl, unsigned nal, unsigned ref, unsigned *redunda
     sl->qp = pps->init_qp + se_range(b, -51, 51);
     if (sl->qp < 0 || sl->qp > 51)
         return H264_INVALID;
-    if (pps->deblock && ue_max(b, 2) != 1) {
-        se_range(b, -6, 6);
-        se_range(b, -6, 6);
+    sl->disable = pps->deblock ? (int)ue_max(b, 2) : 0;
+    if (pps->deblock && sl->disable != 1) {
+        sl->alpha = 2 * se_range(b, -6, 6);
+        sl->beta = 2 * se_range(b, -6, 6);
     }
     return b->bad ? H264_INVALID : H264_OK;
 }
@@ -630,18 +661,23 @@ static int start_picture(Slice *sl)
             if (status || slot < 0)
                 return H264_REFERENCE;
             H264Reference *r = &s->dpb[slot];
-            H264Picture gap;
-            clear(&gap, sizeof(gap));
-            gap.number = n;
-            gap.ref = 1;
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+            H264Picture *gap = recon_gap_storage(sl->opaque);
+#else
+            H264Picture local_gap;
+            H264Picture *gap = &local_gap;
+#endif
+            clear(gap, sizeof(*gap));
+            gap->number = n;
+            gap->ref = 1;
             if (sps->poc_type) {
-                status = picture_order(s, sps, &gap);
+                status = picture_order(s, sps, gap);
                 if (status)
                     return status;
-                s->prev_offset = gap.frame_offset;
+                s->prev_offset = gap->frame_offset;
                 s->prev_num = n;
             }
-            r->poc = sps->poc_type ? gap.poc : INT32_MIN;
+            r->poc = sps->poc_type ? gap->poc : INT32_MIN;
             r->used = r->missing = 1;
             r->long_index = -1;
             r->number = n;
@@ -847,7 +883,11 @@ static H264Mb *neighbor(Slice *sl, int x, int y, int span, int *cell)
     if (addr > sl->addr || addr < sl->first)
         return 0;
     *cell = span * y + x;
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    return recon_neighbor(sl, addr);
+#else
     return &sl->s->mb[addr];
+#endif
 }
 
 /* ITU-T H.264, clauses 9.3.1 and 9.3.3.2. */
@@ -867,7 +907,7 @@ static void start_arithmetic(Slice *sl)
 static void init_arithmetic(Slice *sl)
 {
     for (int i = 0; i < 460; ++i) {
-        const int8_t *mn = cabac_init[i] + 2 * sl->cabac_id;
+        const int8_t *mn = VIDEO_L1_TABLE(cabac_init)[i] + 2 * sl->cabac_id;
         int pre = clip(floor_shift(mn[0] * sl->qp, 4) + mn[1], 1, 126);
         sl->cabac.state[i] = (uint8_t)(pre < 64 ? 2 * (63 - pre) : 2 * (pre - 64) + 1);
     }
@@ -1246,7 +1286,11 @@ static int direct_mv(Slice *sl, Part p, H264Cell *cell)
     int idx = 4 * p.y + p.x;
     if (sl->sps->direct8)
         idx = 12 * (p.group >> 1) + 3 * (p.group & 1);
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    const H264Colocated *col = colocated(sl, sl->lists[1][0], (unsigned)idx, 0);
+#else
     const H264Colocated *col = &colpic->block[sl->addr][idx];
+#endif
     if (sl->direct_spatial) {
         Part whole = {0,0,4,4,DIRECT,0};
         const H264Cell *n[3];
@@ -1466,7 +1510,7 @@ static int cavlc_residual(Slice *sl, int plane, int x, int y, int cat,
     int max = cat == 3 ? 4 : cat == 1 || cat == 4 ? 15 : 16;
     int nc = nonzero_context(sl, plane, x, y);
     int table = cat == 3 ? 4 : (nc >= 2) + (nc >= 4) + (nc >= 8);
-    unsigned token = lookup_vlc(b, coeff_token[table], 4, 68);
+    unsigned token = lookup_vlc(b, VIDEO_L1_TABLE(coeff_token)[table], 4, 68);
     int count = (int)(token >> 2), trailing_ones = (int)(token & 3);
     if (count > max) {
         b->bad = 1;
@@ -1503,7 +1547,7 @@ static int cavlc_residual(Slice *sl, int plane, int x, int y, int cat,
         if (cat == 3)
             zeros = (int)lookup_vlc(b, chroma_zeros[count - 1], 1, 4);
         else
-            zeros = (int)lookup_vlc(b, total_zeros[count - 1], 2, 16);
+            zeros = (int)lookup_vlc(b, VIDEO_L1_TABLE(total_zeros)[count - 1], 2, 16);
     }
     if (zeros > max - count) {
         b->bad = 1;
@@ -1606,6 +1650,9 @@ static void emit_coefficients(Slice *sl, int plane, int x, int y, int kind,
         if (!levels[j])
             continue;
         int index = start + j * step;
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+        recon_level(sl, plane, x, y, kind, index, levels[j]);
+#endif
         int pos = kind == 3 ? scan8[index] : kind == 0 && plane ? index : scan4[index];
         const int32_t v[] = {(int32_t)sl->s->frame,ny,nx,plane,4*y,4*x,kind,pos,levels[j]};
         output(sl, 'C', v, sizeof(v) / sizeof(v[0]));
@@ -1664,8 +1711,14 @@ static void pcm_samples(Slice *sl, H264Mb *m)
     while (sl->bits.left)
         if (bit(&sl->bits))
             sl->bits.bad = 1;
-    for (unsigned i = 0; i < 384 && !sl->bits.bad; ++i)
-        (void)u(&sl->bits, 8);
+    for (unsigned i = 0; i < 384 && !sl->bits.bad; ++i) {
+        unsigned sample = u(&sl->bits, 8);
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+        recon_pcm(sl, i, sample);
+#else
+        (void)sample;
+#endif
+    }
     if (sl->pps->cabac)
         start_arithmetic(sl);
     m->pcm = 1;
@@ -1686,7 +1739,11 @@ static int emit_mb(Slice *sl, const H264Mb *mb)
         const H264Cell *c = &mb->cell[i];
         int list = c->ref[0] >= 0 ? 0 : 1;
         int ref = c->ref[list];
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+        H264Colocated *col = colocated(sl, (int)s->slot, (unsigned)i, 1);
+#else
         H264Colocated *col = &s->dpb[s->slot].block[sl->addr][i];
+#endif
         col->identity = 0;
         col->mv = (H264Vector){0,0};
         if (ref >= 0) {
@@ -1700,13 +1757,20 @@ static int emit_mb(Slice *sl, const H264Mb *mb)
             c->ref[0],c->mv[0].x,c->mv[0].y,c->ref[1],c->mv[1].x,c->mv[1].y};
         output(sl, 'P', p, sizeof(p) / sizeof(p[0]));
     }
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    recon_mb(sl, mb);
+#endif
     return s->status;
 }
 
 static int macroblock(Slice *sl, int skipped)
 {
     int i;
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    H264Mb *m = recon_neighbor(sl, sl->addr);
+#else
     H264Mb *m = &sl->s->mb[sl->addr];
+#endif
     const H264Mb *a = neighbor(sl, -1, 0, 4, &i), *b = neighbor(sl, 0, -1, 4, &i);
     clear(m, sizeof(*m));
     for (i = 0; i < 16; ++i)
@@ -1818,37 +1882,47 @@ static int same_picture(const H264Picture *a, const H264Picture *b)
 static int slice_nal(H264State *s, const Bits *bits, unsigned type,
                      unsigned ref, H264Emit emit, void *opaque)
 {
-    Slice sl;
-    clear(&sl, sizeof(sl));
-    sl.s = s;
-    sl.emit = emit;
-    sl.opaque = opaque;
-    sl.bits = *bits;
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    Slice *sl = recon_slice_storage(opaque);
+#else
+    Slice local_slice;
+    Slice *sl = &local_slice;
+#endif
+    clear(sl, sizeof(*sl));
+    sl->s = s;
+    sl->emit = emit;
+    sl->opaque = opaque;
+    sl->bits = *bits;
     unsigned redundant = 0;
-    int status = slice_header(&sl, type, ref, &redundant);
+    int status = slice_header(sl, type, ref, &redundant);
     if (status || redundant)
         return status;
-    if (sl.first >= sl.sps->width * sl.sps->height)
+    if (sl->first >= sl->sps->width * sl->sps->height)
         return H264_INVALID;
-    if (!sl.first) {
+    if (!sl->first) {
         if (s->active)
             return H264_UNSUPPORTED;
-        status = start_picture(&sl);
+        status = start_picture(sl);
         if (status)
             return status;
     } else {
-        if (!s->active || sl.first != s->next_mb || !same_picture(&sl.pic, &s->pic))
+        if (!s->active || sl->first != s->next_mb || !same_picture(&sl->pic, &s->pic))
             return H264_UNSUPPORTED;
-        copy(&sl.pic, &s->pic, sizeof(sl.pic));
+        copy(&sl->pic, &s->pic, sizeof(sl->pic));
     }
-    status = reference_lists(&sl);
+    status = reference_lists(sl);
     if (status)
         return status;
-    status = slice_data(&sl);
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    recon_slice(sl);
+    if (s->status)
+        return s->status;
+#endif
+    status = slice_data(sl);
     if (status)
         return status;
-    s->next_mb = sl.addr;
-    return sl.addr == sl.sps->width * sl.sps->height ? end_picture(&sl) : H264_OK;
+    s->next_mb = sl->addr;
+    return sl->addr == sl->sps->width * sl->sps->height ? end_picture(sl) : H264_OK;
 }
 
 static uint32_t start_code(const uint8_t *buf, uint32_t len, uint32_t at, uint32_t *next)
@@ -1873,6 +1947,20 @@ static int nal(H264State *s, const uint8_t *buf, uint32_t len, H264Emit emit, vo
     Bits b = {0};
     b.data = buf + 1;
     b.size = len - 1;
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+    if (type == 1 || type == 5 || type == 7 || type == 8) {
+        uint8_t *syntax = recon_syntax(opaque);
+        uint32_t size = 0;
+        while (b.next < b.size && !b.bad)
+            syntax[size++] = (uint8_t)rbsp_byte(&b);
+        if (b.bad)
+            return H264_INVALID;
+        b.data = syntax;
+        b.size = size;
+        b.next = 0;
+        b.unescaped = 1;
+    }
+#endif
     if (type == 1 || type == 5)
         return slice_nal(s, &b, type, ref, emit, opaque);
     if (type == 7 || type == 8) {

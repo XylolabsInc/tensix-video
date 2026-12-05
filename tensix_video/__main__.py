@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
+import argparse
+import hashlib
+import os
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+
+from . import H264Decoder, VP9Decoder
+from .containers import stream_units
+
+
+def main(argv=None, *, redirect_runtime_output=False):
+    parser = argparse.ArgumentParser(prog="python -m tensix_video")
+    subs = parser.add_subparsers(dest="command", required=True)
+    decode = subs.add_parser("decode")
+    decode.add_argument("file", type=Path)
+    decode.add_argument("--md5", action="store_true")
+    decode.add_argument("--out", type=Path)
+    decode.add_argument("--max-mbs", type=int, default=396, metavar="N",
+                        help="H.264 coded macroblock capacity (1 through 1200)")
+    decode.add_argument("--max-width", type=int, default=352, help="VP9 coded width capacity")
+    decode.add_argument("--max-height", type=int, default=288, help="VP9 coded height capacity")
+    args = parser.parse_args(argv)
+    if not (args.md5 or args.out):
+        parser.error("decode requires --md5 or --out")
+    if args.out and args.out.resolve() == args.file.resolve():
+        parser.error("input and output must have different paths")
+    data = args.file.read_bytes()
+    codec, units = stream_units(data)
+    maximum = max((len(unit) for unit in units), default=0)
+    if not maximum:
+        parser.error("input contains no coded units")
+    _, units = stream_units(data)
+    options = {"max_width": args.max_width, "max_height": args.max_height} if codec == "vp9" else {
+        "max_mbs": args.max_mbs
+    }
+    with ExitStack() as stack:
+        hashes = sys.stdout
+        if redirect_runtime_output:
+            # Native simulator diagnostics continue through process shutdown.
+            sys.stdout.flush()
+            hashes = stack.enter_context(os.fdopen(os.dup(1), "w", encoding="ascii"))
+            os.dup2(2, 1)
+        decoder = stack.enter_context((VP9Decoder if codec == "vp9" else H264Decoder)(max_input=maximum, **options))
+        output = stack.enter_context(args.out.open("wb")) if args.out else None
+        for frame in decoder.decode(units):
+            if args.md5:
+                print(hashlib.md5(frame.i420).hexdigest(), file=hashes, flush=True)
+            if output:
+                output.write(frame.i420)
+
+
+if __name__ == "__main__":
+    main(redirect_runtime_output=True)

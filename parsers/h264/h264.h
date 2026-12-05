@@ -12,7 +12,11 @@
 
 #define H264_DPB 17
 #define H264_REF_LIST 32
+#ifdef TENSIX_VIDEO_RECONSTRUCT
+#define H264_MAX_MMCO 255
+#else
 #define H264_MAX_MMCO 32
+#endif
 
 enum {
     H264_OK, H264_INVALID, H264_UNSUPPORTED, H264_LIMIT, H264_REFERENCE, H264_STOPPED
@@ -29,6 +33,8 @@ typedef struct {
     H264Scaling scaling[8];
     int32_t cycle_delta[255], nonref_delta, bottom_delta, expected_delta;
     uint32_t width, height, display_width, display_height;
+    uint16_t crop[4];
+    uint8_t constraints, matrix_present, restriction, reorder, buffering;
     uint8_t valid, profile, level, log_frame_num, poc_type, log_poc;
     uint8_t delta_zero, cycle, max_refs, gaps, direct8, transform_bypass;
 } H264Sps;
@@ -36,7 +42,7 @@ typedef struct {
 typedef struct {
     H264Scaling scaling[8];
     uint8_t valid, sps, cabac, bottom_poc, l0, l1, weighted, bipred;
-    uint8_t deblock, constrained, redundant, tx8;
+    uint8_t matrix_present, deblock, constrained, redundant, tx8;
     int8_t init_qp, chroma_qp[2];
 } H264Pps;
 
@@ -50,7 +56,9 @@ typedef struct {
 } H264Colocated;
 
 typedef struct {
+#ifndef TENSIX_VIDEO_RECONSTRUCT
     H264Colocated block[H264_MAX_MBS][16];
+#endif
     int32_t number, poc, long_index;
     uint32_t id, width, height;
     uint8_t used, missing;
@@ -76,7 +84,7 @@ typedef struct {
     H264Mmco mark[H264_MAX_MMCO];
     int32_t number, frame_offset, poc, top, bottom, poc_msb, poc_lsb;
     int32_t delta_bottom, delta[2];
-    uint32_t pps, idr_id, idr, ref, adaptive, long_term, mmco5;
+    uint32_t discard_prior, priority, pps, idr_id, idr, ref, adaptive, long_term, mmco5;
 } H264Picture;
 
 /* Allocate in static storage or in caller-managed memory. */
@@ -84,7 +92,9 @@ typedef struct {
     H264Sps sps[32];
     H264Pps pps[256];
     H264Reference dpb[H264_DPB];
+#ifndef TENSIX_VIDEO_RECONSTRUCT
     H264Mb mb[H264_MAX_MBS];
+#endif
     H264Picture pic;
     int32_t prev_ref_num, prev_num, prev_offset, prev_ref_msb, prev_ref_lsb, max_long;
     uint32_t frame, next_mb, slot, active, have_picture;

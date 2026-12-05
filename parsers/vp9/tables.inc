@@ -2,6 +2,17 @@
 // Copyright 2026 Xylolabs
 
 /* VP9 v0.7, section 10.1. */
+#ifndef VIDEO_L1_TABLE
+#define VIDEO_L1_TABLE(name) (name)
+#endif
+
+/* Keep large lookup tables in the kernel image on the data-movement processor. */
+#ifdef TENSIX_FIRMWARE
+#define VP9_LARGE_TABLE __attribute__((section(".text.vp9_tables")))
+#else
+#define VP9_LARGE_TABLE
+#endif
+
 static const uint16_t default_scan_4x4[16] = {
     0, 4, 1, 5, 8, 2, 12, 9, 3, 6, 13, 10, 7, 14, 11, 15,
 };
@@ -35,7 +46,7 @@ static const uint16_t col_scan_8x8[64] = {
     45, 60, 30, 15, 38, 53, 23, 46, 31, 61, 39, 54, 47, 62, 55, 63,
 };
 
-static const uint16_t default_scan_16x16[256] = {
+static const uint16_t default_scan_16x16[256] VP9_LARGE_TABLE = {
     0, 16, 1, 32, 17, 2, 48, 33, 18, 3, 64, 34, 49, 19, 65, 80,
     50, 4, 35, 66, 20, 81, 96, 51, 5, 36, 82, 97, 67, 112, 21, 52,
     98, 37, 83, 113, 6, 68, 128, 53, 22, 99, 114, 84, 7, 129, 38, 69,
@@ -54,7 +65,7 @@ static const uint16_t default_scan_16x16[256] = {
     190, 221, 175, 236, 237, 191, 206, 252, 222, 253, 207, 238, 223, 254, 239, 255,
 };
 
-static const uint16_t row_scan_16x16[256] = {
+static const uint16_t row_scan_16x16[256] VP9_LARGE_TABLE = {
     0, 1, 2, 16, 3, 17, 4, 18, 32, 5, 33, 19, 6, 34, 48, 20,
     49, 7, 35, 21, 50, 64, 8, 36, 65, 22, 51, 37, 80, 9, 66, 52,
     23, 38, 81, 67, 10, 53, 24, 82, 68, 96, 39, 11, 54, 83, 97, 69,
@@ -73,7 +84,7 @@ static const uint16_t row_scan_16x16[256] = {
     190, 251, 221, 191, 206, 236, 207, 237, 252, 222, 253, 223, 238, 239, 254, 255,
 };
 
-static const uint16_t col_scan_16x16[256] = {
+static const uint16_t col_scan_16x16[256] VP9_LARGE_TABLE = {
     0, 16, 32, 48, 1, 64, 17, 80, 33, 96, 49, 2, 65, 112, 18, 81,
     34, 128, 50, 97, 3, 66, 144, 19, 113, 35, 82, 160, 98, 51, 129, 4,
     67, 176, 20, 114, 145, 83, 36, 99, 130, 52, 192, 5, 161, 68, 115, 21,
@@ -92,7 +103,7 @@ static const uint16_t col_scan_16x16[256] = {
     159, 190, 221, 252, 175, 206, 237, 191, 253, 222, 238, 207, 254, 223, 239, 255,
 };
 
-static const uint16_t default_scan_32x32[1024] = {
+static const uint16_t default_scan_32x32[1024] VP9_LARGE_TABLE = {
     0, 32, 1, 64, 33, 2, 96, 65, 34, 128, 3, 97, 66, 160, 129, 35,
     98, 4, 67, 130, 161, 192, 36, 99, 224, 5, 162, 193, 68, 131, 37, 100,
     225, 194, 256, 163, 69, 132, 6, 226, 257, 288, 195, 101, 164, 38, 258, 7,
@@ -160,7 +171,7 @@ static const uint16_t default_scan_32x32[1024] = {
 };
 
 /* VP9 v0.7, section 10.3. */
-static const uint8_t pareto_table[128][8] = {
+static const uint8_t pareto_table[128][8] VP9_LARGE_TABLE = {
     { 3, 86, 128, 6, 86, 23, 88, 29 },
     { 9, 86, 129, 17, 88, 61, 94, 76 },
     { 15, 87, 129, 28, 89, 93, 100, 110 },
@@ -311,7 +322,7 @@ static const uint8_t kf_partition_probs[16][3] = {
     { 12, 3, 3 },
 };
 
-static const uint8_t kf_y_mode_probs[10][10][9] = {
+static const uint8_t kf_y_mode_probs[10][10][9] VP9_LARGE_TABLE = {
     {
         { 137, 30, 42, 148, 151, 207, 70, 52, 91 },
         { 92, 45, 102, 136, 116, 180, 74, 90, 100 },
@@ -448,7 +459,7 @@ static const uint8_t kf_uv_mode_probs[10][9] = {
 };
 
 /* VP9 v0.7, section 10.5. */
-static const uint8_t default_coef_probs[4][2][2][6][6][3] = {
+static const uint8_t default_coef_probs[4][2][2][6][6][3] VP9_LARGE_TABLE = {
     {
         {
             {

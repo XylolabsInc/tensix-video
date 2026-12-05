@@ -3,7 +3,18 @@
 
 /* ITU-T H.264 (06/2026), Tables 9-12 through 9-24.
  * Column order is I, then cabac_init_idc 0, 1, 2. */
-static const int8_t cabac_init[460][8] = {
+#ifndef VIDEO_L1_TABLE
+#define VIDEO_L1_TABLE(name) (name)
+#endif
+
+/* Keep large lookup tables in the kernel image on the data-movement processor. */
+#ifdef TENSIX_FIRMWARE
+#define H264_LARGE_TABLE __attribute__((section(".text.h264_tables")))
+#else
+#define H264_LARGE_TABLE
+#endif
+
+static const int8_t cabac_init[460][8] H264_LARGE_TABLE = {
     { 20, -15, 20, -15, 20, -15, 20, -15 },
     { 2, 54, 2, 54, 2, 54, 2, 54 },
     { 3, 74, 3, 74, 3, 74, 3, 74 },

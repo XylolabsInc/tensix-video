@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tensix-video"
+version = "0.1.0"
+description = "VP9 and H.264 reconstruction on Tenstorrent Tensix"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["ttnn==0.81.1"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["tensix_video", "kernels", "kernels.vp9", "kernels.h264", "parsers.vp9", "parsers.h264"]
+
+[tool.setuptools.package-data]
+kernels = ["common/*.cpp", "common/*.hpp"]
+"kernels.vp9" = ["*.cpp", "*.hpp", "*.inc"]
+"parsers.vp9" = ["*.c", "*.h", "*.inc"]
+"kernels.h264" = ["*.cpp", "*.hpp", "*.inc"]
+"parsers.h264" = ["*.c", "*.h", "*.inc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

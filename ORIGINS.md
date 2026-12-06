@@ -12,8 +12,9 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 
 | File | Class | Source | Lines compared | Lines in tt-metal | Notes |
 |---|---|---|---:|---:|---|
-| `ORIGINS.md` | ours |  | 73 | 0 | file classes and line counts |
+| `ORIGINS.md` | ours |  | 82 | 0 | file classes and line counts |
 | `README.md` | ours |  | 48 | 2 | documentation |
+| `.gitmodules` | ours |  | 2 | 0 | submodule pointer to the FFmpeg fork |
 | `assets/xylolabs-lockup-dark.svg` | copied | [Xylolabs tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq/blob/main/assets/xylolabs-lockup-dark.svg) | 1 | 0 | Dark-mode lockup |
 | `assets/xylolabs-lockup.svg` | copied | [Xylolabs tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq/blob/main/assets/xylolabs-lockup.svg) | 1 | 0 | Light-mode lockup |
 | `kernels/__init__.py` | ours |  | 2 | 1 | reconstruction and encoding kernel package |
@@ -50,6 +51,14 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/vp9/reader.cpp` | ours |  | 4 | 1 | VP9 kernel entry point |
 | `kernels/vp9/reconstruct.hpp` | ours |  | 224 | 1 | block reconstruction, filtering, and reference refresh |
 | `kernels/vp9/schedule.hpp` | ours |  | 35 | 1 | superblock prediction and transform records |
+| `libtensixvideo/Makefile` | ours |  | 27 | 1 | C library build |
+| `libtensixvideo/README.md` | ours |  | 4 | 0 | documentation |
+| `libtensixvideo/include/tensix_video.h` | ours |  | 146 | 1 | C API header |
+| `libtensixvideo/src/tensix_video.c` | ours |  | 392 | 1 | C API implementation |
+| `libtensixvideo/tensixvideo.pc.in` | ours |  | 4 | 0 | pkg-config template |
+| `libtensixvideo/tests/mock_plugin.py` | ours |  | 18 | 3 | test worker |
+| `libtensixvideo/tests/test_api.c` | ours |  | 135 | 1 | C API test |
+| `libtensixvideo/worker/tensix_video_worker.py` | ours |  | 426 | 11 | Python worker behind the C API |
 | `parsers/README.md` | ours |  | 26 | 0 | entry points, record format, validation |
 | `parsers/h264/cabac_tables.inc` | ours, tables from the specification | ITU-T H.264 (06/2026), Tables 9-12 to 9-24 and 9-43 to 9-45 | 488 | 1 | CABAC context initialization, range and state tables, transcribed |
 | `parsers/h264/cavlc_tables.inc` | ours, tables from the specification | ITU-T H.264 (06/2026), Tables 9-4, 9-5 and 9-7 to 9-10 | 37 | 1 | coded block pattern and CAVLC code tables, transcribed |

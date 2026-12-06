@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+datadir=${prefix}/share/tensixvideo
+
+Name: tensixvideo
+Description: Tensix Neo NPU video decode/encode bridge library for FFmpeg
+Version: 0.2.0
+URL: https://github.com/XylolabsInc/tensix-video
+Libs: -L${libdir} -ltensixvideo
+Cflags: -I${includedir}

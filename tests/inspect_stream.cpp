@@ -16,7 +16,8 @@ H264State state;
 struct Inspection {
     std::ostream &records;
     int qp;
-    unsigned pictures = 0, plane_modes = 0, intra16 = 0;
+    unsigned pictures = 0, idrs = 0, ps = 0;
+    unsigned intra16 = 0, p_inter = 0, p_skip = 0, nonzero_mv = 0, plane_modes = 0;
 };
 
 int record(void *opaque, char type, const int32_t *fields, uint32_t count) {
@@ -24,26 +25,59 @@ int record(void *opaque, char type, const int32_t *fields, uint32_t count) {
     if (type == 'F') {
         const auto &pps = state.pps[state.pic.pps];
         const auto &sps = state.sps[pps.sps];
-        if (sps.profile != 66 || pps.cabac || !state.pic.idr || state.pic.number)
+        if (sps.profile != 66 || pps.cabac)
             return 1;
+        if (state.pic.idr) {
+            if (state.pic.number)
+                return 1;
+            ++s.idrs;
+            std::cout << "IDR " << fields[0] << "  profile " << unsigned(sps.profile)
+                      << "  level_idc " << unsigned(sps.level) << "  CAVLC"
+                      << "  idr_pic_id " << state.pic.idr_id << '\n';
+        } else {
+            ++s.ps;
+            std::cout << "P " << fields[0] << "  profile " << unsigned(sps.profile)
+                      << "  level_idc " << unsigned(sps.level) << "  CAVLC"
+                      << "  frame_num " << state.pic.number << '\n';
+        }
         ++s.pictures;
-        std::cout << "IDR " << fields[0] << "  profile " << unsigned(sps.profile)
-                  << "  level_idc " << unsigned(sps.level) << "  CAVLC"
-                  << "  idr_pic_id " << state.pic.idr_id << '\n';
     } else if (type == 'B') {
-        if (fields[3] != 2 || fields[5] || (fields[4] != 25 && fields[7] != s.qp))
+        if (fields[3] != 0 && fields[3] != 2)
             return 1;
-        int mode = -1;
-        if (fields[4] > 0 && fields[4] < 25) {
-            ++s.intra16;
-            mode = (fields[4] - 1) & 3;
-            s.plane_modes += mode == 3;
+        const int intra_offset = fields[3] == 2 ? 0 : 5;
+        const bool pcm = !fields[5] && (fields[4] - intra_offset) == 25;
+        if (!pcm && fields[7] != s.qp)
+            return 1;
+        int kind = 0, mode = -1;
+        if (fields[5]) {
+            kind = 2;
+            ++s.p_skip;
+        } else if (fields[3] == 0 && fields[4] < 5) {
+            kind = 1;
+            ++s.p_inter;
+        } else {
+            kind = 0;
+            const int intra = fields[4] - intra_offset;
+            if (intra > 0 && intra < 25) {
+                ++s.intra16;
+                mode = (intra - 1) & 3;
+                s.plane_modes += mode == 3;
+            }
         }
         s.records << "B " << fields[0] << ' ' << fields[1] << ' ' << fields[2] << ' '
-                  << fields[7] << ' ' << mode << ' ' << fields[9] << ' ' << fields[8] << '\n';
+                  << fields[3] << ' ' << kind << ' ' << fields[7] << ' '
+                  << mode << ' ' << fields[9] << ' ' << fields[8] << '\n';
     } else if (type == 'P') {
-        if (fields[5] != -1 || fields[8] != -1 || fields[6] || fields[7] || fields[9] || fields[10])
+        if (fields[8] != -1 || fields[9] || fields[10])
             return 1;
+        if (fields[5] < -1 || fields[5] > 0)
+            return 1;
+        if (fields[5] == -1 && (fields[6] || fields[7]))
+            return 1;
+        if (fields[3] == 0 && fields[5] == 0 && (fields[6] || fields[7]))
+            ++s.nonzero_mv;
+        s.records << "P " << fields[0] << ' ' << fields[1] << ' ' << fields[2] << ' '
+                  << fields[3] << ' ' << fields[5] << ' ' << fields[6] << ' ' << fields[7] << '\n';
     } else if (type == 'C') {
         s.records << 'C';
         for (unsigned i = 0; i < count; ++i)
@@ -86,7 +120,11 @@ int main(int argc, char **argv) {
     }
     const int status = h264_finish(&state);
     std::cout << "h264_finish " << status << "  pictures " << inspection.pictures
-              << "  Intra16 macroblocks " << inspection.intra16
+              << "  IDR " << inspection.idrs << "  P " << inspection.ps
+              << "  Intra16 " << inspection.intra16
+              << "  P_L0_16x16 " << inspection.p_inter
+              << "  P_Skip " << inspection.p_skip
+              << "  nonzero_mv " << inspection.nonzero_mv
               << "  luma plane mode " << inspection.plane_modes << '\n';
     return status != H264_OK || !inspection.pictures;
 }

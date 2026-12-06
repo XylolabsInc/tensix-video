@@ -38,13 +38,14 @@ struct PagedOutput {
         noc_async_write_barrier();
     }
 
-    void finish(unsigned level) {
+    void finish(unsigned level, bool patch_level) {
         if (bytes > page_size && bytes % page_size) {
             for (unsigned i = bytes % page_size; i < page_size; ++i)
                 page[i] = 0;
             flush(bytes / page_size, page);
         }
-        first[sps_level_offset] = uint8_t(level);
+        if (patch_level)
+            first[sps_level_offset] = uint8_t(level);
         flush(0, first);
     }
 };
@@ -60,7 +61,7 @@ extern "C" void h264enc_thread() {
     const unsigned level = select_level(p, output.bytes);
     const Status status = !level ? unsupported_level : output.bytes > capacity ? need_capacity : complete;
     if (status == complete)
-        output.finish(level);
+        output.finish(level, p.is_idr());
     alignas(dma_alignment) uint32_t completion[page_size / sizeof(uint32_t)]{status, output.bytes, level};
     noc_async_write_page(0, done, local(completion));
     noc_async_write_barrier();

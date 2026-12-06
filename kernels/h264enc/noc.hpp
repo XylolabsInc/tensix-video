@@ -8,15 +8,16 @@
 namespace h264enc {
 
 enum Argument : unsigned {
-    source_buffer, record_buffer, recon_buffer, stream_buffer, completion_buffer,
-    width, height, fps_num, fps_den, quantizer, picture_tag,
+    source_buffer, ref_buffer, record_buffer, recon_buffer, stream_buffer, completion_buffer,
+    width, height, fps_num, fps_den, quantizer, gop_length, picture_tag,
     worker, workers, output_pages, output_recon
 };
 
 inline unsigned arg(Argument index) { return get_arg_val<uint32_t>(index); }
 
 inline Picture picture_args() {
-    return {arg(width), arg(height), arg(fps_num), arg(fps_den), arg(quantizer), arg(picture_tag)};
+    return {arg(width), arg(height), arg(fps_num), arg(fps_den),
+            arg(quantizer), arg(gop_length), arg(picture_tag)};
 }
 
 inline auto dram(Argument index) {
@@ -48,6 +49,8 @@ inline void wait_record(const Access &a, unsigned index, unsigned tag, void *scr
 inline constexpr unsigned record_cb = 8;
 inline constexpr unsigned reader_stack = 9;
 inline constexpr unsigned writer_stack = 10;
+inline constexpr unsigned ref_cb = 11;
+inline constexpr unsigned deblock_cb = 12;
 inline constexpr unsigned stack_bytes = 8192;
 
 }  // namespace h264enc

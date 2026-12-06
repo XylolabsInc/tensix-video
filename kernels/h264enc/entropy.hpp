@@ -14,7 +14,12 @@ namespace h264enc {
 #include "../../parsers/h264/cavlc_tables.inc"
 #endif
 
-inline constexpr uint8_t zigzag[16]{0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15};
+inline unsigned inter_cbp_code(unsigned cbp) {
+    for (unsigned i = 0; i < 48; ++i)
+        if (coded_pattern[i][1] == cbp)
+            return i;
+    return 0;
+}
 
 template<class Sink>
 inline void write_level(AnnexB<Sink> &b, int value, unsigned suffix, bool first) {
@@ -82,8 +87,8 @@ class Context {
         const unsigned span = p ? 2 : 4, block = block_offset(p);
         const unsigned edge = p ? 4 + 2 * (p - 1) : 0;
         const bool has_a = x || mb_x, has_b = y || mb_y;
-        const unsigned a = x ? m.nz[block + y * span + x - 1] : has_a ? left[edge + y] : 0;
-        const unsigned b = y ? m.nz[block + (y - 1) * span + x] : has_b ? top[mb_x][edge + x] : 0;
+        const unsigned a = x ? m.info.nz[block + y * span + x - 1] : has_a ? left[edge + y] : 0;
+        const unsigned b = y ? m.info.nz[block + (y - 1) * span + x] : has_b ? top[mb_x][edge + x] : 0;
         return has_a && has_b ? (a + b + 1) / 2 : a + b;
     }
 
@@ -92,24 +97,57 @@ class Context {
             const unsigned span = p ? 2 : 4, block = block_offset(p);
             const unsigned edge = p ? 4 + 2 * (p - 1) : 0;
             for (unsigned i = 0; i < span; ++i) {
-                top[x][edge + i] = m.nz[block + (span - 1) * span + i];
-                left[edge + i] = m.nz[block + i * span + span - 1];
+                top[x][edge + i] = m.info.nz[block + (span - 1) * span + i];
+                left[edge + i] = m.info.nz[block + i * span + span - 1];
             }
         }
     }
 
 public:
     template<class Sink>
-    void macroblock(AnnexB<Sink> &b, const Record &m, unsigned x, unsigned y) {
-        b.ue(1 + m.luma_mode + 4 * m.chroma_cbp + 12 * m.luma_ac);
-        b.ue(m.chroma_mode);
-        b.se(0);
-        residual(b, m.dc[0], 16, neighbors(m, 0, x, y, 0, 0));
-        if (m.luma_ac) {
-            for (unsigned i = 0; i < 16; ++i) {
-                const unsigned bx = 2 * ((i >> 2) & 1) + (i & 1);
-                const unsigned by = 2 * (i >> 3) + ((i >> 1) & 1);
-                residual(b, m.ac[4 * by + bx], 15, neighbors(m, 0, x, y, bx, by));
+    void macroblock(AnnexB<Sink> &b, const Record &m, unsigned x, unsigned y,
+                    bool p_slice, unsigned &skip_run) {
+        if (p_slice && m.info.motion.kind == mb_skip) {
+            ++skip_run;
+            remember(m, x);
+            return;
+        }
+        if (p_slice) {
+            b.ue(skip_run);
+            skip_run = 0;
+        }
+        if (m.info.motion.kind == mb_intra) {
+            const unsigned luma_ac = m.luma_cbp != 0;
+            b.ue((p_slice ? 6u : 1u) + m.luma_mode + 4 * m.chroma_cbp + 12 * luma_ac);
+            b.ue(m.chroma_mode);
+            b.se(0);
+            residual(b, m.dc[0], 16, neighbors(m, 0, x, y, 0, 0));
+            if (luma_ac) {
+                for (unsigned i = 0; i < 16; ++i) {
+                    const unsigned bx = 2 * ((i >> 2) & 1) + (i & 1);
+                    const unsigned by = 2 * (i >> 3) + ((i >> 1) & 1);
+                    residual(b, m.ac[4 * by + bx], 15, neighbors(m, 0, x, y, bx, by));
+                }
+            }
+        } else {
+            b.ue(0);  // P_L0_16x16
+            b.se(m.mvd_x);
+            b.se(m.mvd_y);
+            const unsigned cbp = m.luma_cbp + 16 * m.chroma_cbp;
+            b.ue(inter_cbp_code(cbp));
+            if (!cbp) {
+                remember(m, x);
+                return;
+            }
+            b.se(0);
+            for (unsigned group = 0; group < 4; ++group) {
+                if (!(m.luma_cbp & (1u << group)))
+                    continue;
+                const unsigned gx = 2 * (group & 1), gy = 2 * (group >> 1);
+                for (unsigned j = 0; j < 4; ++j) {
+                    const unsigned bx = gx + (j & 1), by = gy + (j >> 1);
+                    residual(b, m.ac[4 * by + bx], 16, neighbors(m, 0, x, y, bx, by));
+                }
             }
         }
         if (m.chroma_cbp) {
@@ -131,16 +169,21 @@ public:
 template<class Sink, class Records>
 inline void write_access_unit(Sink &sink, Records &records, const Picture &p, unsigned level) {
     AnnexB<Sink> bits(sink);
-    parameter_sets(bits, p, level);
+    const bool p_slice = !p.is_idr();
+    if (!p_slice)
+        parameter_sets(bits, p, level);
     start_slice(bits, p);
     Context context;
+    unsigned skip_run = 0;
     records.begin();
     for (unsigned y = 0; y < p.rows(); ++y) {
         for (unsigned x = 0; x < p.cols(); ++x) {
-            context.macroblock(bits, records.next(), x, y);
+            context.macroblock(bits, records.next(), x, y, p_slice, skip_run);
             records.release();
         }
     }
+    if (p_slice && skip_run)
+        bits.ue(skip_run);
     bits.finish();
 }
 

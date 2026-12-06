@@ -13,7 +13,7 @@
 
 </div>
 
-VP9 profile 0 and progressive H.264 Baseline, Main, and High decoders and an H.264 Baseline intra-only encoder run on simulated Tenstorrent Tensix cores through the public TT-Metalium and TT-NN APIs. Both decoders take 8-bit 4:2:0 video and return I420 frames in display order. The host separates coded pictures and manages buffers. The decoder kernels parse the bitstream, predict samples, apply inverse transforms and in-loop filters, and manage reference pictures. The H.264 encoder takes progressive 8-bit 4:2:0 I420 frames and emits Baseline Annex B IDR access units. See the [parser interfaces and trace format](parsers/README.md).
+VP9 profile 0 and progressive H.264 Baseline, Main, and High decoders and an H.264 Baseline encoder with intra and P pictures run on simulated Tenstorrent Tensix cores through the public TT-Metalium and TT-NN APIs. Both decoders take 8-bit 4:2:0 video and return I420 frames in display order. The host separates coded pictures and manages buffers. The decoder kernels parse the bitstream, predict samples, apply inverse transforms and in-loop filters, and manage reference pictures. The H.264 encoder takes progressive 8-bit 4:2:0 I420 frames and emits Baseline Annex B IDR and P access units using integer-pel motion search, P_Skip, and in-loop deblocking. See the [parser interfaces and trace format](parsers/README.md).
 
 ## Status
 
@@ -24,7 +24,7 @@ VP9 profile 0 and progressive H.264 Baseline, Main, and High decoders and an H.2
 | VP9 profile 0 | Encoder | Planned | Pending | VP9 encoder after H.264 |
 | H.264 progressive Baseline, Main, High | Parser | Included | 67 JVT conformance streams against FFmpeg 9.1 | Maintenance |
 | H.264 progressive Baseline, Main, High | Reconstruction kernels | Included | Blackhole `ttsim`: 5/5 displayed frames across 2 streams (1 complete); Wormhole `ttsim`: 1/1 displayed frame on 1 stream; against JVT archive reference pictures | Remaining frames of the 8 H.264 reference streams on Blackhole and Wormhole `ttsim` |
-| H.264 progressive Baseline, Main, High | Encoder | Included (Baseline intra-only, stage E1) | Four Foreman CIF frames at QP 26: stream decodes bit-identically with FFmpeg and this repository's decoder; simulator stream is byte-identical to the host reference model | P pictures with integer motion search (E2) |
+| H.264 progressive Baseline, Main, High | Encoder | Included (Baseline, stages E1 and E2: intra and P pictures with integer-pel motion search) | Four Foreman CIF frames at QP 26 as one IDR and three P pictures (GOP 4): the stream decodes bit-identically with FFmpeg and with this repository's decoder, and the simulator stream is byte-identical to the host reference model | Quarter-pel refinement (E3), then CABAC and Main (E4) |
 
 The parser comparisons cover every block record and quantized coefficient in coded order; see [validation](parsers/README.md#validation). Across both codecs, Blackhole `ttsim` matched 137 of 137 displayed frames across 17 streams (14 complete) and Wormhole `ttsim` matched 11 of 11 displayed frames across 2 streams (1 complete); see [simulator conformance](#simulator-conformance).
 
@@ -85,13 +85,13 @@ with VP9Decoder(max_width=8, max_height=8) as decoder:
 
 ## Encoding
 
-The command line reads progressive 8-bit 4:2:0 YUV4MPEG2 (`.y4m`) input and writes an H.264 Baseline Annex B stream. Pass `--frames N` to limit the frame count and `--recon PATH` to write the visible I420 reconstruction.
+The command line reads progressive 8-bit 4:2:0 YUV4MPEG2 (`.y4m`) input and writes an H.264 Baseline Annex B stream. Pass `--gop N` to set the GOP length (default 32; 1 gives intra-only), `--frames N` to limit the frame count, and `--recon PATH` to write the visible I420 reconstruction.
 
 ```sh
-python -m tensix_video encode input.y4m --qp 26 --out output.264
+python -m tensix_video encode input.y4m --qp 26 --gop 32 --out output.264
 ```
 
-In Python, `H264Encoder` accepts even dimensions up to 1280×720 and integer QP values from 0 through 51. Each call to `encode` takes one packed I420 frame and returns an `EncodedFrame` with `annex_b`, `level_idc`, and optional `reconstruction` when `reconstruction=True`.
+In Python, `H264Encoder` accepts even dimensions up to 1280×720, integer QP values from 0 through 51, and `gop` for the GOP length (default 32; 1 gives intra-only). Each call to `encode` takes one packed I420 frame and returns an `EncodedFrame` with `annex_b`, `level_idc`, and optional `reconstruction` when `reconstruction=True`.
 
 ```python
 from pathlib import Path
@@ -101,7 +101,7 @@ from tensix_video.y4m import frames, read_header
 
 with Path("input.y4m").open("rb") as src:
     fmt = read_header(src)
-    with H264Encoder(fmt.width, fmt.height, qp=26, fps=(fmt.fps_num, fmt.fps_den)) as encoder:
+    with H264Encoder(fmt.width, fmt.height, qp=26, fps=(fmt.fps_num, fmt.fps_den), gop=32) as encoder:
         with Path("output.264").open("wb") as dst:
             for i420 in frames(src, fmt):
                 dst.write(encoder.encode(i420).annex_b)

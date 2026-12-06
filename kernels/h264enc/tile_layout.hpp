@@ -5,7 +5,9 @@
 
 namespace h264enc {
 
-enum Operation : unsigned { tile_sad, tile_forward, tile_quantize, tile_scale, tile_inverse, tile_end };
+enum Operation : unsigned {
+    tile_sad, tile_forward, tile_quantize, tile_scale, tile_inverse, tile_deblock, tile_end
+};
 inline constexpr unsigned control_cb = 4;
 inline constexpr unsigned result_cb = 16;
 

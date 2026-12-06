@@ -50,6 +50,8 @@ def _encode(parser, args):
         parser.error("input, output, and reconstruction must have distinct paths")
     if args.frames is not None and args.frames < 1:
         parser.error("--frames must be positive")
+    if args.gop < 1:
+        parser.error("--gop must be positive")
     with ExitStack() as stack:
         src = stack.enter_context(args.input.open("rb"))
         try:
@@ -59,6 +61,7 @@ def _encode(parser, args):
             if first is None:
                 parser.error("input contains no frames")
             encoder = stack.enter_context(H264Encoder(fmt.width, fmt.height, qp=args.qp,
+                                                      gop=args.gop,
                                                       fps=(fmt.fps_num, fmt.fps_den),
                                                       reconstruction=args.recon is not None))
             dst = stack.enter_context(args.out.open("wb"))
@@ -87,6 +90,7 @@ def main(argv=None, *, redirect_runtime_output=False):
     encode = subs.add_parser("encode")
     encode.add_argument("input", type=Path)
     encode.add_argument("--qp", type=int, required=True)
+    encode.add_argument("--gop", type=int, default=32, help="closed GOP length")
     encode.add_argument("--out", type=Path, required=True)
     encode.add_argument("--frames", type=int)
     encode.add_argument("--recon", type=Path, help="write visible I420 reconstruction")

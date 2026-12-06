@@ -16,6 +16,9 @@ typedef struct {
     uint32_t run_ff;   /* consecutive pending 0xFF bytes */
     uint32_t bytes;    /* total bytes emitted to sink */
     uint8_t last_byte; /* last byte emitted to sink */
+    uint8_t overflow;
+    uint8_t *buf;      /* optional direct L1/RAM output buffer (if non-NULL, skips put callback) */
+    uint32_t cap;
     Vp9BytePut put;
     void *ctx;
 } Vp9BoolEnc;
@@ -23,11 +26,17 @@ typedef struct {
 static inline void vp9_be_emit_sink(Vp9BoolEnc *e, uint8_t b)
 {
     e->last_byte = b;
-    e->bytes++;
-    e->put(e->ctx, b);
+    if (e->buf) {
+        if (e->bytes < e->cap) e->buf[e->bytes] = b;
+        else e->overflow = 1u;
+        e->bytes++;
+    } else {
+        e->bytes++;
+        e->put(e->ctx, b);
+    }
 }
 
-static inline void vp9_be_emit_byte(Vp9BoolEnc *e, uint32_t out)
+static __attribute__((noinline, unused)) void vp9_be_emit_byte(Vp9BoolEnc *e, uint32_t out)
 {
     uint32_t carry = out >> 8;
     uint8_t byte = (uint8_t)(out & 0xFFu);
@@ -114,9 +123,29 @@ static inline void vp9_be_init(Vp9BoolEnc *e, Vp9BytePut put, void *ctx)
     e->run_ff = 0u;
     e->bytes = 0u;
     e->last_byte = 0u;
+    e->overflow = 0u;
+    e->buf = NULL;
+    e->cap = 0u;
     e->put = put;
     e->ctx = ctx;
     /* VP9 §9.2.1 initial zero marker bit with probability 128. */
+    vp9_be_write(e, 0u, 128u);
+}
+
+static inline void vp9_be_init_buf(Vp9BoolEnc *e, uint8_t *buf, uint32_t cap)
+{
+    e->low = 0u;
+    e->range = 255u;
+    e->count = 0;
+    e->cache = -1;
+    e->run_ff = 0u;
+    e->bytes = 0u;
+    e->last_byte = 0u;
+    e->overflow = 0u;
+    e->buf = buf;
+    e->cap = cap;
+    e->put = NULL;
+    e->ctx = NULL;
     vp9_be_write(e, 0u, 128u);
 }
 

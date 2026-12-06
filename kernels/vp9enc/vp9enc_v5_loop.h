@@ -1,31 +1,36 @@
-/* Freestanding VP9 Profile 0 Stage V4 normative in-loop filter (ONLY_4X4, sharpness=0, deltas off). */
+/* Freestanding VP9 Profile 0 Stage V5-v2 normative in-loop filter (ONLY_4X4, sharpness=0, deltas off). */
 #ifndef VP9ENC_V5_LOOP_H
 #define VP9ENC_V5_LOOP_H
 
 #include <stdint.h>
 
-static inline int vp9_v5_abs_i(int v) { return v < 0 ? -v : v; }
+static inline int vp9_v5_abs_i(int v) {
+    int m = v >> 31;
+    return (v ^ m) - m;
+}
 
 static inline int vp9_v5_clip_s8(int v) {
-    return v < -128 ? -128 : v > 127 ? 127 : v;
+    if (v < -128) v = -128;
+    if (v > 127) v = 127;
+    return v;
 }
 
 static inline uint8_t vp9_v5_clip_u8(int v) {
-    return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+    return (uint8_t)((v & ~255) ? ((-v) >> 31 & 255) : v);
 }
 
-/* Filter one 1D line across an edge at q (p3..p0 at q[-4*step..-step], q0..q3 at q[0..3*step]).
- * kind == 0: 4-tap narrow filter (modifies p1..q1).
- * kind == 1: 8-tap flat8 / narrow filter (modifies p2..q2 if flat8, else p1..q1).
- */
 static inline __attribute__((always_inline)) void vp9_v5_filter_edge_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh, int kind)
 {
-    int p1 = q[-2 * step], p0 = q[-step], q0 = q[0], q1 = q[step];
-    if (vp9_v5_abs_i(p1 - p0) > limit || vp9_v5_abs_i(q1 - q0) > limit ||
-        2 * vp9_v5_abs_i(p0 - q0) + (vp9_v5_abs_i(p1 - q1) >> 1) > blimit) {
+    int p0 = q[-step], q0 = q[0];
+    int pq0 = vp9_v5_abs_i(p0 - q0);
+    if (2 * pq0 > blimit) return;
+    int p1 = q[-2 * step], q1 = q[step];
+    int dp10 = vp9_v5_abs_i(p1 - p0), dq10 = vp9_v5_abs_i(q1 - q0);
+    if (dp10 > limit || dq10 > limit || 2 * pq0 + (vp9_v5_abs_i(p1 - q1) >> 1) > blimit) {
         return;
     }
+    if (!kind && p0 == q0 && p1 == q1) return;
     int p3 = q[-4 * step], p2 = q[-3 * step], q2 = q[2 * step], q3 = q[3 * step];
     if (vp9_v5_abs_i(p3 - p2) > limit || vp9_v5_abs_i(p2 - p1) > limit ||
         vp9_v5_abs_i(q2 - q1) > limit || vp9_v5_abs_i(q3 - q2) > limit) {
@@ -33,8 +38,8 @@ static inline __attribute__((always_inline)) void vp9_v5_filter_edge_1d(
     }
 
     if (kind == 1 &&
-        vp9_v5_abs_i(p1 - p0) <= 1 && vp9_v5_abs_i(p2 - p0) <= 1 && vp9_v5_abs_i(p3 - p0) <= 1 &&
-        vp9_v5_abs_i(q1 - q0) <= 1 && vp9_v5_abs_i(q2 - q0) <= 1 && vp9_v5_abs_i(q3 - q0) <= 1) {
+        dp10 <= 1 && vp9_v5_abs_i(p2 - p0) <= 1 && vp9_v5_abs_i(p3 - p0) <= 1 &&
+        dq10 <= 1 && vp9_v5_abs_i(q2 - q0) <= 1 && vp9_v5_abs_i(q3 - q0) <= 1) {
         q[-3 * step] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
         q[-2 * step] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
         q[-step]     = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
@@ -44,7 +49,7 @@ static inline __attribute__((always_inline)) void vp9_v5_filter_edge_1d(
         return;
     }
 
-    int hev = (vp9_v5_abs_i(p1 - p0) > thresh || vp9_v5_abs_i(q1 - q0) > thresh);
+    int hev = (dp10 > thresh || dq10 > thresh);
     int f = vp9_v5_clip_s8((hev ? vp9_v5_clip_s8(p1 - q1) : 0) + 3 * (q0 - p0));
     int f1 = vp9_v5_clip_s8(f + 4) >> 3;
     int f2 = vp9_v5_clip_s8(f + 3) >> 3;
@@ -57,13 +62,7 @@ static inline __attribute__((always_inline)) void vp9_v5_filter_edge_1d(
     }
 }
 
-/* Filter one SB (sbx, sby) on a plane inside an L1/RAM tile buffer with origin (ox, oy) and pitch.
- * tile points to pixel (sbx*S - 4, sby*S - 4) when padded, OR to plane origin (0,0) when full-plane!
- * To support both seamlessly, pass ptr_at_sb = pointer to pixel (sbx*S, sby*S) with row pitch `stride`.
- * Requires valid pixels at [-4..S-1] vertically (if sby>0) and [-4..S-1] horizontally (if sbx>0).
- * sb_skip_inter[64]: per-MI (ref != INTRA && skip != 0) for this SB.
- */
-static inline void vp9_v5_loop_filter_sb_plane(
+static __attribute__((noinline, unused)) void vp9_v5_loop_filter_sb_plane(
     uint8_t *ptr_at_sb, int stride,
     unsigned sub, unsigned sbx, unsigned sby,
     unsigned mi_cols, unsigned mi_rows,
@@ -74,55 +73,74 @@ static inline void vp9_v5_loop_filter_sb_plane(
     int blimit = 3 * (int)level + 4;
     int thresh = (int)(level >> 4);
     unsigned size = 64u >> sub;
+    unsigned n_edges = size >> 2;
+    unsigned max_x = mi_cols * 8u;
+    unsigned max_y = mi_rows * 8u;
+    unsigned x0_px = sbx * 64u;
+    unsigned y0_px = sby * 64u;
+    unsigned odd_col_edge = (sub && (mi_cols & 1u)) ? 1u : 0u;
 
-    for (unsigned horiz = 0u; horiz < 2u; ++horiz) {
-        unsigned normal_mis = horiz ? mi_rows : mi_cols;
-        unsigned along_mis = horiz ? mi_cols : mi_rows;
-        unsigned normal_origin = 8u * (horiz ? sby : sbx) * 8u; /* in luma pixels */
-        unsigned along_origin = 8u * (horiz ? sbx : sby) * 8u;
-        int step = horiz ? stride : 1;
+    /* Pass 0: Vertical edges (step = 1) */
+    for (unsigned edge = 0u; edge < n_edges; ++edge) {
+        unsigned normal = x0_px + ((edge * 4u) << sub);
+        if (normal == 0u || normal >= max_x) continue;
+        unsigned col = (normal >> (3u + sub)) << sub;
+        unsigned col_in_16 = ((col & ~1u) + 1u < mi_cols) ? 1u : 0u;
+        int kind = ((edge & 7u) == 0u) ? 1 : 0;
+        unsigned loc_x = edge * 4u;
+        unsigned col_sb = col & 7u;
 
-        for (unsigned edge = 0u; edge < (size >> 2); ++edge) {
-            unsigned normal = normal_origin + ((edge * 4u) << sub);
-            if (normal == 0u || normal >= normal_mis * 8u) continue;
+        for (unsigned first = 0u; first < size; first += 4u) {
+            unsigned along = y0_px + (first << sub);
+            if (along >= max_y) break;
+            unsigned row = (along >> (3u + sub)) << sub;
+            unsigned pred_dim = (col_in_16 && ((row & ~1u) + 1u < mi_rows)) ? 16u : (8u << sub);
+            if (((normal & (pred_dim - 1u)) != 0u) && sb_skip_inter[(row & 7u) * 8u + col_sb]) continue;
 
-            for (unsigned first = 0u; first < size; first += 4u) {
-                unsigned along = along_origin + (first << sub);
-                if (along >= along_mis * 8u) break;
+            uint8_t *q = ptr_at_sb + (int)first * stride + (int)loc_x;
+            vp9_v5_filter_edge_1d(q, 1, limit, blimit, thresh, kind); q += stride;
+            vp9_v5_filter_edge_1d(q, 1, limit, blimit, thresh, kind); q += stride;
+            vp9_v5_filter_edge_1d(q, 1, limit, blimit, thresh, kind); q += stride;
+            vp9_v5_filter_edge_1d(q, 1, limit, blimit, thresh, kind);
+        }
+    }
 
-                unsigned x = horiz ? along : normal;
-                unsigned y = horiz ? normal : along;
-                unsigned col = (x >> (3u + sub)) << sub;
-                unsigned row = (y >> (3u + sub)) << sub;
+    /* Pass 1: Horizontal edges (step = stride) */
+    for (unsigned edge = 0u; edge < n_edges; ++edge) {
+        unsigned normal = y0_px + ((edge * 4u) << sub);
+        if (normal == 0u || normal >= max_y) continue;
+        unsigned row = (normal >> (3u + sub)) << sub;
+        unsigned row_in_16 = ((row & ~1u) + 1u < mi_rows) ? 1u : 0u;
+        int kind = ((edge & 7u) == 0u) ? 1 : 0;
+        unsigned loc_y = edge * 4u;
+        unsigned row_sb_off = (row & 7u) * 8u;
+        int odd_h_edge = (odd_col_edge && (edge & 1u)) ? 1 : 0;
+        uint8_t *row_ptr = ptr_at_sb + (int)loc_y * stride;
 
-                /* In our encoder, blocks are B16X16 except at odd right/bottom MI edge (B8X8). */
-                unsigned cell_w = ((col & ~1u) + 1u < mi_cols && (row & ~1u) + 1u < mi_rows) ? 16u : 8u;
-                unsigned cell_h = cell_w;
-                unsigned pred_dim = horiz ? cell_h : cell_w;
-                if (pred_dim < (8u << sub)) pred_dim = (8u << sub);
-
-                int block_edge = ((normal & (pred_dim - 1u)) == 0u);
-                int tx_edge = 1;
-                if (horiz && sub && (mi_cols & 1u) && (edge & 1u) && x + 8u >= mi_cols * 8u) {
-                    tx_edge = 0;
-                }
-                uint8_t skip_inter = sb_skip_inter[(row & 7u) * 8u + (col & 7u)];
-                if (!block_edge && !(tx_edge && !skip_inter)) continue;
-
-                int kind = ((edge & 7u) == 0u) ? 1 : 0;
-                unsigned loc_y = horiz ? (edge * 4u) : first;
-                unsigned loc_x = horiz ? first : (edge * 4u);
-                for (unsigned j = 0u; j < 4u; ++j) {
-                    uint8_t *q = ptr_at_sb + (int)(loc_y + (horiz ? 0u : j)) * stride
-                                           + (int)(loc_x + (horiz ? j : 0u));
-                    vp9_v5_filter_edge_1d(q, step, limit, blimit, thresh, kind);
-                }
+        for (unsigned first = 0u; first < size; first += 4u) {
+            unsigned along = x0_px + (first << sub);
+            if (along >= max_x) break;
+            unsigned col = (along >> (3u + sub)) << sub;
+            unsigned pred_dim = (row_in_16 && ((col & ~1u) + 1u < mi_cols)) ? 16u : (8u << sub);
+            if ((normal & (pred_dim - 1u)) != 0u) {
+                if ((odd_h_edge && along + 8u >= max_x) || sb_skip_inter[row_sb_off + (col & 7u)]) continue;
             }
+
+            uint8_t *q = row_ptr + (int)first;
+            vp9_v5_filter_edge_1d(q, stride, limit, blimit, thresh, kind);
+            vp9_v5_filter_edge_1d(q + 1, stride, limit, blimit, thresh, kind);
+            vp9_v5_filter_edge_1d(q + 2, stride, limit, blimit, thresh, kind);
+            vp9_v5_filter_edge_1d(q + 3, stride, limit, blimit, thresh, kind);
         }
     }
 }
 
-/* Compute candidate loop filter levels for base_q_idx: {0, L, min(63, L+4)} with L = min(63, q/4). */
+static inline unsigned vp9_v5_det_lf_level(unsigned base_q_idx)
+{
+    unsigned L = base_q_idx >> 2;
+    return L > 63u ? 63u : L;
+}
+
 static inline unsigned vp9_v5_candidate_levels(unsigned base_q_idx, unsigned out[3])
 {
     unsigned L = base_q_idx >> 2;

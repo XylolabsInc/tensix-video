@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-"""Multi-core VP9 Profile 0 V5 encoder (1/8-pel subpel + in-loop filter + rate control)."""
+"""Multi-core VP9 Profile 0 V5-v2 encoder (multi-tile + overlapped WPP LF + 64-bit RC)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -20,9 +20,11 @@ CODE_PAGE_BYTES = 4096
 DMA_ALIGN = 64
 SB_SLOT_BYTES = 20480
 MI_SLOT_BYTES = 512
+TILE_BUF_BYTES = 131072
 L1_BYTES = 1_461_760
 L1_MARGIN = 16 * 1024
-MAX_WORKERS = 19
+MAX_WORKERS = 16
+MAX_BOOL_CORES = 4
 
 STATUS_OK = 0
 STATUS_NEED_CAPACITY = 1
@@ -32,7 +34,7 @@ FLAG_ALLOW_HP = 1 << 0
 FLAG_SUBPEL = 1 << 1
 FLAG_LOOP_FLT = 1 << 2
 
-_CACHED_SOURCES: tuple[str, str, str, list[int]] | None = None
+_CACHED_SOURCES: tuple[str, str, str, str, str, list[int]] | None = None
 
 
 def _align_up(x: int, a: int) -> int:
@@ -81,7 +83,7 @@ def _read_u32(tensor):
     return ttnn.to_torch(ttnn.from_device(tensor)).view(torch.uint32).numpy()
 
 
-def _load_sources() -> tuple[str, str, str, list[int]]:
+def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
     global _CACHED_SOURCES
     if _CACHED_SOURCES is not None:
         return _CACHED_SOURCES
@@ -100,13 +102,17 @@ def _load_sources() -> tuple[str, str, str, list[int]]:
         .replace('#include "../v1/vp9enc_bool.h"', "")
         .replace('#include "../v1/vp9enc_math.h"', "")
         .replace('#include "../v2/vp9enc_v2_tables.h"', "")
+        .replace('#include "vp9enc_tables.h"', "")
+        .replace('#include "vp9enc_bool.h"', "")
+        .replace('#include "vp9enc_math.h"', "")
+        .replace('#include "vp9enc_v2_tables.h"', "")
         .replace('#include "vp9enc_v5_tables.h"', "")
         .replace('#include "vp9enc_v5_loop.h"', "")
     )
     common = (KERNELS / "common.hpp").read_text().replace("#pragma once", "")
 
-    def expand(path: Path) -> str:
-        text = path.read_text()
+    def expand(path: Path, role_define: str) -> str:
+        text = f"#define {role_define}\n" + path.read_text()
         text = text.replace("// VP9ENC_INCLUDE_TABLES", tables)
         text = text.replace("// VP9ENC_INCLUDE_BOOL", bool_h)
         text = text.replace("// VP9ENC_INCLUDE_MATH", math_h)
@@ -120,7 +126,14 @@ def _load_sources() -> tuple[str, str, str, list[int]]:
     compute_src = (KERNELS / "compute.cpp").read_text().replace(
         '#include "codec_state.h"', CODEC_STATE_H.read_text()
     )
-    _CACHED_SOURCES = (expand(KERNELS / "reader.cpp"), expand(KERNELS / "writer.cpp"), compute_src, program_image())
+    _CACHED_SOURCES = (
+        expand(KERNELS / "reader.cpp", "VP9ENC_ROLE_WORKER"),
+        expand(KERNELS / "writer.cpp", "VP9ENC_ROLE_WORKER"),
+        expand(KERNELS / "reader.cpp", "VP9ENC_ROLE_BOOL"),
+        expand(KERNELS / "writer.cpp", "VP9ENC_ROLE_BOOL"),
+        compute_src,
+        program_image(),
+    )
     return _CACHED_SOURCES
 
 
@@ -144,7 +157,7 @@ class VP9EncodedFrame:
 
 
 class VP9Encoder:
-    """Multi-core VP9 Profile 0 V5 encoder on public ttnn (up to 1920x1088)."""
+    """Multi-core VP9 Profile 0 V5-v2 encoder on public ttnn (up to 1920x1088)."""
 
     def __init__(
         self,
@@ -157,7 +170,7 @@ class VP9Encoder:
         target_bps: int = 0,
         fps: tuple[int, int] = (30, 1),
         reconstruction: bool = True,
-        allow_hp: bool = True,
+        allow_hp: bool = False,
         enable_subpel: bool = True,
         enable_lf: bool = True,
         output_capacity: int | None = None,
@@ -169,7 +182,14 @@ class VP9Encoder:
         if gop < 1:
             raise ValueError(f"gop must be >= 1, got {gop}")
 
-        self.reader_src, self.writer_src, self.compute_src, code_words = _load_sources()
+        (
+            self.w_reader_src,
+            self.w_writer_src,
+            self.b_reader_src,
+            self.b_writer_src,
+            self.compute_src,
+            code_words,
+        ) = _load_sources()
         self.device = device
         self.width = width
         self.height = height
@@ -210,13 +230,18 @@ class VP9Encoder:
         gx, gy = int(grid.x), int(grid.y)
         if gx * gy < 4:
             raise RuntimeError(f"Device grid {gx}x{gy} needs at least 4 cores")
-        all_coords = [(x, y) for y in range(gy) for x in range(gx)]
-        self.bool_coord = (gx - 1, gy - 1)
-        avail_workers = [c for c in all_coords if c != self.bool_coord]
+        if gx >= 2 and gy >= MAX_BOOL_CORES and gx * gy >= 8:
+            self.bool_coords = [(gx - 1, y) for y in range(MAX_BOOL_CORES)]
+        else:
+            self.bool_coords = [(gx - 1, gy - 1)]
+        bool_set = set(self.bool_coords)
+        avail_workers = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in bool_set]
         self.worker_coords = avail_workers[: min(len(avail_workers), MAX_WORKERS)]
         self.num_workers = len(self.worker_coords)
+        self.num_bool = len(self.bool_coords)
         self.worker_cores = _coords_to_range_set(self.worker_coords)
-        self.all_cores = _coords_to_range_set([*self.worker_coords, self.bool_coord])
+        self.bool_cores = _coords_to_range_set(self.bool_coords)
+        self.all_cores = _coords_to_range_set([*self.worker_coords, *self.bool_coords])
 
         self.wait_unit = (1 << 26) // 256
         self.code_pages = _ceil_pages(len(code_words) * 4, CODE_PAGE_BYTES)
@@ -245,16 +270,19 @@ class VP9Encoder:
             _cb(self.all_cores, 8, ttnn.int32, SB_SLOT_BYTES, 2 * SB_SLOT_BYTES),
             _cb(self.all_cores, 9, ttnn.int32, 49152, 49152),
             _cb(self.all_cores, 10, ttnn.int32, 16384, 16384),
+            _cb(self.bool_cores, 11, ttnn.int32, TILE_BUF_BYTES, TILE_BUF_BYTES),
         ]
         worker_cb_bytes = (
             4096 + 4096 + self.code_pages * 4096 + 2048 + 64 + 4096
             + 2 * SB_SLOT_BYTES + 49152 + 16384
         )
-        if worker_cb_bytes > L1_BYTES - L1_MARGIN:
-            raise ValueError(f"Worker CBs {worker_cb_bytes} exceed static L1 limit {L1_BYTES - L1_MARGIN}")
+        bool_cb_bytes = 2 * SB_SLOT_BYTES + 49152 + 16384 + TILE_BUF_BYTES
+        if max(worker_cb_bytes, bool_cb_bytes) > L1_BYTES - L1_MARGIN:
+            raise ValueError(f"CBs {max(worker_cb_bytes, bool_cb_bytes)} exceed static L1 limit")
 
         self.output_pages = _ceil_pages(output_capacity or max(self.visible_bytes, 65536))
-        self.record_pages = (self.total_sbs + 4) * (SB_SLOT_BYTES // PAGE_BYTES)
+        self.record_pages = (self.total_sbs + 8) * (SB_SLOT_BYTES // PAGE_BYTES)
+        self.tile_stage_pages = 4 * (TILE_BUF_BYTES // PAGE_BYTES)
         self.recon_pages = _ceil_pages(self.picture_bytes)
         self.mi_pages = _ceil_pages(self.total_sbs * MI_SLOT_BYTES)
 
@@ -266,8 +294,8 @@ class VP9Encoder:
         rc_init_bytes[:24] = pack("<qqII", 0, 0, init_q, 0)
         rc_buf = torch.frombuffer(rc_init_bytes, dtype=torch.uint32).reshape(1, PAGE_BYTES // 4)
 
-        self.code = self.records = self.output = self.completion = None
-        self.unfilt = self.cand1 = self.cand2 = self.rc_state = None
+        self.code = self.records = self.output = self.completion = self.tile_stage = None
+        self.unfilt = self.rc_state = None
         self.pic_slots = [None, None, None]
         self.mi_slots = [None, None]
         try:
@@ -281,11 +309,10 @@ class VP9Encoder:
                 for _ in range(2)
             ]
             self.unfilt = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
-            self.cand1 = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
-            self.cand2 = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
             self.rc_state = _upload_u32(rc_buf, device)
             self.output = _allocate_u32([self.output_pages, PAGE_BYTES // 4], device)
             self.completion = _allocate_u32([1, PAGE_BYTES // 4], device)
+            self.tile_stage = _allocate_u32([self.tile_stage_pages, PAGE_BYTES // 4], device)
         except BaseException:
             self.close()
             raise
@@ -355,20 +382,19 @@ class VP9Encoder:
             self.mi_slots[prev_mi_idx],
             self.mi_slots[cur_mi_idx],
             self.unfilt,
-            self.cand1,
-            self.cand2,
             self.rc_state,
+            self.tile_stage,
         ]
         try:
             access = [ttnn.TensorAccessorArgs(t).get_compile_time_args() for t in tensors]
             flat, offsets = [], []
             for field in access:
-                offsets.append(13 + len(flat))
+                offsets.append(12 + len(flat))
                 flat.extend(field)
             ct = [self.code_pages, *offsets[1:], *flat]
 
             common_rt = [
-                *(t.buffer_address() for t in tensors),
+                *(t.buffer_address() for t in tensors[:11]),
                 self.width,
                 self.height,
                 self.base_q_idx,
@@ -386,35 +412,57 @@ class VP9Encoder:
                 self.fps_num,
                 self.fps_den,
                 frame_tag,
+                tensors[11].buffer_address(),
             ]
 
             def pad32(vals: list[int]) -> list[int]:
                 return [*vals, *([0] * (32 - len(vals)))]
 
-            rt_args = ttnn.RuntimeArgs()
+            w_rt = ttnn.RuntimeArgs()
             for rank, (x, y) in enumerate(self.worker_coords):
-                rt_args[x][y] = pad32([*common_rt, rank, *tail_rt])
-            bx, by = self.bool_coord
-            rt_args[bx][by] = pad32([*common_rt, self.num_workers, *tail_rt])
+                w_rt[x][y] = pad32([*common_rt, rank, *tail_rt])
 
-            reader_desc = ttnn.KernelDescriptor(
-                kernel_source=self.reader_src,
+            b_rt = ttnn.RuntimeArgs()
+            for br, (bx, by) in enumerate(self.bool_coords):
+                b_rt[bx][by] = pad32([*common_rt, br, *tail_rt])
+
+            w_reader = ttnn.KernelDescriptor(
+                kernel_source=self.w_reader_src,
                 source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.all_cores,
+                core_ranges=self.worker_cores,
                 compile_time_args=ct,
-                runtime_args=rt_args,
+                runtime_args=w_rt,
                 config=ttnn.ReaderConfigDescriptor(),
             )
-            writer_desc = ttnn.KernelDescriptor(
-                kernel_source=self.writer_src,
+            w_writer = ttnn.KernelDescriptor(
+                kernel_source=self.w_writer_src,
                 source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.all_cores,
+                core_ranges=self.worker_cores,
                 compile_time_args=ct,
-                runtime_args=rt_args,
+                runtime_args=w_rt,
+                config=ttnn.WriterConfigDescriptor(),
+            )
+            b_reader = ttnn.KernelDescriptor(
+                kernel_source=self.b_reader_src,
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=self.bool_cores,
+                compile_time_args=ct,
+                runtime_args=b_rt,
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            b_writer = ttnn.KernelDescriptor(
+                kernel_source=self.b_writer_src,
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=self.bool_cores,
+                compile_time_args=ct,
+                runtime_args=b_rt,
                 config=ttnn.WriterConfigDescriptor(),
             )
 
-            desc = ttnn.ProgramDescriptor(kernels=[writer_desc, reader_desc, self.compute_desc], cbs=self.cbs)
+            desc = ttnn.ProgramDescriptor(
+                kernels=[w_writer, w_reader, b_writer, b_reader, self.compute_desc],
+                cbs=self.cbs,
+            )
             if timed:
                 ttnn.synchronize_device(self.device)
                 t0 = perf_counter_ns()
@@ -459,7 +507,7 @@ class VP9Encoder:
             ttnn.deallocate(source_t)
 
     def close(self) -> None:
-        for name in ("code", "records", "output", "completion", "unfilt", "cand1", "cand2", "rc_state"):
+        for name in ("tile_stage", "code", "records", "output", "completion", "unfilt", "rc_state"):
             tensor = getattr(self, name, None)
             if tensor is not None:
                 ttnn.deallocate(tensor)

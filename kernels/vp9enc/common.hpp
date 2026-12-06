@@ -1,4 +1,4 @@
-/* Shared Tensix kernel definitions for VP9 Profile 0 Stages V3-V5 encoder. */
+/* Shared Tensix kernel definitions for VP9 Profile 0 Stage V5-fast multi-core encoder. */
 #pragma once
 
 #include <stdint.h>
@@ -12,7 +12,8 @@ constexpr uint32_t SB_SLOT_BYTES = 20480u;      /* 20 * 1024 B */
 constexpr uint32_t SB_SLOT_PAGES = SB_SLOT_BYTES / PAGE_BYTES;
 constexpr uint32_t MI_SLOT_BYTES = 512u;        /* 384 B Vp9V5SbMiMeta padded to 512 B */
 constexpr uint32_t PREV_MI_CB_OFFSET = 19456u;  /* 19 * 1024 B inside 20 KiB CB 8 slot */
-constexpr uint32_t LF_SYNC_OFFSET = 19456u;     /* Page 19 of DRAM SB record slot: +0 cand1, +64 cand2 */
+constexpr uint32_t LF_SYNC_OFFSET = 19456u;     /* Page 19 of DRAM SB record slot: +0 LF ready */
+constexpr uint32_t TILE_BUF_BYTES = 131072u;    /* 128 KiB direct L1/DRAM tile buffer per bool core */
 
 constexpr uint32_t STATUS_OK = 0u;
 constexpr uint32_t STATUS_NEED_CAPACITY = 1u;
@@ -33,25 +34,24 @@ enum ArgIndex : uint32_t {
     ARG_PREV_MI_ADDR = 7,
     ARG_CUR_MI_ADDR = 8,
     ARG_UNFILT_ADDR = 9,
-    ARG_CAND1_ADDR = 10,
-    ARG_CAND2_ADDR = 11,
-    ARG_RC_ADDR = 12,
-    ARG_WIDTH = 13,
-    ARG_HEIGHT = 14,
-    ARG_BASE_Q = 15,
-    ARG_TAG = 16,
-    ARG_RANK = 17,
-    ARG_NUM_WORKERS = 18,
-    ARG_OUTPUT_PAGES = 19,
-    ARG_WAIT_UNIT = 20,
-    ARG_IS_KEY = 21,
-    ARG_USE_PREV_MVS = 22,
-    ARG_FLAGS = 23,
-    ARG_TARGET_BPS_LO = 24,
-    ARG_TARGET_BPS_HI = 25,
-    ARG_FPS_NUM = 26,
-    ARG_FPS_DEN = 27,
-    ARG_FRAME_TAG = 28,
+    ARG_RC_ADDR = 10,
+    ARG_WIDTH = 11,
+    ARG_HEIGHT = 12,
+    ARG_BASE_Q = 13,
+    ARG_TAG = 14,
+    ARG_RANK = 15,
+    ARG_NUM_WORKERS = 16,
+    ARG_OUTPUT_PAGES = 17,
+    ARG_WAIT_UNIT = 18,
+    ARG_IS_KEY = 19,
+    ARG_USE_PREV_MVS = 20,
+    ARG_FLAGS = 21,
+    ARG_TARGET_BPS_LO = 22,
+    ARG_TARGET_BPS_HI = 23,
+    ARG_FPS_NUM = 24,
+    ARG_FPS_DEN = 25,
+    ARG_FRAME_TAG = 26,
+    ARG_TILE_STAGE_ADDR = 27,
 };
 
 enum TimeoutSite : uint32_t {
@@ -63,8 +63,13 @@ enum TimeoutSite : uint32_t {
     SITE_LF_CHOICE = 5,
     SITE_WORKER_LEFT = 6,
     SITE_LF_ROW = 7,
-    SITE_LF_SSE = 8,
+    SITE_LF_COPY = 8,
+    SITE_BOOL_TILE = 9,
 };
+
+static inline void fence_memory() {
+    asm volatile("fence" ::: "memory");
+}
 
 static inline unsigned sfpu_word(unsigned vec, unsigned lane) {
     return 64u * (vec >> 1) + (vec & 1u) + 2u * lane;
@@ -82,6 +87,7 @@ static inline uint32_t min_u32(uint32_t a, uint32_t b) {
     return a < b ? a : b;
 }
 
+/* Latched 64-bit wrap-safe wall clock in 256-cycle ticks (S2 rule). */
 static inline uint32_t wall_units() {
     const auto *high = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_H);
     const auto *low = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_L);
@@ -122,30 +128,39 @@ static inline void write_dram_bytes(const Access &acc, uint32_t byte_offset, con
     }
 }
 
-/* Bounded wait for a 64B-aligned DRAM tag word at byte_offset to equal expected_tag. */
+/* Bounded wait for a 64B-aligned DRAM tag word: returns 1 on match, -1 on remote STATUS_TIMEOUT, 0 on timeout. */
 template <class Access>
-static inline bool wait_dram_tag(const Access &records, uint32_t byte_offset, uint32_t expected_tag,
-                                 uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {
+static inline int wait_dram_tag_status(const Access &records, uint32_t byte_offset, uint32_t expected_tag,
+                                       uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {
     const uint32_t start = wall_units();
     const auto *ready_ptr = reinterpret_cast<const volatile uint32_t *>(scratch64);
     for (;;) {
         read_dram_bytes(records, byte_offset, scratch64, DMA_ALIGN);
         noc_async_read_barrier();
         invalidate_l1_cache();
-        if (*ready_ptr == expected_tag) {
-            return true;
+        uint32_t v = *ready_ptr;
+        if (v == expected_tag) {
+            return 1;
+        }
+        if (v == STATUS_TIMEOUT) {
+            return -1;
         }
         uint32_t now = wall_units();
         if ((now - start) >= wait_unit || (now - frame_start) >= 4u * wait_unit) {
-            return false;
+            return 0;
         }
-        for (uint32_t k = 0u; k < 128u; ++k) {
+        for (uint32_t k = 0u; k < 64u; ++k) {
             asm volatile("nop");
         }
     }
 }
 
-/* Bounded wait for a DRAM SB/handshake slot's ready word to equal expected_tag. */
+template <class Access>
+static inline bool wait_dram_tag(const Access &records, uint32_t byte_offset, uint32_t expected_tag,
+                                 uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {
+    return wait_dram_tag_status(records, byte_offset, expected_tag, scratch64, frame_start, wait_unit) == 1;
+}
+
 template <class Access>
 static inline bool wait_sb_ready(const Access &records, uint32_t slot_idx, uint32_t expected_tag,
                                  uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {

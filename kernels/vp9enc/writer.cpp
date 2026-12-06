@@ -1,5 +1,12 @@
 #include "api/dataflow/dataflow_api.h"
-#pragma GCC optimize("Os")
+#pragma GCC optimize("O2")
+
+#if defined(VP9ENC_ROLE_WORKER)
+#define VP9ENC_NO_MC_ME
+#define VP9ENC_NO_TILE_WRITER
+#elif defined(VP9ENC_ROLE_BOOL)
+#define VP9ENC_NO_MC_ME
+#endif
 
 // VP9ENC_INCLUDE_TABLES
 // VP9ENC_INCLUDE_BOOL
@@ -13,6 +20,8 @@
 namespace {
 using namespace vp9enc;
 
+#if defined(VP9ENC_ROLE_WORKER)
+
 struct alignas(64) WorkerWriterScratch {
     alignas(64) uint8_t strip_u[32][64];
     alignas(64) uint8_t strip_v[32][64];
@@ -20,17 +29,7 @@ struct alignas(64) WorkerWriterScratch {
     alignas(64) uint8_t prev_v[32 * 32];
 };
 
-struct alignas(64) BoolWriterScratch {
-    Vp9V5TileCtx tctx;
-    alignas(64) uint8_t page0_hdr[64];
-    alignas(64) uint32_t ready_line[16];
-    alignas(64) Vp9V5RateControl rc;
-    alignas(64) uint8_t out_page[PAGE_BYTES];
-    alignas(64) uint32_t completion[PAGE_BYTES / sizeof(uint32_t)];
-};
-
 static_assert(sizeof(WorkerWriterScratch) <= 16384u, "WorkerWriterScratch exceeds CB 10");
-static_assert(sizeof(BoolWriterScratch) <= 16384u, "BoolWriterScratch exceeds CB 10");
 
 static void run_worker_writer() {
     const uint32_t width = get_arg_val<uint32_t>(ARG_WIDTH);
@@ -58,15 +57,25 @@ static void run_worker_writer() {
     cb_reserve_back(10, 1);
     auto *ws = reinterpret_cast<WorkerWriterScratch *>(get_write_ptr(10));
 
+    const uint32_t l2tc = vp9_v5_log2_tile_cols(sb_cols);
+    const uint32_t ntc = 1u << l2tc;
+    const uint32_t my_tc = rank % ntc;
+    const uint32_t sub_rank = rank / ntc;
+    const uint32_t sub_workers = (num_workers - my_tc + ntc - 1u) / ntc;
+    unsigned t_sbx0_u = 0u, t_sbx1_u = sb_cols;
+    vp9_v5_tile_col_bounds(sb_cols, l2tc, my_tc, &t_sbx0_u, &t_sbx1_u);
+    const uint32_t t_sbx0 = t_sbx0_u, t_sbx1 = t_sbx1_u;
+    const uint32_t t_w = t_sbx1 - t_sbx0;
+
     uint32_t wf_idx = 0u;
-    const uint32_t num_diags = sb_cols + sb_rows - 1u;
+    const uint32_t num_diags = t_w + sb_rows - 1u;
     for (uint32_t d = 0u; d < num_diags; ++d) {
-        uint32_t y_lo = (d >= sb_cols) ? (d - sb_cols + 1u) : 0u;
+        uint32_t y_lo = (d >= t_w) ? (d - t_w + 1u) : 0u;
         uint32_t y_hi = (d < sb_rows) ? d : (sb_rows - 1u);
         for (uint32_t sby = y_lo; sby <= y_hi; ++sby) {
-            uint32_t sbx = d - sby;
+            uint32_t sbx = t_sbx0 + (d - sby);
             uint32_t my_wf = wf_idx++;
-            if ((my_wf % num_workers) != rank) continue;
+            if ((my_wf % sub_workers) != sub_rank) continue;
 
             cb_wait_front(8, 1);
             invalidate_l1_cache();
@@ -81,20 +90,21 @@ static void run_worker_writer() {
             const uint32_t sb_idx = sby * sb_cols + sbx;
             const uint32_t base_page = sb_idx * SB_SLOT_PAGES;
             rec->ready = 0u;
+            fence_memory();
             for (uint32_t p = 0u; p < 19u; ++p) {
                 noc_async_write_page(base_page + p, rec_acc, src_addr + p * PAGE_BYTES);
             }
             write_dram_bytes(cur_mi_acc, sb_idx * MI_SLOT_BYTES, &rec->mi, sizeof(Vp9V5SbMiMeta));
 
-            /* Write unfiltered Y into unfilt DRAM BEFORE publishing ready tag. */
-            for (uint32_t y = 0u; y < 64u && sby * 64u + y < height; ++y) {
+            uint32_t y_vis = min_u32(64u, height - sby * 64u);
+            for (uint32_t y = 0u; y < y_vis; ++y) {
                 uint32_t py = sby * 64u + y;
                 write_dram_bytes(unfilt_acc, py * y_stride + sbx * 64u, &rec->recon_y[y * 64u], DMA_ALIGN);
             }
 
-            /* Paired 64B-aligned chroma write: odd sbx (or odd final even sbx) owns the 64B pair. */
             uint32_t half = sbx & 1u;
-            if (half == 1u) {
+            uint32_t c_vis = min_u32(32u, ch - sby * 32u);
+            if (half == 1u && sbx > t_sbx0) {
                 uint32_t left_off = (sb_idx - 1u) * SB_SLOT_BYTES;
                 read_dram_bytes(rec_acc, left_off + static_cast<uint32_t>(offsetof(Vp9V5SbRecord, recon_u)),
                                 ws->prev_u, sizeof(ws->prev_u));
@@ -103,35 +113,44 @@ static void run_worker_writer() {
                 noc_async_read_barrier();
                 invalidate_l1_cache();
                 uint32_t col_off = (sbx & ~1u) * 32u;
-                for (uint32_t y = 0u; y < 32u && sby * 32u + y < ch; ++y) {
-                    for (uint32_t x = 0u; x < 32u; ++x) {
-                        ws->strip_u[y][x] = ws->prev_u[y * 32u + x];
-                        ws->strip_u[y][32u + x] = rec->recon_u[y * 32u + x];
-                        ws->strip_v[y][x] = ws->prev_v[y * 32u + x];
-                        ws->strip_v[y][32u + x] = rec->recon_v[y * 32u + x];
+                for (uint32_t y = 0u; y < c_vis; ++y) {
+                    auto *du = reinterpret_cast<uint32_t *>(ws->strip_u[y]);
+                    auto *dv = reinterpret_cast<uint32_t *>(ws->strip_v[y]);
+                    const auto *pu = reinterpret_cast<const uint32_t *>(&ws->prev_u[y * 32u]);
+                    const auto *ru = reinterpret_cast<const uint32_t *>(&rec->recon_u[y * 32u]);
+                    const auto *pv = reinterpret_cast<const uint32_t *>(&ws->prev_v[y * 32u]);
+                    const auto *rv = reinterpret_cast<const uint32_t *>(&rec->recon_v[y * 32u]);
+                    for (uint32_t w = 0u; w < 8u; ++w) {
+                        du[w] = pu[w]; du[8u + w] = ru[w];
+                        dv[w] = pv[w]; dv[8u + w] = rv[w];
                     }
                     uint32_t py = sby * 32u + y;
+                    fence_memory();
                     write_dram_bytes(unfilt_acc, u_off + py * uv_stride + col_off, ws->strip_u[y], DMA_ALIGN);
                     write_dram_bytes(unfilt_acc, v_off + py * uv_stride + col_off, ws->strip_v[y], DMA_ALIGN);
                 }
             } else if (sbx + 1u == sb_cols) {
                 uint32_t col_off = sbx * 32u;
-                for (uint32_t y = 0u; y < 32u && sby * 32u + y < ch; ++y) {
-                    for (uint32_t x = 0u; x < 32u; ++x) {
-                        ws->strip_u[y][x] = rec->recon_u[y * 32u + x];
-                        ws->strip_u[y][32u + x] = 0u;
-                        ws->strip_v[y][x] = rec->recon_v[y * 32u + x];
-                        ws->strip_v[y][32u + x] = 0u;
+                for (uint32_t y = 0u; y < c_vis; ++y) {
+                    auto *du = reinterpret_cast<uint32_t *>(ws->strip_u[y]);
+                    auto *dv = reinterpret_cast<uint32_t *>(ws->strip_v[y]);
+                    const auto *ru = reinterpret_cast<const uint32_t *>(&rec->recon_u[y * 32u]);
+                    const auto *rv = reinterpret_cast<const uint32_t *>(&rec->recon_v[y * 32u]);
+                    for (uint32_t w = 0u; w < 8u; ++w) {
+                        du[w] = ru[w]; du[8u + w] = 0u;
+                        dv[w] = rv[w]; dv[8u + w] = 0u;
                     }
                     uint32_t py = sby * 32u + y;
+                    fence_memory();
                     write_dram_bytes(unfilt_acc, u_off + py * uv_stride + col_off, ws->strip_u[y], DMA_ALIGN);
                     write_dram_bytes(unfilt_acc, v_off + py * uv_stride + col_off, ws->strip_v[y], DMA_ALIGN);
                 }
             }
             noc_async_write_barrier();
 
-            /* Publish ready tag after records + cur_mi + unfilt write barrier. */
+            /* Publish ready tag after full records + cur_mi + unfilt barrier (S3). */
             rec->ready = tag;
+            fence_memory();
             write_dram_bytes(rec_acc, sb_idx * SB_SLOT_BYTES, rec, DMA_ALIGN);
             noc_async_write_barrier();
 
@@ -140,30 +159,48 @@ static void run_worker_writer() {
     }
 }
 
-template <class Access>
+#elif defined(VP9ENC_ROLE_BOOL)
+
+struct alignas(64) BoolWriterScratch {
+    Vp9V5TileCtx tctx;
+    alignas(64) uint32_t ready_line[16];
+    alignas(64) uint32_t hs_line[16];
+    alignas(64) Vp9V5RateControl rc;
+    alignas(64) uint8_t out_page[PAGE_BYTES];
+    alignas(64) uint8_t stage_page[PAGE_BYTES];
+    alignas(64) uint32_t completion[PAGE_BYTES / sizeof(uint32_t)];
+};
+static_assert(sizeof(BoolWriterScratch) <= 16384u, "BoolWriterScratch exceeds CB 10");
+
+template <class OutAcc>
 struct DramByteSink {
-    const Access *acc;
+    const OutAcc *acc;
     uint8_t *page;
-    uint8_t *page0_hdr;
-    uint32_t capacity;
+    uint32_t cap;
     uint32_t bytes;
     bool overflow;
 };
 
-template <class Access>
-static void dram_sink_put(void *ctx, uint8_t b) {
-    auto *s = reinterpret_cast<DramByteSink<Access> *>(ctx);
-    uint32_t idx = s->bytes++;
-    if (idx < 64u) s->page0_hdr[idx] = b;
-    if (idx < s->capacity) {
-        uint32_t off = idx % PAGE_BYTES;
-        s->page[off] = b;
-        if (off + 1u == PAGE_BYTES) {
-            noc_async_write_page(idx / PAGE_BYTES, *s->acc, l1_addr(s->page));
+template <class OutAcc>
+static inline void dram_sink_put_buf(DramByteSink<OutAcc> *s, const uint8_t *src, uint32_t n) {
+    uint32_t pos = 0u;
+    while (pos < n) {
+        if (s->bytes >= s->cap) {
+            s->overflow = true;
+            return;
+        }
+        uint32_t off = s->bytes & (PAGE_BYTES - 1u);
+        uint32_t chunk = PAGE_BYTES - off;
+        if (chunk > n - pos) chunk = n - pos;
+        if (chunk > s->cap - s->bytes) chunk = s->cap - s->bytes;
+        for (uint32_t i = 0u; i < chunk; ++i) s->page[off + i] = src[pos + i];
+        s->bytes += chunk;
+        pos += chunk;
+        if ((s->bytes & (PAGE_BYTES - 1u)) == 0u) {
+            fence_memory();
+            noc_async_write_page((s->bytes - 1u) >> 10, *s->acc, l1_addr(s->page));
             noc_async_write_barrier();
         }
-    } else {
-        s->overflow = true;
     }
 }
 
@@ -171,6 +208,7 @@ static void run_bool_writer() {
     const uint32_t width = get_arg_val<uint32_t>(ARG_WIDTH);
     const uint32_t height = get_arg_val<uint32_t>(ARG_HEIGHT);
     const uint32_t tag = get_arg_val<uint32_t>(ARG_TAG);
+    const uint32_t bool_rank = get_arg_val<uint32_t>(ARG_RANK);
     const uint32_t output_pages = get_arg_val<uint32_t>(ARG_OUTPUT_PAGES);
     const uint32_t wait_unit = get_arg_val<uint32_t>(ARG_WAIT_UNIT);
     const uint32_t is_key = get_arg_val<uint32_t>(ARG_IS_KEY);
@@ -183,9 +221,18 @@ static void run_bool_writer() {
     const uint32_t frame_tag = get_arg_val<uint32_t>(ARG_FRAME_TAG);
 
     const int allow_hp = (flags & FLAG_ALLOW_HP) ? 1 : 0;
+    const int enable_lf = (flags & FLAG_LOOP_FLT) ? 1 : 0;
+
     const uint32_t sb_cols = (((width + 7u) >> 3) + 7u) >> 3;
     const uint32_t sb_rows = (((height + 7u) >> 3) + 7u) >> 3;
     const uint32_t total_sbs = sb_cols * sb_rows;
+    const uint32_t l2tc = vp9_v5_log2_tile_cols(sb_cols);
+    const uint32_t ntc = 1u << l2tc;
+    if (bool_rank >= ntc) return;
+
+    unsigned t_sbx0_u = 0u, t_sbx1_u = sb_cols;
+    vp9_v5_tile_col_bounds(sb_cols, l2tc, bool_rank, &t_sbx0_u, &t_sbx1_u);
+    const uint32_t t_sbx0 = t_sbx0_u, t_sbx1 = t_sbx1_u;
 
     const auto rec_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(1)>(),
                                         get_arg_val<uint32_t>(ARG_RECORDS_ADDR), PAGE_BYTES);
@@ -193,11 +240,17 @@ static void run_bool_writer() {
                                         get_arg_val<uint32_t>(ARG_OUTPUT_ADDR), PAGE_BYTES);
     const auto done_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(4)>(),
                                          get_arg_val<uint32_t>(ARG_COMPLETION_ADDR), PAGE_BYTES);
-    const auto rc_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(12)>(),
+    const auto rc_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(10)>(),
                                        get_arg_val<uint32_t>(ARG_RC_ADDR), PAGE_BYTES);
+    const auto stage_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(11)>(),
+                                          get_arg_val<uint32_t>(ARG_TILE_STAGE_ADDR), PAGE_BYTES);
+
+    const uint32_t frame_start = wall_units();
 
     cb_reserve_back(10, 1);
     auto *bs = reinterpret_cast<BoolWriterScratch *>(get_write_ptr(10));
+    cb_reserve_back(11, 1);
+    auto *tile_buf = reinterpret_cast<uint8_t *>(get_write_ptr(11));
 
     uint32_t base_q = get_arg_val<uint32_t>(ARG_BASE_Q);
     if (target_bps != 0ULL) {
@@ -209,27 +262,18 @@ static void run_bool_writer() {
         vp9_v5_rc_init(&bs->rc, base_q);
     }
 
-    uint8_t comp_hdr[64], uncomp_hdr[32];
-    unsigned comp_len = is_key ? vp9_write_v1_compressed_header(comp_hdr)
-                               : vp9_write_v5_inter_compressed_header(comp_hdr, allow_hp);
-    unsigned uncomp_len = vp9_write_v5_uncompressed_header(
-        uncomp_hdr, width, height, base_q, 0u, static_cast<int>(is_key), allow_hp, comp_len);
+    const uint32_t best_lf = enable_lf ? vp9_v5_det_lf_level(base_q) : 0u;
 
-    for (uint32_t i = 0u; i < 64u; ++i) bs->page0_hdr[i] = 0u;
-    DramByteSink<decltype(out_acc)> sink{ &out_acc, bs->out_page, bs->page0_hdr, output_pages * PAGE_BYTES, 0u, false };
-    for (unsigned i = 0u; i < uncomp_len; ++i) dram_sink_put<decltype(out_acc)>(&sink, uncomp_hdr[i]);
-    for (unsigned i = 0u; i < comp_len; ++i) dram_sink_put<decltype(out_acc)>(&sink, comp_hdr[i]);
-
-    vp9_v5_tile_ctx_init(&bs->tctx, width, height, static_cast<int>(is_key), static_cast<int>(use_prev_mvs), allow_hp);
+    vp9_v5_tile_ctx_init_col(&bs->tctx, width, height, t_sbx0, t_sbx1,
+                             static_cast<int>(is_key), static_cast<int>(use_prev_mvs), allow_hp);
     Vp9BoolEnc be;
-    vp9_be_init(&be, dram_sink_put<decltype(out_acc)>, &sink);
+    vp9_be_init_buf(&be, tile_buf, TILE_BUF_BYTES);
 
-    const uint32_t frame_start = wall_units();
     uint32_t status = STATUS_OK;
     uint32_t timeout_site = SITE_NONE;
 
     for (uint32_t sby = 0u; sby < sb_rows; ++sby) {
-        for (uint32_t sbx = 0u; sbx < sb_cols; ++sbx) {
+        for (uint32_t sbx = t_sbx0; sbx < t_sbx1; ++sbx) {
             cb_wait_front(8, 1);
             invalidate_l1_cache();
             uint32_t rec_base = get_read_ptr(8);
@@ -246,42 +290,107 @@ static void run_bool_writer() {
         }
     }
 
-    uint32_t best_lf = 0u;
     if (status == STATUS_OK) {
         vp9_be_finish(&be, 1);
-        if (sink.overflow) {
-            status = STATUS_NEED_CAPACITY;
+        if (be.overflow) status = STATUS_NEED_CAPACITY;
+    }
+
+    if (bool_rank > 0u) {
+        if (status == STATUS_OK) {
+            uint32_t n_pages = (be.bytes + PAGE_BYTES - 1u) >> 10;
+            uint32_t base_pg = bool_rank * (TILE_BUF_BYTES >> 10);
+            fence_memory();
+            for (uint32_t p = 0u; p < n_pages; ++p) {
+                noc_async_write_page(base_pg + p, stage_acc, l1_addr(tile_buf + p * PAGE_BYTES));
+            }
+            noc_async_write_barrier();
+        }
+        for (uint32_t i = 0u; i < 16u; ++i) bs->hs_line[i] = 0u;
+        bs->hs_line[0] = (status == STATUS_OK) ? tag : STATUS_TIMEOUT;
+        bs->hs_line[1] = be.bytes;
+        bs->hs_line[2] = status;
+        bs->hs_line[3] = timeout_site;
+        fence_memory();
+        write_dram_bytes(rec_acc, (total_sbs + 4u + bool_rank) * SB_SLOT_BYTES, bs->hs_line, DMA_ALIGN);
+        noc_async_write_barrier();
+        return;
+    }
+
+    uint8_t comp_hdr[64], uncomp_hdr[32];
+    unsigned comp_len = is_key ? vp9_write_v1_compressed_header(comp_hdr)
+                               : vp9_write_v5_inter_compressed_header(comp_hdr, allow_hp);
+    unsigned uncomp_len = vp9_write_v5_uncompressed_header(
+        uncomp_hdr, width, height, base_q, best_lf, static_cast<int>(is_key), allow_hp, comp_len);
+
+    DramByteSink<decltype(out_acc)> sink{ &out_acc, bs->out_page, output_pages * PAGE_BYTES, 0u, false };
+    if (status == STATUS_OK) {
+        dram_sink_put_buf(&sink, uncomp_hdr, uncomp_len);
+        dram_sink_put_buf(&sink, comp_hdr, comp_len);
+        if (ntc == 1u) {
+            dram_sink_put_buf(&sink, tile_buf, be.bytes);
         } else {
-            /* Wait for V4 worker 0 to publish winning loop_filter_level in records[total_sbs + 3]. */
-            if (!wait_sb_ready(rec_acc, total_sbs + 3u, tag, bs->ready_line, frame_start, wait_unit)) {
+            uint8_t sz4[4] = {
+                static_cast<uint8_t>((be.bytes >> 24) & 0xffu),
+                static_cast<uint8_t>((be.bytes >> 16) & 0xffu),
+                static_cast<uint8_t>((be.bytes >> 8) & 0xffu),
+                static_cast<uint8_t>(be.bytes & 0xffu),
+            };
+            dram_sink_put_buf(&sink, sz4, 4u);
+            dram_sink_put_buf(&sink, tile_buf, be.bytes);
+
+            for (uint32_t tc = 1u; tc < ntc && status == STATUS_OK; ++tc) {
+                int tst = wait_dram_tag_status(
+                    rec_acc, (total_sbs + 4u + tc) * SB_SLOT_BYTES, tag, bs->ready_line, frame_start, wait_unit);
+                if (tst != 1) {
+                    status = (tst == -1 && bs->ready_line[2] == STATUS_NEED_CAPACITY) ? STATUS_NEED_CAPACITY : STATUS_TIMEOUT;
+                    timeout_site = (tst == -1 && bs->ready_line[3] != 0u) ? bs->ready_line[3] : SITE_BOOL_TILE;
+                    break;
+                }
+                uint32_t t_bytes = bs->ready_line[1];
+                if (tc + 1u < ntc) {
+                    uint8_t tsz[4] = {
+                        static_cast<uint8_t>((t_bytes >> 24) & 0xffu),
+                        static_cast<uint8_t>((t_bytes >> 16) & 0xffu),
+                        static_cast<uint8_t>((t_bytes >> 8) & 0xffu),
+                        static_cast<uint8_t>(t_bytes & 0xffu),
+                    };
+                    dram_sink_put_buf(&sink, tsz, 4u);
+                }
+                uint32_t base_pg = tc * (TILE_BUF_BYTES >> 10);
+                uint32_t rem_b = t_bytes;
+                uint32_t pg = 0u;
+                while (rem_b > 0u) {
+                    noc_async_read_page(base_pg + pg, stage_acc, l1_addr(bs->stage_page));
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                    uint32_t take = rem_b < PAGE_BYTES ? rem_b : PAGE_BYTES;
+                    dram_sink_put_buf(&sink, bs->stage_page, take);
+                    rem_b -= take;
+                    pg++;
+                }
+            }
+        }
+        if (status == STATUS_OK && sink.overflow) {
+            status = STATUS_NEED_CAPACITY;
+        }
+        if (status == STATUS_OK) {
+            uint32_t rem = sink.bytes & (PAGE_BYTES - 1u);
+            if (rem != 0u) {
+                for (uint32_t i = rem; i < PAGE_BYTES; ++i) bs->out_page[i] = 0u;
+                fence_memory();
+                noc_async_write_page(sink.bytes >> 10, out_acc, l1_addr(bs->out_page));
+                noc_async_write_barrier();
+            }
+            int lf_st = wait_dram_tag_status(
+                rec_acc, (total_sbs + 3u) * SB_SLOT_BYTES, tag, bs->ready_line, frame_start, wait_unit);
+            if (lf_st != 1) {
                 status = STATUS_TIMEOUT;
-                timeout_site = SITE_LF_CHOICE;
-            } else {
-                best_lf = bs->ready_line[2];
-                unsigned ulen2 = vp9_write_v5_uncompressed_header(
-                    uncomp_hdr, width, height, base_q, best_lf, static_cast<int>(is_key), allow_hp, comp_len);
-                uint32_t rem = sink.bytes % PAGE_BYTES;
-                if (sink.bytes < PAGE_BYTES) {
-                    for (unsigned i = 0u; i < ulen2; ++i) bs->out_page[i] = uncomp_hdr[i];
-                    for (uint32_t i = sink.bytes; i < PAGE_BYTES; ++i) bs->out_page[i] = 0u;
-                    noc_async_write_page(0u, out_acc, l1_addr(bs->out_page));
-                    noc_async_write_barrier();
-                } else {
-                    if (rem != 0u) {
-                        for (uint32_t i = rem; i < PAGE_BYTES; ++i) bs->out_page[i] = 0u;
-                        noc_async_write_page(sink.bytes / PAGE_BYTES, out_acc, l1_addr(bs->out_page));
-                        noc_async_write_barrier();
-                    }
-                    for (unsigned i = 0u; i < ulen2; ++i) bs->page0_hdr[i] = uncomp_hdr[i];
-                    write_dram_bytes(out_acc, 0u, bs->page0_hdr, DMA_ALIGN);
-                    noc_async_write_barrier();
-                }
-                /* V5 on-device 64-bit integer rate-control update (idempotent per frame_tag). */
-                if (target_bps != 0ULL) {
-                    vp9_v5_rc_commit(&bs->rc, frame_tag, sink.bytes, target_bps, fps_num, fps_den);
-                    write_dram_bytes(rc_acc, 0u, &bs->rc, sizeof(Vp9V5RateControl));
-                    noc_async_write_barrier();
-                }
+                timeout_site = (lf_st == -1 && bs->ready_line[3] != 0u) ? bs->ready_line[3] : SITE_LF_CHOICE;
+            } else if (target_bps != 0ULL) {
+                vp9_v5_rc_commit(&bs->rc, frame_tag, sink.bytes, target_bps, fps_num, fps_den);
+                fence_memory();
+                write_dram_bytes(rc_acc, 0u, &bs->rc, sizeof(Vp9V5RateControl));
+                noc_async_write_barrier();
             }
         }
     }
@@ -299,16 +408,19 @@ static void run_bool_writer() {
     bs->completion[9] = static_cast<uint32_t>(bs->rc.rem & 0xffffffffULL);
     bs->completion[10] = static_cast<uint32_t>(static_cast<uint64_t>(bs->rc.rem) >> 32);
     bs->completion[11] = wall_units() - frame_start;
+    fence_memory();
     noc_async_write_page(0u, done_acc, l1_addr(bs->completion));
     noc_async_write_barrier();
 }
 
+#endif
+
 }  // namespace
 
 void kernel_main() {
-    if (get_arg_val<uint32_t>(ARG_RANK) < get_arg_val<uint32_t>(ARG_NUM_WORKERS)) {
-        run_worker_writer();
-    } else {
-        run_bool_writer();
-    }
+#if defined(VP9ENC_ROLE_WORKER)
+    run_worker_writer();
+#elif defined(VP9ENC_ROLE_BOOL)
+    run_bool_writer();
+#endif
 }

@@ -15,7 +15,7 @@
 
 Video decoders and encoders running on Tenstorrent Tensix cores via TT-Metalium and TT-NN. All bitstream parsing, prediction, transforms, quantization, and loop filters run on-device; the host handles container I/O and buffer transfers only.
 
-## Performance - Tensix Neo (20-core, 650 MHz)
+## Performance - Tensix Neo
 
 | Codec | Dir | Repo status | Hardware status | FPS | ms/f | W | J/f | Host CPU % |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -28,7 +28,7 @@ Video decoders and encoders running on Tenstorrent Tensix cores via TT-Metalium 
 | HEVC | Enc | Pending merge | Pending run | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
 | AV1 | Enc | Pending merge | Pending run | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
 
-Throughput, board power, energy per frame, and host CPU % are filled only from timed hardware runs on Tensix Neo (20-core, 650 MHz). FFmpeg integration (`libtensixvideo` + `third_party/ffmpeg` submodule) merges once all codecs clear hardware verification.
+Throughput, board power, energy per frame, and host CPU % are filled only from timed hardware runs on Tensix Neo. FFmpeg integration (`libtensixvideo` + `third_party/ffmpeg` submodule) merges once all codecs clear hardware verification.
 
 ## Quick Start
 

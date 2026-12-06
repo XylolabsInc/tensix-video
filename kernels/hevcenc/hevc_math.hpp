@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
+#pragma once
+
+#include "hevc_encoder.hpp"
+
+namespace hevcenc {
+
+constexpr int chroma_qp_table[14] = {
+    29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37
+};
+
+inline int chroma_qp(int luma_qp) {
+    const int qpi = clamp_int(luma_qp, 0, 57);
+    if (qpi < 30) return qpi;
+    if (qpi <= 43) return chroma_qp_table[qpi - 30];
+    return qpi - 6;
+}
+
+constexpr int inv_scale[6] = {40, 45, 51, 57, 64, 72};
+constexpr int fwd_scale[6] = {26214, 23302, 20560, 18396, 16384, 14564};
+
+constexpr int8_t dst4_mat[4][4] = {
+    { 29,  55,  74,  84},
+    { 74,  74,   0, -74},
+    { 84, -29, -74,  55},
+    { 55, -84,  74, -29},
+};
+
+constexpr int8_t dct4_mat[4][4] = {
+    { 64,  64,  64,  64},
+    { 83,  36, -36, -83},
+    { 64, -64, -64,  64},
+    { 36, -83,  83, -36},
+};
+
+constexpr int8_t dct8_mat[8][8] = {
+    { 64,  64,  64,  64,  64,  64,  64,  64},
+    { 89,  75,  50,  18, -18, -50, -75, -89},
+    { 83,  36, -36, -83, -83, -36,  36,  83},
+    { 75, -18, -89, -50,  50,  89,  18, -75},
+    { 64, -64, -64,  64,  64, -64, -64,  64},
+    { 50, -89,  18,  75, -75, -18,  89, -50},
+    { 36, -83,  83, -36, -36,  83, -83,  36},
+    { 18, -50,  75, -89,  89, -75,  50, -18},
+};
+
+inline int32_t hevc_quant_32(int v, int qs, int qoff, int qbits) {
+    const uint32_t av = uint32_t(v < 0 ? -v : v);
+    int lv = int((av * uint32_t(qs) + uint32_t(qoff)) >> qbits);
+    if (lv > 32767) lv = 32767;
+    return v < 0 ? -lv : lv;
+}
+
+inline int32_t hevc_dequant_4x4(int lv, int ds, int q_div) {
+    if (q_div <= 4 || (lv > -4096 && lv < 4096))
+        return clip_s16((((lv * ds) << q_div) + 16) >> 5);
+    return clip_s16(int((((int64_t(lv) * ds) << q_div) + 16) >> 5));
+}
+
+inline int32_t hevc_dequant_8x8(int lv, int ds, int q_div) {
+    if (q_div <= 4 || (lv > -4096 && lv < 4096))
+        return clip_s16((((lv * ds) << q_div) + 32) >> 6);
+    return clip_s16(int((((int64_t(lv) * ds) << q_div) + 32) >> 6));
+}
+
+struct ScalarMath {
+    unsigned tx_quant_inv_4x4(const int16_t *res, int16_t *level, int16_t *rec_res,
+                              int qp, bool is_dst, bool is_inter = false) const {
+        int tmp[16], coeff[16];
+        if (!is_dst) {
+            // Exact H.265 4x4 DCT-II even/odd butterfly (4 muls/line instead of 16).
+            for (int r = 0; r < 4; ++r) {
+                const int x0 = res[r * 4 + 0], x1 = res[r * 4 + 1];
+                const int x2 = res[r * 4 + 2], x3 = res[r * 4 + 3];
+                const int e0 = x0 + x3, e1 = x1 + x2;
+                const int o0 = x0 - x3, o1 = x1 - x2;
+                tmp[r * 4 + 0] = ((e0 + e1) * 64 + 1) >> 1;
+                tmp[r * 4 + 1] = (o0 * 83 + o1 * 36 + 1) >> 1;
+                tmp[r * 4 + 2] = ((e0 - e1) * 64 + 1) >> 1;
+                tmp[r * 4 + 3] = (o0 * 36 - o1 * 83 + 1) >> 1;
+            }
+            for (int c = 0; c < 4; ++c) {
+                const int x0 = tmp[0 + c], x1 = tmp[4 + c];
+                const int x2 = tmp[8 + c], x3 = tmp[12 + c];
+                const int e0 = x0 + x3, e1 = x1 + x2;
+                const int o0 = x0 - x3, o1 = x1 - x2;
+                coeff[0 + c] = ((e0 + e1) * 64 + 128) >> 8;
+                coeff[4 + c] = (o0 * 83 + o1 * 36 + 128) >> 8;
+                coeff[8 + c] = ((e0 - e1) * 64 + 128) >> 8;
+                coeff[12 + c] = (o0 * 36 - o1 * 83 + 128) >> 8;
+            }
+        } else {
+            // Exact unrolled H.265 4x4 DST-VII forward.
+            for (int r = 0; r < 4; ++r) {
+                const int x0 = res[r * 4 + 0], x1 = res[r * 4 + 1];
+                const int x2 = res[r * 4 + 2], x3 = res[r * 4 + 3];
+                tmp[r * 4 + 0] = (29 * x0 + 55 * x1 + 74 * x2 + 84 * x3 + 1) >> 1;
+                tmp[r * 4 + 1] = (74 * (x0 + x1 - x3) + 1) >> 1;
+                tmp[r * 4 + 2] = (84 * x0 - 29 * x1 - 74 * x2 + 55 * x3 + 1) >> 1;
+                tmp[r * 4 + 3] = (55 * x0 - 84 * x1 + 74 * x2 - 29 * x3 + 1) >> 1;
+            }
+            for (int c = 0; c < 4; ++c) {
+                const int x0 = tmp[0 + c], x1 = tmp[4 + c];
+                const int x2 = tmp[8 + c], x3 = tmp[12 + c];
+                coeff[0 + c] = (29 * x0 + 55 * x1 + 74 * x2 + 84 * x3 + 128) >> 8;
+                coeff[4 + c] = (74 * (x0 + x1 - x3) + 128) >> 8;
+                coeff[8 + c] = (84 * x0 - 29 * x1 - 74 * x2 + 55 * x3 + 128) >> 8;
+                coeff[12 + c] = (55 * x0 - 84 * x1 + 74 * x2 - 29 * x3 + 128) >> 8;
+            }
+        }
+        const int q_div = qp / 6;
+        const int q_rem = qp % 6;
+        const int qbits = 19 + q_div;
+        const int qoff = (is_inter ? 85 : 171) << (qbits - 9);
+        const int qs = fwd_scale[q_rem];
+        const int ds = 16 * inv_scale[q_rem];
+        int deq[16];
+        unsigned nz = 0;
+        for (int i = 0; i < 16; ++i) {
+            const int lv = hevc_quant_32(coeff[i], qs, qoff, qbits);
+            level[i] = int16_t(lv);
+            if (lv != 0) {
+                ++nz;
+                deq[i] = hevc_dequant_4x4(lv, ds, q_div);
+            } else {
+                deq[i] = 0;
+            }
+        }
+        if (nz == 0) {
+            for (int i = 0; i < 16; ++i) rec_res[i] = 0;
+            return 0;
+        }
+        int itmp[16];
+        if (!is_dst) {
+            for (int c = 0; c < 4; ++c) {
+                const int d0 = deq[0 + c], d1 = deq[4 + c];
+                const int d2 = deq[8 + c], d3 = deq[12 + c];
+                const int e0 = (d0 + d2) * 64;
+                const int e1 = (d0 - d2) * 64;
+                const int o0 = d1 * 83 + d3 * 36;
+                const int o1 = d1 * 36 - d3 * 83;
+                itmp[0 + c] = clip_s16((e0 + o0 + 64) >> 7);
+                itmp[4 + c] = clip_s16((e1 + o1 + 64) >> 7);
+                itmp[8 + c] = clip_s16((e1 - o1 + 64) >> 7);
+                itmp[12 + c] = clip_s16((e0 - o0 + 64) >> 7);
+            }
+            for (int r = 0; r < 4; ++r) {
+                const int d0 = itmp[r * 4 + 0], d1 = itmp[r * 4 + 1];
+                const int d2 = itmp[r * 4 + 2], d3 = itmp[r * 4 + 3];
+                const int e0 = (d0 + d2) * 64;
+                const int e1 = (d0 - d2) * 64;
+                const int o0 = d1 * 83 + d3 * 36;
+                const int o1 = d1 * 36 - d3 * 83;
+                rec_res[r * 4 + 0] = clip_s16((e0 + o0 + 2048) >> 12);
+                rec_res[r * 4 + 1] = clip_s16((e1 + o1 + 2048) >> 12);
+                rec_res[r * 4 + 2] = clip_s16((e1 - o1 + 2048) >> 12);
+                rec_res[r * 4 + 3] = clip_s16((e0 - o0 + 2048) >> 12);
+            }
+        } else {
+            for (int c = 0; c < 4; ++c) {
+                const int d0 = deq[0 + c], d1 = deq[4 + c];
+                const int d2 = deq[8 + c], d3 = deq[12 + c];
+                itmp[0 + c] = clip_s16((29 * d0 + 74 * d1 + 84 * d2 + 55 * d3 + 64) >> 7);
+                itmp[4 + c] = clip_s16((55 * d0 + 74 * d1 - 29 * d2 - 84 * d3 + 64) >> 7);
+                itmp[8 + c] = clip_s16((74 * (d0 - d2 + d3) + 64) >> 7);
+                itmp[12 + c] = clip_s16((84 * d0 - 74 * d1 + 55 * d2 - 29 * d3 + 64) >> 7);
+            }
+            for (int r = 0; r < 4; ++r) {
+                const int d0 = itmp[r * 4 + 0], d1 = itmp[r * 4 + 1];
+                const int d2 = itmp[r * 4 + 2], d3 = itmp[r * 4 + 3];
+                rec_res[r * 4 + 0] = clip_s16((29 * d0 + 74 * d1 + 84 * d2 + 55 * d3 + 2048) >> 12);
+                rec_res[r * 4 + 1] = clip_s16((55 * d0 + 74 * d1 - 29 * d2 - 84 * d3 + 2048) >> 12);
+                rec_res[r * 4 + 2] = clip_s16((74 * (d0 - d2 + d3) + 2048) >> 12);
+                rec_res[r * 4 + 3] = clip_s16((84 * d0 - 74 * d1 + 55 * d2 - 29 * d3 + 2048) >> 12);
+            }
+        }
+        return nz;
+    }
+
+    void tx_quant_inv_4x4_pair(const int16_t *res0, int16_t *lv0, int16_t *rec0, unsigned &nz0,
+                               const int16_t *res1, int16_t *lv1, int16_t *rec1, unsigned &nz1,
+                               int qp, bool is_inter = false) const {
+        nz0 = tx_quant_inv_4x4(res0, lv0, rec0, qp, false, is_inter);
+        nz1 = tx_quant_inv_4x4(res1, lv1, rec1, qp, false, is_inter);
+    }
+
+    void tx_quant_inv_4x4_batch8(const int16_t res[8][16], int16_t lv[8][16], int16_t rec[8][16],
+                                 unsigned nz[8], int qp, bool is_inter = false) const {
+        for (unsigned k = 0; k < 8; ++k)
+            nz[k] = tx_quant_inv_4x4(res[k], lv[k], rec[k], qp, false, is_inter);
+    }
+
+    void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
+                               unsigned nz[4], int qp, bool is_inter = false) const {
+        for (unsigned q = 0; q < 4; ++q)
+            nz[q] = tx_quant_inv_8x8(res[q], lv[q], rec[q], qp, is_inter);
+    }
+
+    unsigned tx_quant_inv_8x8(const int16_t *res, int16_t *level, int16_t *rec_res,
+                              int qp, bool is_inter = false) const {
+        // Exact H.265 8x8 DCT-II even/odd butterfly (~3.5x fewer ops than matrix multiply).
+        int tmp[64], coeff[64];
+        for (int r = 0; r < 8; ++r) {
+            const int16_t *x = res + r * 8;
+            const int e0 = x[0] + x[7], e1 = x[1] + x[6], e2 = x[2] + x[5], e3 = x[3] + x[4];
+            const int o0 = x[0] - x[7], o1 = x[1] - x[6], o2 = x[2] - x[5], o3 = x[3] - x[4];
+            const int ee0 = e0 + e3, ee1 = e1 + e2;
+            const int eo0 = e0 - e3, eo1 = e1 - e2;
+            int *dst = tmp + r * 8;
+            dst[0] = ((ee0 + ee1) * 64 + 2) >> 2;
+            dst[4] = ((ee0 - ee1) * 64 + 2) >> 2;
+            dst[2] = (eo0 * 83 + eo1 * 36 + 2) >> 2;
+            dst[6] = (eo0 * 36 - eo1 * 83 + 2) >> 2;
+            dst[1] = (o0 * 89 + o1 * 75 + o2 * 50 + o3 * 18 + 2) >> 2;
+            dst[3] = (o0 * 75 - o1 * 18 - o2 * 89 - o3 * 50 + 2) >> 2;
+            dst[5] = (o0 * 50 - o1 * 89 + o2 * 18 + o3 * 75 + 2) >> 2;
+            dst[7] = (o0 * 18 - o1 * 50 + o2 * 75 - o3 * 89 + 2) >> 2;
+        }
+        for (int c = 0; c < 8; ++c) {
+            const int x0 = tmp[0 + c], x1 = tmp[8 + c], x2 = tmp[16 + c], x3 = tmp[24 + c];
+            const int x4 = tmp[32 + c], x5 = tmp[40 + c], x6 = tmp[48 + c], x7 = tmp[56 + c];
+            const int e0 = x0 + x7, e1 = x1 + x6, e2 = x2 + x5, e3 = x3 + x4;
+            const int o0 = x0 - x7, o1 = x1 - x6, o2 = x2 - x5, o3 = x3 - x4;
+            const int ee0 = e0 + e3, ee1 = e1 + e2;
+            const int eo0 = e0 - e3, eo1 = e1 - e2;
+            coeff[0 + c] = ((ee0 + ee1) * 64 + 256) >> 9;
+            coeff[32 + c] = ((ee0 - ee1) * 64 + 256) >> 9;
+            coeff[16 + c] = (eo0 * 83 + eo1 * 36 + 256) >> 9;
+            coeff[48 + c] = (eo0 * 36 - eo1 * 83 + 256) >> 9;
+            coeff[8 + c] = (o0 * 89 + o1 * 75 + o2 * 50 + o3 * 18 + 256) >> 9;
+            coeff[24 + c] = (o0 * 75 - o1 * 18 - o2 * 89 - o3 * 50 + 256) >> 9;
+            coeff[40 + c] = (o0 * 50 - o1 * 89 + o2 * 18 + o3 * 75 + 256) >> 9;
+            coeff[56 + c] = (o0 * 18 - o1 * 50 + o2 * 75 - o3 * 89 + 256) >> 9;
+        }
+        const int q_div = qp / 6;
+        const int q_rem = qp % 6;
+        const int qbits = 18 + q_div;
+        const int qoff = (is_inter ? 85 : 171) << (qbits - 9);
+        const int qs = fwd_scale[q_rem];
+        const int ds = 16 * inv_scale[q_rem];
+        int deq[64];
+        unsigned nz = 0;
+        for (int i = 0; i < 64; ++i) {
+            const int lv = hevc_quant_32(coeff[i], qs, qoff, qbits);
+            level[i] = int16_t(lv);
+            if (lv != 0) {
+                ++nz;
+                deq[i] = hevc_dequant_8x8(lv, ds, q_div);
+            } else {
+                deq[i] = 0;
+            }
+        }
+        if (nz == 0) {
+            for (int i = 0; i < 64; ++i) rec_res[i] = 0;
+            return 0;
+        }
+        int itmp[64];
+        for (int c = 0; c < 8; ++c) {
+            const int d0 = deq[0 + c], d1 = deq[8 + c], d2 = deq[16 + c], d3 = deq[24 + c];
+            const int d4 = deq[32 + c], d5 = deq[40 + c], d6 = deq[48 + c], d7 = deq[56 + c];
+            const int ee0 = (d0 + d4) * 64, ee1 = (d0 - d4) * 64;
+            const int eo0 = d2 * 83 + d6 * 36, eo1 = d2 * 36 - d6 * 83;
+            const int e0 = ee0 + eo0, e1 = ee1 + eo1, e2 = ee1 - eo1, e3 = ee0 - eo0;
+            const int o0 = d1 * 89 + d3 * 75 + d5 * 50 + d7 * 18;
+            const int o1 = d1 * 75 - d3 * 18 - d5 * 89 - d7 * 50;
+            const int o2 = d1 * 50 - d3 * 89 + d5 * 18 + d7 * 75;
+            const int o3 = d1 * 18 - d3 * 50 + d5 * 75 - d7 * 89;
+            itmp[0 + c] = clip_s16((e0 + o0 + 64) >> 7);
+            itmp[8 + c] = clip_s16((e1 + o1 + 64) >> 7);
+            itmp[16 + c] = clip_s16((e2 + o2 + 64) >> 7);
+            itmp[24 + c] = clip_s16((e3 + o3 + 64) >> 7);
+            itmp[32 + c] = clip_s16((e3 - o3 + 64) >> 7);
+            itmp[40 + c] = clip_s16((e2 - o2 + 64) >> 7);
+            itmp[48 + c] = clip_s16((e1 - o1 + 64) >> 7);
+            itmp[56 + c] = clip_s16((e0 - o0 + 64) >> 7);
+        }
+        for (int r = 0; r < 8; ++r) {
+            const int *d = itmp + r * 8;
+            const int ee0 = (d[0] + d[4]) * 64, ee1 = (d[0] - d[4]) * 64;
+            const int eo0 = d[2] * 83 + d[6] * 36, eo1 = d[2] * 36 - d[6] * 83;
+            const int e0 = ee0 + eo0, e1 = ee1 + eo1, e2 = ee1 - eo1, e3 = ee0 - eo0;
+            const int o0 = d[1] * 89 + d[3] * 75 + d[5] * 50 + d[7] * 18;
+            const int o1 = d[1] * 75 - d[3] * 18 - d[5] * 89 - d[7] * 50;
+            const int o2 = d[1] * 50 - d[3] * 89 + d[5] * 18 + d[7] * 75;
+            const int o3 = d[1] * 18 - d[3] * 50 + d[5] * 75 - d[7] * 89;
+            int16_t *dst = rec_res + r * 8;
+            dst[0] = clip_s16((e0 + o0 + 2048) >> 12);
+            dst[1] = clip_s16((e1 + o1 + 2048) >> 12);
+            dst[2] = clip_s16((e2 + o2 + 2048) >> 12);
+            dst[3] = clip_s16((e3 + o3 + 2048) >> 12);
+            dst[4] = clip_s16((e3 - o3 + 2048) >> 12);
+            dst[5] = clip_s16((e2 - o2 + 2048) >> 12);
+            dst[6] = clip_s16((e1 - o1 + 2048) >> 12);
+            dst[7] = clip_s16((e0 - o0 + 2048) >> 12);
+        }
+        return nz;
+    }
+
+    void finish() const {}
+};
+
+constexpr uint32_t rdo_lambda[52] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 2, 2, 3, 3, 4, 5, 7,
+    8, 11, 13, 17, 21, 27, 34, 43, 54, 68,
+    86, 108, 136, 171, 216, 272, 343, 432, 544, 686,
+    864, 1089, 1372, 1728, 2178, 2744, 3457, 4356, 5488, 6914,
+    8712, 10976
+};
+
+// SAD-domain lambda (~sqrt(rdo_lambda)) for integer ME cost.
+constexpr uint32_t sad_lambda[52] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
+    3, 3, 4, 4, 5, 5, 6, 7, 7, 8,
+    9, 10, 12, 13, 15, 16, 19, 21, 23, 26,
+    29, 33, 37, 42, 47, 52, 59, 66, 74, 83,
+    93, 105
+};
+
+}  // namespace hevcenc

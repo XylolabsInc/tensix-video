@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
+#pragma once
+
+#include "api/dataflow/dataflow_api.h"
+#include "hevc_encoder.hpp"
+#include "tile_layout.hpp"
+
+namespace hevcenc {
+
+enum Arg : unsigned {
+    stream_buffer = 0,     // source I420 (worker), Annex B output (entropy), unfiltered (deblock)
+    record_buffer = 1,     // CTU publication slots
+    recon_buffer = 2,      // unfiltered recon (worker) or filtered recon (deblock)
+    completion_buffer = 3, // completion status + bytes + level
+    code_buffer = 4,       // SFPU instruction image
+    ref_buffer = 5,        // previous filtered reference frame
+    dmeta_buffer = 6,      // per-CTU DeblockMeta (8 B per CTU)
+    pic_width = 7,
+    pic_height = 8,
+    pic_qp = 9,
+    pic_tag = 10,
+    pic_is_p = 11,
+    pic_poc = 12,
+    worker_id = 13,
+    worker_count = 14,
+    output_pages = 15,
+    wait_unit = 16,
+    rc_buffer = 17,        // 64 B RateControlState in DRAM
+    pic_fps_num = 18,
+    pic_fps_den = 19,
+    pic_init_qp = 20,
+    db_pass = 21,          // 0=vertical 8x8 edges (Pass 2A), 1=horizontal 8x8 edges (Pass 2B)
+};
+
+constexpr unsigned record_cb = 8;
+constexpr unsigned reader_stack_cb = 9;
+constexpr unsigned writer_stack_cb = 10;
+constexpr unsigned scratch_cb = 11;
+
+inline uint32_t arg(Arg i) { return get_arg_val<uint32_t>(unsigned(i)); }
+inline uint32_t local(const void *p) { return uint32_t(reinterpret_cast<uintptr_t>(p)); }
+inline uint32_t aligned_slot(uint32_t address) {
+    return (address + dma_alignment - 1) & ~(dma_alignment - 1);
+}
+
+inline Picture picture_args() {
+    return {arg(pic_width), arg(pic_height), arg(pic_qp), arg(pic_tag),
+            arg(pic_is_p), arg(pic_poc), arg(pic_fps_num), arg(pic_fps_den), arg(pic_init_qp)};
+}
+
+inline auto dram(Arg buffer) {
+    return TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(1)>(), arg(buffer), page_size);
+}
+
+inline auto dram_code() {
+    return TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(2)>(), arg(code_buffer), tile_bytes);
+}
+
+template<class Access>
+void read_bytes(const Access &src, unsigned offset, void *dst, unsigned bytes) {
+    noc_async_read(src.get_noc_addr(offset / page_size, offset % page_size), local(dst), bytes);
+}
+
+template<class Access>
+void write_bytes(const Access &dst, unsigned offset, const void *src, unsigned bytes) {
+    noc_async_write(local(src), dst.get_noc_addr(offset / page_size, offset % page_size), bytes);
+}
+
+// Coherent 64-bit wrap-safe wall-clock read scaled to units of 256 ticks.
+inline uint32_t wall_units() {
+    const auto *high = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_H);
+    const auto *low = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    uint32_t hi, lo;
+    do {
+        asm volatile("" ::: "memory");
+        hi = *high;
+        lo = *low;
+    } while (*high != hi);
+    return (hi << 24) | (lo >> 8);
+}
+
+template<class Access>
+bool wait_record(const Access &slots, unsigned index, uint32_t tag, void *scratch,
+                 uint32_t start_wall, uint32_t budget) {
+    auto *word = reinterpret_cast<volatile uint32_t *>(scratch);
+    for (;;) {
+        read_bytes(slots, index * slot_size, scratch, dma_alignment);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        if (*word == tag)
+            return true;
+        if (budget && uint32_t(wall_units() - start_wall) > budget)
+            return false;
+    }
+}
+
+}  // namespace hevcenc
+
+extern "C" __attribute__((used, noinline)) void hevcenc_thread();
+
+__attribute__((naked, noinline, noipa)) static void hevcenc_on_stack(uint32_t) {
+    asm volatile("mv t0, sp\n mv sp, x10\n addi sp, sp, -16\n sw t0, 0(sp)\n sw ra, 4(sp)\n"
+                 "jal ra, hevcenc_thread\n lw ra, 4(sp)\n lw sp, 0(sp)\n ret\n");
+}
+
+template<unsigned CB>
+static inline void hevcenc_entry(unsigned stack_bytes) {
+    cb_reserve_back(CB, 1);
+    const uint32_t top = (get_write_ptr(CB) + stack_bytes) & ~15u;
+    hevcenc_on_stack(top);
+}

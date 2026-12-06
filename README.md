@@ -28,7 +28,7 @@ Video decoders and encoders running on Tenstorrent Tensix cores via TT-Metalium 
 | HEVC | Enc | Pending merge | Pending run | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
 | AV1 | Enc | Pending merge | Pending run | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
 
-Throughput, board power, energy per frame, and host CPU % are filled only from timed hardware runs on Tensix Neo. FFmpeg integration (`libtensixvideo` + `third_party/ffmpeg` submodule) merges once all codecs clear hardware verification.
+Throughput, board power, energy per frame, and host CPU % are filled only from timed hardware runs on Tensix Neo. FFmpeg 9.1 integration is included via `libtensixvideo` and the `third_party/ffmpeg` submodule (`XylolabsInc/ffmpeg`).
 
 ## Quick Start
 
@@ -62,6 +62,33 @@ python -m tensix_video encode input.y4m --qp 26 --gop 32 --out output.264
 
 Python entry points: `VP9Decoder`, `H264Decoder`, and `H264Encoder` from `tensix_video`. Parser interface details live in [parsers/README.md](parsers/README.md).
 
+## FFmpeg 9.1 (`libtensixvideo`)
+
+Build `libtensixvideo` and the `third_party/ffmpeg` submodule (`--enable-libtensixvideo`):
+
+```sh
+git submodule update --init --depth 1 third_party/ffmpeg
+make -C libtensixvideo PREFIX=/usr/local install
+cd third_party/ffmpeg
+PKG_CONFIG_PATH=/usr/local/lib/pkgconfig ./configure --enable-libtensixvideo
+make -j"$(nproc)" && make install
+ffmpeg -hide_banner -codecs | grep libtensix
+```
+
+```sh
+# Decode (VP9, H.264, HEVC, AV1)
+ffmpeg -c:v libtensix_vp9  -i in.webm -f null -
+ffmpeg -c:v libtensix_h264 -i in.mp4  -f null -
+ffmpeg -c:v libtensix_hevc -i in.mkv  -f null -
+ffmpeg -c:v libtensix_av1  -i in.ivf  -f null -
+
+# Encode (MP4 / WebM / MKV / MPEG-TS / IVF / Annex B)
+ffmpeg -i input.y4m -c:v libtensix_h264 -b:v 678k out.mp4
+ffmpeg -i input.y4m -c:v libtensix_vp9  -b:v 598k out.webm
+ffmpeg -i input.y4m -c:v libtensix_hevc -qp 26    out.mp4
+ffmpeg -i input.y4m -c:v libtensix_av1  -qp 96    out.mkv
+```
+
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) (`third_party/ffmpeg` follows upstream FFmpeg LGPL/GPL licensing).

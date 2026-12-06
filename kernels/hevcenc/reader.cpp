@@ -71,21 +71,19 @@ inline void copy_ctu_source_from_strip(const Picture &p, unsigned x, WorkerScrat
     const unsigned sy = p.stride(0), su = p.stride(1), sv = p.stride(2);
     const uint8_t *sry = ws.src_y + x * 16;
     for (unsigned i = 0; i < 16; ++i) {
-        const uint8_t *sr = sry + i * sy;
-        uint8_t *dr = ws.pixels.source + i * 16;
-        for (unsigned j = 0; j < 16; ++j) dr[j] = sr[j];
+        const auto *sr = reinterpret_cast<const uint32_t *>(sry + i * sy);
+        auto *dr = reinterpret_cast<uint32_t *>(ws.pixels.source + i * 16);
+        dr[0] = sr[0]; dr[1] = sr[1]; dr[2] = sr[2]; dr[3] = sr[3];
     }
     const uint8_t *sru = ws.src_u + x * 8;
     const uint8_t *srv = ws.src_v + x * 8;
     for (unsigned i = 0; i < 8; ++i) {
-        const uint8_t *ru = sru + i * su;
-        const uint8_t *rv = srv + i * sv;
-        uint8_t *du = ws.pixels.source + 256 + i * 8;
-        uint8_t *dv = ws.pixels.source + 320 + i * 8;
-        for (unsigned j = 0; j < 8; ++j) {
-            du[j] = ru[j];
-            dv[j] = rv[j];
-        }
+        const auto *ru = reinterpret_cast<const uint32_t *>(sru + i * su);
+        const auto *rv = reinterpret_cast<const uint32_t *>(srv + i * sv);
+        auto *du = reinterpret_cast<uint32_t *>(ws.pixels.source + 256 + i * 8);
+        auto *dv = reinterpret_cast<uint32_t *>(ws.pixels.source + 320 + i * 8);
+        du[0] = ru[0]; du[1] = ru[1];
+        dv[0] = rv[0]; dv[1] = rv[1];
     }
 }
 
@@ -95,7 +93,20 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
                           uint8_t *dst, unsigned dst_stride) {
     const int pw = int(p.ctu_width(plane)), ph = int(p.ctu_height(plane));
     const unsigned dram_stride = p.ctu_stride(plane), base_off = p.ctu_offset(plane);
+    // Batch ALL unique DRAM row reads for this plane behind ONE barrier (56x fewer stalls!).
     int prev_sy = -1;
+    for (unsigned r = 0; r < win_h; ++r) {
+        const int sy = clamp_int(oy + int(r), 0, ph - 1);
+        if (sy != prev_sy) {
+            uint8_t *row_dst = dst + r * dst_stride + ref_pad;
+            for (unsigned col = 0; col < dram_stride; col += dma_alignment)
+                read_bytes(ref, base_off + unsigned(sy) * dram_stride + col, row_dst + col, dma_alignment);
+            prev_sy = sy;
+        }
+    }
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    prev_sy = -1;
     for (unsigned r = 0; r < win_h; ++r) {
         const int sy = clamp_int(oy + int(r), 0, ph - 1);
         uint8_t *row_dst = dst + r * dst_stride;
@@ -104,11 +115,6 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
             for (unsigned c = ref_pad - lpad; c < ref_pad + unsigned(pw) + rpad; ++c)
                 row_dst[c] = prev[c];
         } else {
-            for (unsigned col = 0; col < dram_stride; col += dma_alignment)
-                read_bytes(ref, base_off + unsigned(sy) * dram_stride + col,
-                           row_dst + ref_pad + col, dma_alignment);
-            noc_async_read_barrier();
-            invalidate_l1_cache();
             const uint8_t lval = row_dst[ref_pad];
             for (unsigned k = 1; k <= lpad; ++k) row_dst[ref_pad - k] = lval;
             const uint8_t rval = row_dst[ref_pad + unsigned(pw) - 1];
@@ -144,9 +150,10 @@ extern "C" void hevcenc_thread() {
     p.qp = ws.rc.next_qp;
 
     TileMath math;
+    const unsigned row0 = arg(slice_row0), row1 = arg(slice_row1);
     bool aborted = false;
 
-    for (unsigned y = arg(worker_id); y < p.rows() && !aborted; y += arg(worker_count)) {
+    for (unsigned y = row0 + arg(worker_id); y < row1 && !aborted; y += arg(worker_count)) {
         // Cache entire CTU row's source strip and P-reference search band in L1 once per row.
         load_row_source_strip(source, p, y, ws);
         unsigned ry_stride = 0, ruv_stride = 0;
@@ -159,9 +166,9 @@ extern "C" void hevcenc_thread() {
 
         for (unsigned x = 0; x < p.cols(); ++x) {
             ws.nb.has_left = (x > 0);
-            ws.nb.has_above = (y > 0);
-            ws.nb.has_above_right = (y > 0 && x + 1 < p.cols());
-            ws.nb.has_above_left = (x > 0 && y > 0);
+            ws.nb.has_above = (y > row0);
+            ws.nb.has_above_right = (y > row0 && x + 1 < p.cols());
+            ws.nb.has_above_left = (x > 0 && y > row0);
             ws.nb.mv_a1 = left_mv;
             ws.nb.mv_b1 = MotionInfo{};
             ws.nb.mv_b0 = MotionInfo{};
@@ -172,7 +179,7 @@ extern "C" void hevcenc_thread() {
                 for (int i = 0; i < 8; ++i) { ws.nb.left_u[i] = left_u[i]; ws.nb.left_v[i] = left_v[i]; }
             }
 
-            if (y > 0) {
+            if (y > row0) {
                 const unsigned prev_row = (y - 1) * p.cols();
                 const unsigned dep = prev_row + x + (x + 1 < p.cols() ? 1u : 0u);
                 if (!wait_record(slots, dep, p.tag, ws.ready, start_wall, budget)) {

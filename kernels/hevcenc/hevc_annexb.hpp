@@ -14,7 +14,7 @@ struct NalWriter {
     uint32_t acc = 0;
     unsigned bits = 0;
 
-    void start_nal(uint8_t nal_unit_type) {
+    __attribute__((noinline)) void start_nal(uint8_t nal_unit_type) {
         zeros = 0;
         acc = 0;
         bits = 0;
@@ -26,7 +26,7 @@ struct NalWriter {
         put_rbsp_byte(0x01u);
     }
 
-    void put_rbsp_byte(uint8_t b) {
+    __attribute__((noinline)) void put_rbsp_byte(uint8_t b) {
         if (zeros == 2 && b <= 3) {
             sink.put(3);
             zeros = 0;
@@ -35,7 +35,7 @@ struct NalWriter {
         zeros = (b == 0) ? (zeros + 1) : 0;
     }
 
-    void put_bits(uint32_t v, unsigned n) {
+    __attribute__((noinline)) void put_bits(uint32_t v, unsigned n) {
         for (int i = int(n) - 1; i >= 0; --i) {
             acc = (acc << 1) | ((v >> i) & 1u);
             if (++bits == 8) {
@@ -46,9 +46,9 @@ struct NalWriter {
         }
     }
 
-    void put_bit(unsigned b) { put_bits(b & 1u, 1); }
+    __attribute__((noinline)) void put_bit(unsigned b) { put_bits(b & 1u, 1); }
 
-    void put_ue(uint32_t v) {
+    __attribute__((noinline)) void put_ue(uint32_t v) {
         const uint32_t code = v + 1;
         unsigned len = 0;
         for (uint32_t t = code; t > 1; t >>= 1) ++len;
@@ -56,7 +56,7 @@ struct NalWriter {
         put_bits(code, len + 1);
     }
 
-    void put_se(int v) {
+    __attribute__((noinline)) void put_se(int v) {
         put_ue(v > 0 ? uint32_t(2 * v - 1) : uint32_t(-2 * v));
     }
 
@@ -188,7 +188,7 @@ void write_pps(Sink &sink, const Picture &p) {
     w.put_bit(0);
     w.put_bit(0);
     w.put_bit(0);
-    w.put_bit(0);
+    w.put_bit(1);                    // pps_loop_filter_across_slices_enabled_flag = 1
     w.put_bit(1);                    // deblocking_filter_control_present_flag
     w.put_bit(0);                    // deblocking_filter_override_enabled_flag
     w.put_bit(0);                    // pps_deblocking_filter_disabled_flag = 0 (ENABLED)
@@ -202,27 +202,44 @@ void write_pps(Sink &sink, const Picture &p) {
     w.rbsp_trailing_bits();
 }
 
+inline unsigned ctu_addr_bits(unsigned total_ctus) {
+    unsigned bits = 0;
+    while ((1u << bits) < total_ctus) ++bits;
+    return bits;
+}
+
 // ITU-T H.265 7.3.6.1 Slice segment header for IDR_W_RADL (19) or TRAIL_R P-slice (1).
 template<class Sink>
-void write_slice_header(NalWriter<Sink> &w, const Picture &p) {
+void write_slice_header(NalWriter<Sink> &w, const Picture &p,
+                        unsigned first_ctu = 0, bool is_first_slice = true) {
     if (!p.is_p) {
         w.start_nal(19);  // IDR_W_RADL
-        w.put_bit(1);     // first_slice_segment_in_pic_flag
+        w.put_bit(is_first_slice ? 1u : 0u);  // first_slice_segment_in_pic_flag
         w.put_bit(0);     // no_output_of_prior_pics_flag
         w.put_ue(0);      // slice_pic_parameter_set_id
+        if (!is_first_slice) {
+            const unsigned ab = ctu_addr_bits(p.cols() * p.rows());
+            if (ab) w.put_bits(first_ctu, ab);
+        }
         w.put_ue(2);      // slice_type = 2 (I)
         w.put_se(int(p.qp) - int(p.init_qp));  // slice_qp_delta
+        w.put_bit(1);     // slice_loop_filter_across_slices_enabled_flag
         w.byte_alignment();
     } else {
         w.start_nal(1);              // TRAIL_R
-        w.put_bit(1);                // first_slice_segment_in_pic_flag
+        w.put_bit(is_first_slice ? 1u : 0u);  // first_slice_segment_in_pic_flag
         w.put_ue(0);                 // slice_pic_parameter_set_id
+        if (!is_first_slice) {
+            const unsigned ab = ctu_addr_bits(p.cols() * p.rows());
+            if (ab) w.put_bits(first_ctu, ab);
+        }
         w.put_ue(1);                 // slice_type = 1 (P)
         w.put_bits(p.poc & 0xffu, 8);// slice_pic_order_cnt_lsb (8 bits)
         w.put_bit(1);                // short_term_ref_pic_set_sps_flag = 1 (SPS RPS #0)
         w.put_bit(0);                // num_ref_idx_active_override_flag = 0 (1 L0 ref)
         w.put_ue(0);                 // five_minus_max_num_merge_cand = 0 -> max_num_merge_cand = 5
         w.put_se(int(p.qp) - int(p.init_qp));  // slice_qp_delta
+        w.put_bit(1);                // slice_loop_filter_across_slices_enabled_flag
         w.byte_alignment();
     }
 }

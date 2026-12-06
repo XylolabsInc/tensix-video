@@ -40,7 +40,8 @@ extern "C" void hevcenc_thread() {
     const auto slots = dram(record_buffer), recon = dram(recon_buffer);
     VisibleRows visible{};
     bool aborted = false;
-    for (unsigned y = arg(worker_id); y < p.rows() && !aborted; y += arg(worker_count)) {
+    const unsigned row0 = arg(slice_row0), row1 = arg(slice_row1);
+    for (unsigned y = row0 + arg(worker_id); y < row1 && !aborted; y += arg(worker_count)) {
         for (unsigned x = 0; x < p.cols(); ++x) {
             cb_wait_front(record_cb, 1);
             invalidate_l1_cache();

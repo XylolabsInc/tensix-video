@@ -53,16 +53,18 @@ inline int32_t hevc_quant_32(int v, int qs, int qoff, int qbits) {
     return v < 0 ? -lv : lv;
 }
 
+// Exact H.265 4x4/8x8 dequantization: ds = 16 * inv_scale[q_rem], so (ds >> 4) = inv_scale[q_rem] <= 72.
+// Max |lv * is << 7| = 32767 * 72 * 128 = 301M < 2^31 -> never overflows int32_t, zero int64_t cost!
 inline int32_t hevc_dequant_4x4(int lv, int ds, int q_div) {
-    if (q_div <= 4 || (lv > -4096 && lv < 4096))
-        return clip_s16((((lv * ds) << q_div) + 16) >> 5);
-    return clip_s16(int((((int64_t(lv) * ds) << q_div) + 16) >> 5));
+    const int is = ds >> 4;
+    if (q_div >= 1) return clip_s16((lv * is) << (q_div - 1));
+    return clip_s16((lv * is + 1) >> 1);
 }
 
 inline int32_t hevc_dequant_8x8(int lv, int ds, int q_div) {
-    if (q_div <= 4 || (lv > -4096 && lv < 4096))
-        return clip_s16((((lv * ds) << q_div) + 32) >> 6);
-    return clip_s16(int((((int64_t(lv) * ds) << q_div) + 32) >> 6));
+    const int is = ds >> 4;
+    if (q_div >= 2) return clip_s16((lv * is) << (q_div - 2));
+    return clip_s16((((lv * is) << q_div) + 2) >> 2);
 }
 
 struct ScalarMath {
@@ -117,12 +119,13 @@ struct ScalarMath {
         const int qs = fwd_scale[q_rem];
         const int ds = 16 * inv_scale[q_rem];
         int deq[16];
-        unsigned nz = 0;
+        unsigned nz = 0, col_mask = 0;
         for (int i = 0; i < 16; ++i) {
             const int lv = hevc_quant_32(coeff[i], qs, qoff, qbits);
             level[i] = int16_t(lv);
             if (lv != 0) {
                 ++nz;
+                col_mask |= (1u << (i & 3));
                 deq[i] = hevc_dequant_4x4(lv, ds, q_div);
             } else {
                 deq[i] = 0;
@@ -132,13 +135,22 @@ struct ScalarMath {
             for (int i = 0; i < 16; ++i) rec_res[i] = 0;
             return 0;
         }
+        if (!is_dst && nz == 1 && deq[0] != 0) {
+            const int v0 = clip_s16((deq[0] * 64 + 64) >> 7);
+            const int16_t out_v = clip_s16((v0 * 64 + 2048) >> 12);
+            for (int i = 0; i < 16; ++i) rec_res[i] = out_v;
+            return 1;
+        }
         int itmp[16];
         if (!is_dst) {
             for (int c = 0; c < 4; ++c) {
-                const int d0 = deq[0 + c], d1 = deq[4 + c];
-                const int d2 = deq[8 + c], d3 = deq[12 + c];
-                const int e0 = (d0 + d2) * 64;
-                const int e1 = (d0 - d2) * 64;
+                if (!(col_mask & (1u << c))) {
+                    itmp[0 + c] = itmp[4 + c] = itmp[8 + c] = itmp[12 + c] = 0;
+                    continue;
+                }
+                const int d0 = deq[0 + c], d1 = deq[4 + c], d2 = deq[8 + c], d3 = deq[12 + c];
+                const int e0 = (d0 + d2) << 6;
+                const int e1 = (d0 - d2) << 6;
                 const int o0 = d1 * 83 + d3 * 36;
                 const int o1 = d1 * 36 - d3 * 83;
                 itmp[0 + c] = clip_s16((e0 + o0 + 64) >> 7);
@@ -241,12 +253,13 @@ struct ScalarMath {
         const int qs = fwd_scale[q_rem];
         const int ds = 16 * inv_scale[q_rem];
         int deq[64];
-        unsigned nz = 0;
+        unsigned nz = 0, col_mask = 0;
         for (int i = 0; i < 64; ++i) {
             const int lv = hevc_quant_32(coeff[i], qs, qoff, qbits);
             level[i] = int16_t(lv);
             if (lv != 0) {
                 ++nz;
+                col_mask |= (1u << (i & 7));
                 deq[i] = hevc_dequant_8x8(lv, ds, q_div);
             } else {
                 deq[i] = 0;
@@ -256,11 +269,22 @@ struct ScalarMath {
             for (int i = 0; i < 64; ++i) rec_res[i] = 0;
             return 0;
         }
+        if (nz == 1 && deq[0] != 0) {
+            const int v0 = clip_s16((deq[0] * 64 + 64) >> 7);
+            const int16_t out_v = clip_s16((v0 * 64 + 2048) >> 12);
+            for (int i = 0; i < 64; ++i) rec_res[i] = out_v;
+            return 1;
+        }
         int itmp[64];
         for (int c = 0; c < 8; ++c) {
+            if (!(col_mask & (1u << c))) {
+                itmp[0 + c] = itmp[8 + c] = itmp[16 + c] = itmp[24 + c] = 0;
+                itmp[32 + c] = itmp[40 + c] = itmp[48 + c] = itmp[56 + c] = 0;
+                continue;
+            }
             const int d0 = deq[0 + c], d1 = deq[8 + c], d2 = deq[16 + c], d3 = deq[24 + c];
             const int d4 = deq[32 + c], d5 = deq[40 + c], d6 = deq[48 + c], d7 = deq[56 + c];
-            const int ee0 = (d0 + d4) * 64, ee1 = (d0 - d4) * 64;
+            const int ee0 = (d0 + d4) << 6, ee1 = (d0 - d4) << 6;
             const int eo0 = d2 * 83 + d6 * 36, eo1 = d2 * 36 - d6 * 83;
             const int e0 = ee0 + eo0, e1 = ee1 + eo1, e2 = ee1 - eo1, e3 = ee0 - eo0;
             const int o0 = d1 * 89 + d3 * 75 + d5 * 50 + d7 * 18;

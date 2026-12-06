@@ -23,19 +23,16 @@ struct alignas(dma_alignment) DeblockScratch {
 static_assert(sizeof(DeblockScratch) <= 81920);
 
 template<class Access>
-void load_meta_row(const Access &dmeta, unsigned cols, unsigned cy,
+void load_meta_row(const Access &dmeta, const Picture &p, unsigned cy,
                    DeblockMeta *dst, DeblockScratch &ds) {
-    for (unsigned cx = 0; cx < cols; ++cx) {
-        const unsigned idx = cy * cols + cx;
-        const unsigned pg = idx / meta_per_page;
-        if (pg != ds.cached_page) {
-            noc_async_read_page(pg, dmeta, local(ds.meta_cache));
-            noc_async_read_barrier();
-            invalidate_l1_cache();
-            ds.cached_page = pg;
-        }
-        dst[cx] = ds.meta_cache[idx % meta_per_page];
-    }
+    const unsigned row_stride = p.dmeta_row_stride();
+    const unsigned base = cy * row_stride;
+    for (unsigned off = 0; off < row_stride; off += dma_alignment)
+        read_bytes(dmeta, base + off, reinterpret_cast<uint8_t *>(ds.meta_cache) + off, dma_alignment);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const unsigned cols = p.cols();
+    for (unsigned cx = 0; cx < cols; ++cx) dst[cx] = ds.meta_cache[cx];
 }
 
 template<class Access>
@@ -90,7 +87,7 @@ extern "C" void hevcenc_thread() {
         uint8_t *cur_u = ds.band_u;
         uint8_t *cur_v = ds.band_v;
         for (unsigned cy = wid; cy < rows; cy += wcnt) {
-            load_meta_row(dmeta, cols, cy, ds.meta_row[0], ds);
+            load_meta_row(dmeta, p, cy, ds.meta_row[0], ds);
             read_plane_rows(unfilt, p, 0, cy * 16, 16, cur_y);
             read_plane_rows(unfilt, p, 1, cy * 8, 8, cur_u);
             read_plane_rows(unfilt, p, 2, cy * 8, 8, cur_v);
@@ -136,9 +133,9 @@ extern "C" void hevcenc_thread() {
     uint8_t *cur_v = ds.band_v + 2 * sv;
 
     for (unsigned cy = wid; cy < rows; cy += wcnt) {
-        if (cy > 0) load_meta_row(dmeta, cols, cy - 1, ds.meta_row[0], ds);
-        load_meta_row(dmeta, cols, cy, ds.meta_row[1], ds);
-        if (cy + 1 < rows) load_meta_row(dmeta, cols, cy + 1, ds.meta_row[2], ds);
+        if (cy > 0) load_meta_row(dmeta, p, cy - 1, ds.meta_row[0], ds);
+        load_meta_row(dmeta, p, cy, ds.meta_row[1], ds);
+        if (cy + 1 < rows) load_meta_row(dmeta, p, cy + 1, ds.meta_row[2], ds);
 
         const unsigned y_first = cy > 0 ? (cy * 16 - 4) : 0u;
         const unsigned y_count = 16u + (cy > 0 ? 4u : 0u) + (cy + 1 < rows ? 4u : 0u);

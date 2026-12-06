@@ -458,17 +458,19 @@ struct HevcCabacState {
     uint8_t left_skip = 0;
 };
 
-// Write complete HEVC H2 Annex B access unit (VPS+SPS+PPS on IDR, IDR_W_RADL or TRAIL_R P-slice).
+// Write one HEVC independent slice segment covering CTU rows [row0, row1).
 template<class Sink, class Records>
-bool write_hevc_access_unit(Sink &sink, Records &records, const Picture &p, unsigned level_idc) {
-    if (!p.is_p) {
+bool write_hevc_slice(Sink &sink, Records &records, const Picture &p, unsigned level_idc,
+                      unsigned row0, unsigned row1, bool write_headers) {
+    if (write_headers && !p.is_p) {
         write_vps(sink, level_idc);
         write_sps(sink, p, level_idc);
         write_pps(sink, p);
     }
 
+    const unsigned cols = p.cols();
     NalWriter<Sink> nal{sink};
-    write_slice_header(nal, p);
+    write_slice_header(nal, p, row0 * cols, row0 == 0);
 
     HevcCabac<Sink> cabac{nal};
     cabac.init(p.is_p != 0, int(p.qp));
@@ -476,9 +478,8 @@ bool write_hevc_access_unit(Sink &sink, Records &records, const Picture &p, unsi
     HevcCabacState st{};
     uint8_t left_luma_mode[2] = {mode_dc, mode_dc};
 
-    const unsigned cols = p.cols(), rows = p.rows();
     records.begin();
-    for (unsigned y = 0; y < rows; ++y) {
+    for (unsigned y = row0; y < row1; ++y) {
         st.left_depth = 0;
         st.left_skip = 0;
         left_luma_mode[0] = mode_dc;
@@ -488,7 +489,7 @@ bool write_hevc_access_unit(Sink &sink, Records &records, const Picture &p, unsi
             if (!r) return false;
 
             const unsigned ctx_s = (x > 0 && st.left_depth > 0 ? 1u : 0u) +
-                                   (y > 0 && st.above_depth[x] > 0 ? 1u : 0u);
+                                   (y > row0 && st.above_depth[x] > 0 ? 1u : 0u);
             cabac.encode_decision(ctx_split_cu + ctx_s, r->split_cu);
 
             if (!p.is_p) {
@@ -565,7 +566,7 @@ bool write_hevc_access_unit(Sink &sink, Records &records, const Picture &p, unsi
             } else {
                 // --- P-slice 16x16 CU ---
                 const unsigned ctx_sk = (x > 0 && st.left_skip ? 1u : 0u) +
-                                        (y > 0 && st.above_skip[x] ? 1u : 0u);
+                                        (y > row0 && st.above_skip[x] ? 1u : 0u);
                 const bool is_skip = (r->cu_kind == cu_pskip);
                 cabac.encode_decision(ctx_skip + ctx_sk, is_skip ? 1u : 0u);
 
@@ -637,12 +638,17 @@ bool write_hevc_access_unit(Sink &sink, Records &records, const Picture &p, unsi
 
             st.left_depth = r->split_cu;
             st.above_depth[x] = r->split_cu;
-            const bool last_ctu = (y + 1 == rows && x + 1 == cols);
+            const bool last_ctu = (y + 1 == row1 && x + 1 == cols);
             cabac.encode_terminate(last_ctu ? 1u : 0u);
             records.release();
         }
     }
     return true;
+}
+
+template<class Sink, class Records>
+bool write_hevc_access_unit(Sink &sink, Records &records, const Picture &p, unsigned level_idc) {
+    return write_hevc_slice(sink, records, p, level_idc, 0, p.rows(), true);
 }
 
 }  // namespace hevcenc

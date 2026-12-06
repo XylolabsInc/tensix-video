@@ -151,11 +151,28 @@ class HEVCEncoder:
         if total_cores < 2:
             raise ValueError("device grid needs at least 2 cores")
         all_coords = [(x, y) for y in range(gy) for x in range(gx)]
-        self._entropy_coord = (gx - 1, gy - 1)
-        worker_pool = [c for c in all_coords if c != self._entropy_coord]
-        self._worker_coords = worker_pool[:min(len(worker_pool), self._rows)]
+        want_slices = 5 if (self._rows >= 25 and total_cores >= 10) else 1
+        self._slice_count = min(want_slices, self._rows, total_cores // 2)
+        self._entropy_coords = list(reversed(all_coords))[:self._slice_count]
+        entropy_set = set(self._entropy_coords)
+        worker_pool = [c for c in all_coords if c not in entropy_set]
+
+        self._slice_rows: list[tuple[int, int]] = []
+        self._slice_workers: list[list[tuple[int, int]]] = []
+        w_used = 0
+        for sid in range(self._slice_count):
+            r0 = (self._rows * sid) // self._slice_count
+            r1 = (self._rows * (sid + 1)) // self._slice_count
+            self._slice_rows.append((r0, r1))
+            rem_slices = self._slice_count - sid
+            rem_workers = len(worker_pool) - w_used
+            nw = max(1, min(r1 - r0, (rem_workers + rem_slices - 1) // rem_slices))
+            self._slice_workers.append(worker_pool[w_used:w_used + nw])
+            w_used += nw
+
+        self._worker_coords = [c for grp in self._slice_workers for c in grp]
         self._deblock_coords = all_coords[:min(total_cores, self._rows)]
-        self.pass1_cores = len(self._worker_coords) + 1
+        self.pass1_cores = len(self._worker_coords) + len(self._entropy_coords)
         self.pass2_cores = len(self._deblock_coords)
 
         if os.environ.get("TT_METAL_SIMULATOR"):
@@ -166,7 +183,7 @@ class HEVCEncoder:
         code = program_image()
         self._code_pages = pages(len(code) * 4, TILE)
         self._worker_grid = _coords_to_range_set(ttnn, self._worker_coords)
-        self._entropy_grid = _coords_to_range_set(ttnn, [self._entropy_coord])
+        self._entropy_grid = _coords_to_range_set(ttnn, self._entropy_coords)
         self._deblock_grid = _coords_to_range_set(ttnn, self._deblock_coords)
 
         self._reader_src = _inline_source(KERNELS / "reader.cpp")
@@ -186,9 +203,12 @@ class HEVCEncoder:
             self._unfiltered = self._allocate(self._ctu_bytes)
             self._recon = self._allocate(self._ctu_bytes)
             self._ref = self._allocate(self._ctu_bytes)
-            self._dmeta = self._allocate(max(PAGE, self._cols * self._rows * 8))
-            self._completion = self._allocate(PAGE)
-            self._output_pages = pages(max(16384, self._visible_bytes // 2), PAGE)
+            self._dmeta_row_stride = aligned(self._cols * 8, DMA_ALIGNMENT)
+            self._dmeta = self._allocate(max(PAGE, self._rows * self._dmeta_row_stride))
+            self._completion = self._upload_bytes(bytes(PAGE))
+            total_init_pages = pages(max(16384, self._visible_bytes // 2), PAGE)
+            self._slice_cap_pages = max(8, (total_init_pages + self._slice_count - 1) // self._slice_count)
+            self._output_pages = self._slice_cap_pages * self._slice_count
             self._output = self._allocate(self._output_pages * PAGE)
             rc_init = pack("<qQIIII8I", 0, 0, self._init_qp, self._target_bps, 0, self._init_qp, *([0] * 8))
             self._rc = self._upload_bytes(rc_init)
@@ -251,6 +271,7 @@ class HEVCEncoder:
             self._width, self._height, self._init_qp, self._tag, int(is_p), poc,
             0, workers, self._output_pages, self._wait_unit,
             self._rc.buffer_address(), self._fps_num, self._fps_den, self._init_qp, db_pass,
+            0, self._slice_count, 0, self._rows, self._slice_cap_pages,
         ]
 
     def _cb(self, grid, index: int, dtype, page_bytes: int, total_bytes: int):
@@ -279,14 +300,21 @@ class HEVCEncoder:
         tt = self._tt
         ct = self._ct_args()
         workers = len(self._worker_coords)
-        ex, ey = self._entropy_coord
 
         base_worker = self._base_args(source, self._unfiltered, is_p=is_p, poc=poc, workers=workers)
         base_entropy = self._base_args(self._output, self._unfiltered, is_p=is_p, poc=poc, workers=workers)
         e_rt, e_rt2 = tt.RuntimeArgs(), tt.RuntimeArgs()
-        padded_e = base_entropy + [0] * (RUNTIME_SLOTS - len(base_entropy))
-        e_rt[ex][ey] = padded_e
-        e_rt2[ex][ey] = list(padded_e)
+        for sid, (ex, ey) in enumerate(self._entropy_coords):
+            r0, r1 = self._slice_rows[sid]
+            args = list(base_entropy)
+            args[22] = sid
+            args[23] = self._slice_count
+            args[24] = r0
+            args[25] = r1
+            args[26] = self._slice_cap_pages
+            padded_e = args + [0] * (RUNTIME_SLOTS - len(args))
+            e_rt[ex][ey] = padded_e
+            e_rt2[ex][ey] = list(padded_e)
 
         e_reader = self._kernel(self._entropy_reader_src, self._entropy_grid, ct, e_rt, tt.ReaderConfigDescriptor())
         e_writer = self._kernel(self._entropy_writer_src, self._entropy_grid, ct, e_rt2, tt.WriterConfigDescriptor())
@@ -301,12 +329,21 @@ class HEVCEncoder:
                     self._code, self._ref, self._dmeta, self._rc], desc
 
         w_rt, w_rt2 = tt.RuntimeArgs(), tt.RuntimeArgs()
-        for rank, (x, y) in enumerate(self._worker_coords):
-            args = list(base_worker)
-            args[13] = rank
-            padded = args + [0] * (RUNTIME_SLOTS - len(args))
-            w_rt[x][y] = padded
-            w_rt2[x][y] = list(padded)
+        for sid, grp in enumerate(self._slice_workers):
+            r0, r1 = self._slice_rows[sid]
+            sw = len(grp)
+            for rank, (x, y) in enumerate(grp):
+                args = list(base_worker)
+                args[13] = rank
+                args[14] = sw
+                args[22] = sid
+                args[23] = self._slice_count
+                args[24] = r0
+                args[25] = r1
+                args[26] = self._slice_cap_pages
+                padded = args + [0] * (RUNTIME_SLOTS - len(args))
+                w_rt[x][y] = padded
+                w_rt2[x][y] = list(padded)
 
         reader = self._kernel(self._reader_src, self._worker_grid, ct, w_rt, tt.ReaderConfigDescriptor())
         writer = self._kernel(self._writer_src, self._worker_grid, ct, w_rt2, tt.WriterConfigDescriptor())
@@ -375,11 +412,13 @@ class HEVCEncoder:
             buffers, desc = self._build_pass1(source, analyze=True, is_p=is_p, poc=poc)
             dev_s = self._run_op(buffers, desc)
             status, size, level, next_qp, used_qp, debt = unpack_from("<5Iq", self._download(self._completion))
-            if status == 1 and size > self._output_pages * PAGE:
+            if status == 1 and size > 0:
+                new_cap_pages = max(self._slice_cap_pages * 2, pages((size + self._slice_count - 1) // self._slice_count, PAGE))
                 self._tt.deallocate(self._output)
                 self._output = None
-                self._output = self._allocate(size)
-                self._output_pages = pages(size, PAGE)
+                self._slice_cap_pages = new_cap_pages
+                self._output_pages = new_cap_pages * self._slice_count
+                self._output = self._allocate(self._output_pages * PAGE)
                 buffers, desc = self._build_pass1(source, analyze=False, is_p=is_p, poc=poc)
                 dev_s += self._run_op(buffers, desc)
                 status, size, level, next_qp, used_qp, debt = unpack_from("<5Iq", self._download(self._completion))

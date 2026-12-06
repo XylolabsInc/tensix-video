@@ -32,6 +32,11 @@ enum Arg : unsigned {
     pic_fps_den = 19,
     pic_init_qp = 20,
     db_pass = 21,          // 0=vertical 8x8 edges (Pass 2A), 1=horizontal 8x8 edges (Pass 2B)
+    slice_id = 22,         // 0..slice_count-1
+    slice_count = 23,      // 1 (rows <= 24) or 5 (rows >= 25)
+    slice_row0 = 24,       // inclusive first CTU row in this slice
+    slice_row1 = 25,       // exclusive last CTU row in this slice
+    slice_cap_pages = 26,  // per-slice page capacity in stream_buffer
 };
 
 constexpr unsigned record_cb = 8;
@@ -96,12 +101,27 @@ bool wait_record(const Access &slots, unsigned index, uint32_t tag, void *scratc
     }
 }
 
+template<class Access>
+bool wait_slice_done(const Access &done, unsigned sid, uint32_t tag, SliceDone *scratch,
+                     uint32_t start_wall, uint32_t budget) {
+    auto *word = reinterpret_cast<volatile uint32_t *>(&scratch->tag);
+    for (;;) {
+        read_bytes(done, sid * dma_alignment, scratch, dma_alignment);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        if (*word == tag)
+            return true;
+        if (budget && uint32_t(wall_units() - start_wall) > budget)
+            return false;
+    }
+}
+
 }  // namespace hevcenc
 
 extern "C" __attribute__((used, noinline)) void hevcenc_thread();
 
 __attribute__((naked, noinline, noipa)) static void hevcenc_on_stack(uint32_t) {
-    asm volatile("mv t0, sp\n mv sp, x10\n addi sp, sp, -16\n sw t0, 0(sp)\n sw ra, 4(sp)\n"
+    asm volatile("mv t0, sp\n mv sp, a0\n addi sp, sp, -16\n sw t0, 0(sp)\n sw ra, 4(sp)\n"
                  "jal ra, hevcenc_thread\n lw ra, 4(sp)\n lw sp, 0(sp)\n ret\n");
 }
 

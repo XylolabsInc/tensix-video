@@ -67,7 +67,30 @@ struct Picture {
         if (plane == 1) return y_bytes;
         return y_bytes + ctu_stride(1) * ctu_height(1);
     }
+    constexpr unsigned dmeta_row_stride() const {
+        const unsigned raw = cols() * 8u;
+        return (raw + dma_alignment - 1u) / dma_alignment * dma_alignment;
+    }
 };
+
+constexpr unsigned max_slices = 5;
+inline unsigned slice_count_for_rows(unsigned rows) {
+    return rows >= 25u ? 5u : 1u;
+}
+inline unsigned slice_row_start(unsigned rows, unsigned sid, unsigned scnt) {
+    return (rows * sid) / scnt;
+}
+inline unsigned slice_row_end(unsigned rows, unsigned sid, unsigned scnt) {
+    return (rows * (sid + 1u)) / scnt;
+}
+
+struct alignas(dma_alignment) SliceDone {
+    uint32_t tag;
+    uint32_t status;
+    uint32_t bytes;
+    uint32_t pad[13];
+};
+static_assert(sizeof(SliceDone) == dma_alignment);
 
 constexpr unsigned pixel_offset(unsigned plane) {
     return plane == 0 ? 0u : (plane == 1 ? 256u : 320u);
@@ -84,7 +107,7 @@ inline int16_t clip_s16(int v) {
 }
 inline int minimum(int a, int b) { return a < b ? a : b; }
 inline int maximum(int a, int b) { return a > b ? a : b; }
-inline int iabs(int v) { return v < 0 ? -v : v; }
+inline int iabs(int v) { const int m = v >> 31; return (v ^ m) - m; }
 
 struct alignas(dma_alignment) Edges {
     uint8_t y[16];

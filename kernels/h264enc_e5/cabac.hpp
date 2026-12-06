@@ -552,30 +552,48 @@ public:
 };
 
 template<class Sink, class Records>
-inline bool write_access_unit_cabac(Sink &sink, Records &records, const Picture &p, unsigned level) {
+inline bool write_slice_cabac(Sink &sink, Records &records, const Picture &p, unsigned level,
+                              unsigned y0, unsigned y1, bool emit_ps) {
     AnnexB<Sink> bits(sink);
-    if (!p.is_p)
+    if (emit_ps && !p.is_p)
         parameter_sets(bits, p, level);
-    start_slice(bits, p);
+    const unsigned cols = p.cols();
+    start_slice(bits, p, y0 * cols);
     bits.cabac_align();
 
     CabacCoder<Sink> coder(bits);
     coder.init(p.is_p != 0, int(p.qp));
     CabacContext ctx;
-    const unsigned cols = p.cols(), rows = p.rows(), total = cols * rows;
+    const unsigned slice_rows = y1 - y0;
+    const unsigned slice_mbs = slice_rows * cols;
 
-    records.begin();
-    for (unsigned y = 0, idx = 0; y < rows; ++y) {
+    for (unsigned ry = 0, idx = 0; ry < slice_rows; ++ry) {
         for (unsigned x = 0; x < cols; ++x, ++idx) {
             const Record *m = records.next();
             if (!m)
                 return false;
-            ctx.macroblock(coder, *m, x, y, p.is_p != 0);
+            ctx.macroblock(coder, *m, x, ry, p.is_p != 0);
             records.release();
-            coder.terminate(idx + 1 == total ? 1u : 0u);
+            coder.terminate(idx + 1 == slice_mbs ? 1u : 0u);
         }
     }
-    coder.pad_zero_words(total);
+    coder.pad_zero_words(slice_mbs);
+    return true;
+}
+
+template<class Sink, class Records>
+inline bool write_access_unit_cabac(Sink &sink, Records &records, const Picture &p, unsigned level,
+                                    unsigned num_slices = 1) {
+    const unsigned rows = p.rows();
+    if (num_slices < 1) num_slices = 1;
+    if (num_slices > rows) num_slices = rows;
+    records.begin();
+    for (unsigned s = 0; s < num_slices; ++s) {
+        const unsigned y0 = (s * rows) / num_slices;
+        const unsigned y1 = ((s + 1) * rows) / num_slices;
+        if (!write_slice_cabac(sink, records, p, level, y0, y1, s == 0))
+            return false;
+    }
     return true;
 }
 

@@ -154,10 +154,10 @@ inline void parameter_sets(AnnexB<Sink> &b, const Picture &p, unsigned level) {
 }
 
 template<class Sink>
-inline void start_slice(AnnexB<Sink> &b, const Picture &p) {
+inline void start_slice(AnnexB<Sink> &b, const Picture &p, unsigned first_mb = 0) {
     if (!p.is_p) {
         b.nal(0x65);                // IDR slice (nal_ref_idc=3, nal_unit_type=5)
-        b.ue(0);                    // first_mb_in_slice
+        b.ue(first_mb);             // first_mb_in_slice
         b.ue(7);                    // I slice, same type for entire picture
         b.ue(0);                    // pic_parameter_set_id
         b.bits(0, 4);               // frame_num = 0
@@ -166,7 +166,7 @@ inline void start_slice(AnnexB<Sink> &b, const Picture &p) {
         b.se(int(p.qp) - int(p.init_qp));  // slice_qp_delta
     } else {
         b.nal(0x41);                // Non-IDR reference slice (nal_ref_idc=2, nal_unit_type=1)
-        b.ue(0);                    // first_mb_in_slice
+        b.ue(first_mb);             // first_mb_in_slice
         b.ue(5);                    // P slice, same type for entire picture
         b.ue(0);                    // pic_parameter_set_id
         b.bits(p.frame_num & 15, 4);// frame_num mod 16

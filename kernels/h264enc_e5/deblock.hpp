@@ -48,18 +48,17 @@ inline unsigned derive_bs(const DeblockMeta &mp, const DeblockMeta &mq,
 
 inline void filter_sample_luma(uint8_t *edge_q0, int step, unsigned bs,
                                int alpha, int beta, int tc0_val) {
-    const int p3 = edge_q0[-4 * step];
-    const int p2 = edge_q0[-3 * step];
-    const int p1 = edge_q0[-2 * step];
     const int p0 = edge_q0[-1 * step];
     const int q0 = edge_q0[0];
+    if (magnitude(p0 - q0) >= alpha)
+        return;
+    const int p1 = edge_q0[-2 * step];
     const int q1 = edge_q0[1 * step];
-    const int q2 = edge_q0[2 * step];
-    const int q3 = edge_q0[3 * step];
-
-    if (magnitude(p0 - q0) >= alpha || magnitude(p1 - p0) >= beta || magnitude(q1 - q0) >= beta)
+    if (magnitude(p1 - p0) >= beta || magnitude(q1 - q0) >= beta)
         return;
 
+    const int p2 = edge_q0[-3 * step];
+    const int q2 = edge_q0[2 * step];
     const bool ap = magnitude(p2 - p0) < beta;
     const bool aq = magnitude(q2 - q0) < beta;
 
@@ -80,6 +79,7 @@ inline void filter_sample_luma(uint8_t *edge_q0, int step, unsigned bs,
     } else {
         const bool small_gap = magnitude(p0 - q0) < ((alpha >> 2) + 2);
         if (ap && small_gap) {
+            const int p3 = edge_q0[-4 * step];
             edge_q0[-1 * step] = uint8_t((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
             edge_q0[-2 * step] = uint8_t((p2 + p1 + p0 + q0 + 2) >> 2);
             edge_q0[-3 * step] = uint8_t((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
@@ -87,6 +87,7 @@ inline void filter_sample_luma(uint8_t *edge_q0, int step, unsigned bs,
             edge_q0[-1 * step] = uint8_t((2 * p1 + p0 + q1 + 2) >> 2);
         }
         if (aq && small_gap) {
+            const int q3 = edge_q0[3 * step];
             edge_q0[0] = uint8_t((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
             edge_q0[1 * step] = uint8_t((p0 + q0 + q1 + q2 + 2) >> 2);
             edge_q0[2 * step] = uint8_t((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);

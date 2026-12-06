@@ -9,28 +9,26 @@
 namespace h264enc {
 
 class TileMath {
-    volatile int32_t *tile[3];
+    int32_t *tile[3];
 
     void begin(unsigned mask) {
         for (unsigned i = 0; i < 3; ++i) {
             if (mask & (1u << i)) {
                 cb_reserve_back(i, 1);
-                tile[i] = reinterpret_cast<volatile int32_t *>(get_write_ptr(i));
+                tile[i] = reinterpret_cast<int32_t *>(get_write_ptr(i));
             }
         }
-    }
-
-    inline void put(unsigned input, unsigned pos, unsigned lane, int32_t value) {
-        tile[input][lane_offset(pos, lane)] = value;
     }
 
     static void signal(uint32_t word) {
         cb_reserve_back(control_cb, 1);
         *reinterpret_cast<volatile uint32_t *>(get_write_ptr(control_cb)) = word;
+        asm volatile("fence" ::: "memory");
         cb_push_back(control_cb, 1);
     }
 
-    const volatile int32_t *run(uint32_t cmd, unsigned mask) {
+    const int32_t *run(uint32_t cmd, unsigned mask) {
+        asm volatile("fence" ::: "memory");
         for (unsigned i = 0; i < 3; ++i) {
             if (mask & (1u << i))
                 cb_push_back(i, 1);
@@ -38,15 +36,15 @@ class TileMath {
         signal(cmd | (mask << 8));
         cb_wait_front(result_cb, 1);
         invalidate_l1_cache();
-        return reinterpret_cast<const volatile int32_t *>(get_read_ptr(result_cb));
+        asm volatile("fence" ::: "memory");
+        return reinterpret_cast<const int32_t *>(get_read_ptr(result_cb));
     }
 
     static void release() { cb_pop_front(result_cb, 1); }
 
-    // Unrolled 24-block (16 Y + 4 U + 4 V) 4x4 packer eliminating y/4, y%4, x/4, x%4 ops.
-    inline void pack_24_pair(const uint8_t *src, const uint8_t *pred) {
-        volatile int32_t *t0 = tile[0];
-        volatile int32_t *t1 = tile[1];
+    inline void pack_24_pair(const uint8_t * __restrict__ src, const uint8_t * __restrict__ pred) {
+        int32_t * __restrict__ t0 = tile[0];
+        int32_t * __restrict__ t1 = tile[1];
         for (unsigned by = 0; by < 4; ++by) {
             for (unsigned bx = 0; bx < 4; ++bx) {
                 const unsigned blk = by * 4 + bx;
@@ -92,6 +90,8 @@ class TileMath {
         }
     }
 
+    static inline constexpr uint8_t cls_lut[16] = {0, 2, 0, 2, 2, 1, 2, 1, 0, 2, 0, 2, 2, 1, 2, 1};
+
 public:
     unsigned sad(const uint8_t *source, const uint8_t *pred, unsigned count) {
         return fast_sad_u8(source, pred, count);
@@ -104,9 +104,9 @@ public:
     void transform(int blocks[24][16], const uint8_t *src, const uint8_t *pred) {
         begin(3);
         pack_24_pair(src, pred);
-        const auto *out = run(op_forward, 3);
+        const int32_t * __restrict__ out = run(op_forward, 3);
         for (unsigned b = 0; b < 24; ++b) {
-            int *dst = blocks[b];
+            int * __restrict__ dst = blocks[b];
             for (unsigned i = 0; i < 16; ++i)
                 dst[i] = out[lane_offset(i, b)];
         }
@@ -120,31 +120,34 @@ public:
         const int chroma_bias = 1 << (s_chroma - 1);
         const int luma_fac = 1 << (luma / 6);
         const int chroma_fac = 1 << (chroma / 6);
-        const int *luma_m = multiplier[luma % 6];
-        const int *chroma_m = multiplier[chroma % 6];
-        const int *luma_inv = inverse_multiplier[luma % 6];
-        const int *chroma_inv = inverse_multiplier[chroma % 6];
-        const int luma_deq[3] = {luma_fac * luma_inv[0], luma_fac * luma_inv[1], luma_fac * luma_inv[2]};
-        const int chroma_deq[3] = {chroma_fac * chroma_inv[0], chroma_fac * chroma_inv[1], chroma_fac * chroma_inv[2]};
+        int lm[16], ld[16], cm[16], cd[16];
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned c = cls_lut[i];
+            lm[i] = multiplier[luma % 6][c];
+            ld[i] = inverse_multiplier[luma % 6][c] * luma_fac;
+            cm[i] = multiplier[chroma % 6][c];
+            cd[i] = inverse_multiplier[chroma % 6][c] * chroma_fac;
+        }
         for (unsigned b = 0; b < 24; ++b) {
             const bool is_y = b < 16;
             const unsigned shift = is_y ? s_luma : s_chroma;
             const int bias = is_y ? luma_bias : chroma_bias;
-            const int *m_row = is_y ? luma_m : chroma_m;
-            const int *deq_row = is_y ? luma_deq : chroma_deq;
+            const int *m_row = is_y ? lm : cm;
+            const int *deq_row = is_y ? ld : cd;
             int *blk = blocks[b];
             int16_t *ac = record.ac[b];
             ac[0] = 0;
             unsigned nz = 0;
             for (unsigned i = 1; i < 16; ++i) {
                 const int v = blk[i];
-                const unsigned cls = coefficient_class(i);
-                const int a = ((v < 0 ? -v : v) * m_row[cls] + bias) >> shift;
+                const int mv = v >> 31;
+                const int av = (v ^ mv) - mv;
+                const int a = (av * m_row[i] + bias) >> shift;
                 if (a) {
-                    const int level = level_bound(v < 0 ? -a : a);
+                    const int level = level_bound((a ^ mv) - mv);
                     ac[i] = int16_t(level);
                     ++nz;
-                    blk[i] = level * deq_row[cls];
+                    blk[i] = level * deq_row[i];
                 } else {
                     ac[i] = 0;
                     blk[i] = 0;
@@ -161,33 +164,35 @@ public:
         const int chroma_bias = 1 << (s_chroma - 1);
         const int luma_fac = 1 << (luma / 6);
         const int chroma_fac = 1 << (chroma / 6);
-        const int *luma_m = multiplier[luma % 6];
-        const int *chroma_m = multiplier[chroma % 6];
-        const int *luma_inv = inverse_multiplier[luma % 6];
-        const int *chroma_inv = inverse_multiplier[chroma % 6];
-        const int luma_deq[3] = {luma_fac * luma_inv[0], luma_fac * luma_inv[1], luma_fac * luma_inv[2]};
-        const int chroma_deq[3] = {chroma_fac * chroma_inv[0], chroma_fac * chroma_inv[1], chroma_fac * chroma_inv[2]};
+        int lm[16], ld[16], cm[16], cd[16];
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned c = cls_lut[i];
+            lm[i] = multiplier[luma % 6][c];
+            ld[i] = inverse_multiplier[luma % 6][c] * luma_fac;
+            cm[i] = multiplier[chroma % 6][c];
+            cd[i] = inverse_multiplier[chroma % 6][c] * chroma_fac;
+        }
         for (unsigned b = 0; b < 24; ++b) {
             const bool is_y = b < 16;
             const unsigned shift = is_y ? s_luma : s_chroma;
             const int bias = is_y ? luma_bias : chroma_bias;
-            const int *m_row = is_y ? luma_m : chroma_m;
-            const int *deq_row = is_y ? luma_deq : chroma_deq;
+            const int *m_row = is_y ? lm : cm;
+            const int *deq_row = is_y ? ld : cd;
             const unsigned start = is_y ? 0 : 1;
             int *blk = blocks[b];
             int16_t *ac = record.ac[b];
-            if (start)
-                ac[0] = 0;
+            if (start) ac[0] = 0;
             unsigned nz = 0;
             for (unsigned i = start; i < 16; ++i) {
                 const int v = blk[i];
-                const unsigned cls = coefficient_class(i);
-                const int a = ((v < 0 ? -v : v) * m_row[cls] + bias) >> shift;
+                const int mv = v >> 31;
+                const int av = (v ^ mv) - mv;
+                const int a = (av * m_row[i] + bias) >> shift;
                 if (a) {
-                    const int level = level_bound(v < 0 ? -a : a);
+                    const int level = level_bound((a ^ mv) - mv);
                     ac[i] = int16_t(level);
                     ++nz;
-                    blk[i] = level * deq_row[cls];
+                    blk[i] = level * deq_row[i];
                 } else {
                     ac[i] = 0;
                     blk[i] = 0;
@@ -197,10 +202,10 @@ public:
         }
     }
 
-    void reconstruct(uint8_t *dst, int blocks[24][16], const uint8_t *pred) {
+    void reconstruct(uint8_t * __restrict__ dst, int blocks[24][16], const uint8_t * __restrict__ pred) {
         begin(3);
-        volatile int32_t *t0 = tile[0];
-        volatile int32_t *t1 = tile[1];
+        int32_t * __restrict__ t0 = tile[0];
+        int32_t * __restrict__ t1 = tile[1];
         for (unsigned by = 0; by < 4; ++by) {
             for (unsigned bx = 0; bx < 4; ++bx) {
                 const unsigned blk = by * 4 + bx;
@@ -242,7 +247,7 @@ public:
                 }
             }
         }
-        const auto *out = run(op_inverse, 3);
+        const int32_t * __restrict__ out = run(op_inverse, 3);
         for (unsigned by = 0; by < 4; ++by) {
             for (unsigned bx = 0; bx < 4; ++bx) {
                 const unsigned blk = by * 4 + bx;

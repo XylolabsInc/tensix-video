@@ -8,8 +8,8 @@ namespace {
 using namespace h264enc;
 
 constexpr unsigned ref_pad = dma_alignment;
-constexpr unsigned strip_y_max_stride = max_width + 2 * ref_pad;         // 2048 B @ 1080p
-constexpr unsigned strip_uv_max_stride = max_width / 2 + 2 * ref_pad;    // 1088 B @ 1080p
+constexpr unsigned strip_y_max_stride = max_width + 2 * ref_pad;
+constexpr unsigned strip_uv_max_stride = max_width / 2 + 2 * ref_pad;
 
 struct alignas(dma_alignment) WorkerScratch {
     Pixels pixels;
@@ -38,13 +38,8 @@ void load_row_source_strip(const Access &src, const Picture &p, unsigned y, Work
         unsigned prev_sy = ~0u;
         for (unsigned r = 0; r < span; ++r) {
             const unsigned sy = minimum(y * span + r, vh - 1);
-            uint8_t *row_dst = dst + r * stride;
-            if (sy == prev_sy) {
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                const uint8_t *prev_dst = dst + (r - 1) * stride;
-                for (unsigned c = 0; c < stride; ++c) row_dst[c] = prev_dst[c];
-            } else {
+            if (sy != prev_sy) {
+                uint8_t *row_dst = dst + r * stride;
                 for (unsigned col = 0; col < stride; col += dma_alignment)
                     read_bytes(src, base_off + sy * stride + col, row_dst + col, dma_alignment);
                 prev_sy = sy;
@@ -52,6 +47,18 @@ void load_row_source_strip(const Access &src, const Picture &p, unsigned y, Work
         }
         noc_async_read_barrier();
         invalidate_l1_cache();
+        prev_sy = ~0u;
+        for (unsigned r = 0; r < span; ++r) {
+            const unsigned sy = minimum(y * span + r, vh - 1);
+            uint8_t *row_dst = dst + r * stride;
+            if (sy == prev_sy) {
+                const uint32_t *prev_w = reinterpret_cast<const uint32_t *>(dst + (r - 1) * stride);
+                uint32_t *cur_w = reinterpret_cast<uint32_t *>(row_dst);
+                for (unsigned c = 0; c < stride / 4; ++c) cur_w[c] = prev_w[c];
+            } else {
+                prev_sy = sy;
+            }
+        }
         const unsigned mb_w = p.mb_width(plane);
         if (vw < mb_w) {
             for (unsigned r = 0; r < span; ++r) {
@@ -67,21 +74,19 @@ inline void copy_mb_source_from_strip(const Picture &p, unsigned x, WorkerScratc
     const unsigned sy = p.stride(0), su = p.stride(1), sv = p.stride(2);
     const uint8_t *sry = ws.src_y + x * 16;
     for (unsigned i = 0; i < 16; ++i) {
-        const uint8_t *sr = sry + i * sy;
-        uint8_t *dr = ws.pixels.source + i * 16;
-        for (unsigned j = 0; j < 16; ++j) dr[j] = sr[j];
+        const auto *sr = reinterpret_cast<const uint32_t *>(sry + i * sy);
+        auto *dr = reinterpret_cast<uint32_t *>(ws.pixels.source + i * 16);
+        dr[0] = sr[0]; dr[1] = sr[1]; dr[2] = sr[2]; dr[3] = sr[3];
     }
     const uint8_t *sru = ws.src_u + x * 8;
     const uint8_t *srv = ws.src_v + x * 8;
     for (unsigned i = 0; i < 8; ++i) {
-        const uint8_t *ru = sru + i * su;
-        const uint8_t *rv = srv + i * sv;
-        uint8_t *du = ws.pixels.source + 256 + i * 8;
-        uint8_t *dv = ws.pixels.source + 320 + i * 8;
-        for (unsigned j = 0; j < 8; ++j) {
-            du[j] = ru[j];
-            dv[j] = rv[j];
-        }
+        const auto *ru = reinterpret_cast<const uint32_t *>(sru + i * su);
+        const auto *rv = reinterpret_cast<const uint32_t *>(srv + i * sv);
+        auto *du = reinterpret_cast<uint32_t *>(ws.pixels.source + 256 + i * 8);
+        auto *dv = reinterpret_cast<uint32_t *>(ws.pixels.source + 320 + i * 8);
+        du[0] = ru[0]; du[1] = ru[1];
+        dv[0] = rv[0]; dv[1] = rv[1];
     }
 }
 
@@ -92,6 +97,19 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
     const int pw = int(p.mb_width(plane)), ph = int(p.mb_height(plane));
     const unsigned dram_stride = p.mb_stride(plane), base_off = p.mb_offset(plane);
     int prev_sy = -1;
+    // Issue all unique DRAM row reads asynchronously, ONE barrier per plane!
+    for (unsigned r = 0; r < win_h; ++r) {
+        const int sy = clamp_int(oy + int(r), 0, ph - 1);
+        if (sy != prev_sy) {
+            uint8_t *row_dst = dst + r * dst_stride + ref_pad;
+            for (unsigned col = 0; col < dram_stride; col += dma_alignment)
+                read_bytes(ref, base_off + unsigned(sy) * dram_stride + col, row_dst + col, dma_alignment);
+            prev_sy = sy;
+        }
+    }
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    prev_sy = -1;
     for (unsigned r = 0; r < win_h; ++r) {
         const int sy = clamp_int(oy + int(r), 0, ph - 1);
         uint8_t *row_dst = dst + r * dst_stride;
@@ -100,11 +118,6 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
             for (unsigned c = ref_pad - lpad; c < ref_pad + unsigned(pw) + rpad; ++c)
                 row_dst[c] = prev[c];
         } else {
-            for (unsigned col = 0; col < dram_stride; col += dma_alignment)
-                read_bytes(ref, base_off + unsigned(sy) * dram_stride + col,
-                           row_dst + ref_pad + col, dma_alignment);
-            noc_async_read_barrier();
-            invalidate_l1_cache();
             const uint8_t lval = row_dst[ref_pad];
             for (unsigned k = 1; k <= lpad; ++k) row_dst[ref_pad - k] = lval;
             const uint8_t rval = row_dst[ref_pad + unsigned(pw) - 1];
@@ -136,11 +149,13 @@ extern "C" void h264enc_thread() {
     cb_reserve_back(scratch_cb, 1);
     auto &ws = *reinterpret_cast<WorkerScratch *>(aligned_slot(get_write_ptr(scratch_cb)));
 
-    // Device-owned QP broadcast from persistent RateControlState.
     read_bytes(rc_acc, 0, &ws.rc, dma_alignment);
     noc_async_read_barrier();
     invalidate_l1_cache();
     p.qp = ws.rc.next_qp;
+
+    unsigned y0 = 0, y1 = p.rows();
+    slice_row_bounds(p.rows(), arg(slice_id), arg(num_slices), y0, y1);
 
     alignas(dma_alignment) uint32_t ready[dma_alignment / sizeof(uint32_t)];
     Edges left{};
@@ -148,8 +163,7 @@ extern "C" void h264enc_thread() {
     TileMath math;
     bool aborted = false;
 
-    for (unsigned y = arg(worker); y < p.rows() && !aborted; y += arg(workers)) {
-        // Cache entire row's source strip and P-reference search band in L1 once per row.
+    for (unsigned y = y0 + arg(worker); y < y1 && !aborted; y += arg(workers)) {
         load_row_source_strip(source, p, y, ws);
         unsigned ry_stride = 0, ruv_stride = 0;
         if (p.is_p)
@@ -162,7 +176,7 @@ extern "C" void h264enc_thread() {
             const MotionInfo *mv_c_ptr = nullptr;
             const MotionInfo *mv_d_ptr = nullptr;
 
-            if (y) {
+            if (y > y0) {
                 const unsigned previous = (y - 1) * p.cols();
                 const unsigned dependency = previous + x + (x + 1 < p.cols());
                 if (!wait_record(slots, dependency, p.tag, ready, start_wall, budget)) {

@@ -12,10 +12,17 @@ enum Argument : unsigned {
     code_buffer, ref_buffer, dmeta_buffer, rc_buffer,
     width, height, fps_num, fps_den, quantizer, picture_tag,
     is_p, frame_num, idr_pic_id, deblock_flag, cabac_flag, init_qp_arg,
-    worker, workers, output_pages, wait_unit
+    worker, workers, output_pages, wait_unit, slice_id, num_slices
 };
 
 inline unsigned arg(Argument index) { return get_arg_val<uint32_t>(index); }
+
+inline void slice_row_bounds(unsigned rows, unsigned sid, unsigned ns, unsigned &y0, unsigned &y1) {
+    if (ns < 1) ns = 1;
+    if (ns > rows) ns = rows;
+    y0 = (sid * rows) / ns;
+    y1 = ((sid + 1) * rows) / ns;
+}
 
 inline Picture picture_args() {
     return {
@@ -86,7 +93,7 @@ inline constexpr unsigned stack_bytes = 12288;
 extern "C" __attribute__((used, noinline)) void h264enc_thread();
 
 __attribute__((naked, noinline, noipa)) static void h264enc_on_stack(uint32_t) {
-    asm volatile("mv t0, sp\n mv sp, x10\n addi sp, sp, -16\n sw t0, 0(sp)\n sw ra, 4(sp)\n"
+    asm volatile("mv t0, sp\n mv sp, a0\n addi sp, sp, -16\n sw t0, 0(sp)\n sw ra, 4(sp)\n"
                  "jal ra, h264enc_thread\n lw ra, 4(sp)\n lw sp, 0(sp)\n ret\n");
 }
 

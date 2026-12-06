@@ -40,7 +40,9 @@ extern "C" void h264enc_thread() {
     const auto slots = dram(record_buffer), recon = dram(recon_buffer);
     VisibleRows visible{};
     bool aborted = false;
-    for (unsigned y = arg(worker); y < p.rows() && !aborted; y += arg(workers)) {
+    unsigned y0 = 0, y1 = p.rows();
+    slice_row_bounds(p.rows(), arg(slice_id), arg(num_slices), y0, y1);
+    for (unsigned y = y0 + arg(worker); y < y1 && !aborted; y += arg(workers)) {
         for (unsigned x = 0; x < p.cols(); ++x) {
             cb_wait_front(record_cb, 1);
             invalidate_l1_cache();

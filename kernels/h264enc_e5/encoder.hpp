@@ -50,6 +50,7 @@ struct Picture {
         return plane ? mb_plane_bytes(0) + (plane == 2 ? mb_plane_bytes(1) : 0) : 0;
     }
     unsigned mb_bytes() const { return mb_plane_bytes(0) + 2 * mb_plane_bytes(1); }
+    unsigned dmeta_row_stride() const { return align_up(cols() * 8u, dma_alignment); }
 
     bool valid() const {
         return width && height && !(width & 1) && !(height & 1) &&

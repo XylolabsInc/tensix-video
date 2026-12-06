@@ -157,14 +157,33 @@ class H264Encoder:
 
         grid = self._device.compute_with_storage_grid_size()
         gx, gy = int(grid.x), int(grid.y)
-        if gx * gy < 2:
+        total_cores = gx * gy
+        if total_cores < 2:
             raise ValueError(f"device grid {gx}x{gy} needs at least 2 cores")
         all_coords = [(x, y) for y in range(gy) for x in range(gx)]
-        self._entropy_coord = (gx - 1, gy - 1)
-        avail_workers = [c for c in all_coords if c != self._entropy_coord]
-        self._worker_coords = avail_workers[:min(len(avail_workers), self._rows)]
+        if self._rows >= 25 and total_cores >= 10:
+            self._num_slices = 5
+        elif self._rows >= 17 and total_cores >= 4:
+            self._num_slices = 2
+        else:
+            self._num_slices = 1
+        self._entropy_coords = all_coords[-self._num_slices:]
+        avail_workers = all_coords[:-self._num_slices]
+        self._worker_assignments: list[tuple[tuple[int, int], int, int, int]] = []
+        rem_workers = list(avail_workers)
+        for sid in range(self._num_slices):
+            y0 = (sid * self._rows) // self._num_slices
+            y1 = ((sid + 1) * self._rows) // self._num_slices
+            s_rows = y1 - y0
+            share = len(avail_workers) // self._num_slices + (1 if sid < (len(avail_workers) % self._num_slices) else 0)
+            nw = max(1, min(share, s_rows))
+            assigned = rem_workers[:nw]
+            rem_workers = rem_workers[nw:]
+            for r_idx, coord in enumerate(assigned):
+                self._worker_assignments.append((coord, sid, r_idx, nw))
+        self._worker_coords = [a[0] for a in self._worker_assignments]
         self._db_coords = all_coords[:min(len(all_coords), self._rows)]
-        self.active_pass1_cores = len(self._worker_coords) + 1
+        self.active_pass1_cores = len(self._worker_coords) + self._num_slices
         self.active_pass2_cores = len(self._db_coords)
 
         if os.environ.get("TT_METAL_SIMULATOR"):
@@ -175,8 +194,9 @@ class H264Encoder:
         code = program_image()
         self._code_pages = pages(len(code) * 4, TILE)
         self._worker_grid = _coords_to_range_set(ttnn, self._worker_coords)
-        self._entropy_grid = _coords_to_range_set(ttnn, [self._entropy_coord])
+        self._entropy_grid = _coords_to_range_set(ttnn, self._entropy_coords)
         self._deblock_grid = _coords_to_range_set(ttnn, self._db_coords)
+        self._entropy_scratch = max(2 * DMA_ALIGNMENT, aligned(self._cols * 8, DMA_ALIGNMENT) + DMA_ALIGNMENT)
 
         self._reader_src = _inline_source(KERNELS / "reader.cpp")
         self._writer_src = _inline_source(KERNELS / "writer.cpp")
@@ -195,7 +215,8 @@ class H264Encoder:
             self._unfiltered = self._allocate(self._mb_bytes)
             self._recon = self._allocate(self._mb_bytes)
             self._ref = self._allocate(self._mb_bytes)
-            self._dmeta = self._allocate(aligned(self._cols * self._rows * 8, PAGE))
+            dmeta_bytes = aligned(self._rows * aligned(self._cols * 8, DMA_ALIGNMENT), PAGE)
+            self._dmeta = self._allocate(dmeta_bytes)
             sync_pages = pages(self._rows * self._cols * (4 * DMA_ALIGNMENT), PAGE)
             self._db_sync = self._upload_u32(np.zeros((sync_pages, PAGE // 4), dtype="<u4"))
             rc_init = bytearray(PAGE)
@@ -203,7 +224,8 @@ class H264Encoder:
             self._rc = self._upload_bytes(rc_init)
             self._completion = self._allocate(PAGE)
             default_cap = max(256 * 1024, self._cols * self._rows * 512)
-            cap = default_cap if output_capacity is None else output_capacity
+            raw_cap = default_cap if output_capacity is None else output_capacity
+            cap = aligned(max(raw_cap, self._num_slices * PAGE), self._num_slices * PAGE)
             self._output = self._allocate(cap)
             self._output_pages = pages(cap, PAGE)
         except BaseException:
@@ -292,11 +314,12 @@ class H264Encoder:
         out_pages = self._output_pages
         ct = self._ct_args(source)
 
-        ex, ey = self._entropy_coord
-        entropy_rt = self._pad_rt([*common, 0, count, out_pages, self._wait_unit])
+        ns = self._num_slices
         er_args, ew_args = tt.RuntimeArgs(), tt.RuntimeArgs()
-        er_args[ex][ey] = entropy_rt
-        ew_args[ex][ey] = list(entropy_rt)
+        for sid, (ex, ey) in enumerate(self._entropy_coords):
+            row = self._pad_rt([*common, 0, count, out_pages, self._wait_unit, sid, ns])
+            er_args[ex][ey] = row
+            ew_args[ex][ey] = list(row)
 
         er_desc = self._kernel(self._entropy_reader_src, self._entropy_grid, ct, er_args, tt.ReaderConfigDescriptor())
         ew_desc = self._kernel(self._entropy_writer_src, self._entropy_grid, ct, ew_args, tt.WriterConfigDescriptor())
@@ -304,13 +327,13 @@ class H264Encoder:
         cbs = [
             self._cb(self._entropy_grid, 8, tt.int32, SLOT + DMA_ALIGNMENT, 2 * (SLOT + DMA_ALIGNMENT)),
             self._cb(self._entropy_grid, 10, tt.int32, STACK, STACK),
-            self._cb(self._entropy_grid, 11, tt.int32, 2 * DMA_ALIGNMENT, 2 * DMA_ALIGNMENT),
+            self._cb(self._entropy_grid, 11, tt.int32, self._entropy_scratch, self._entropy_scratch),
         ]
 
         if analyze:
             w_args, w_args2 = tt.RuntimeArgs(), tt.RuntimeArgs()
-            for w_idx, (x, y) in enumerate(self._worker_coords):
-                row = self._pad_rt([*common, w_idx, count, out_pages, self._wait_unit])
+            for (x, y), sid, r_idx, nw in self._worker_assignments:
+                row = self._pad_rt([*common, r_idx, nw, out_pages, self._wait_unit, sid, ns])
                 w_args[x][y] = row
                 w_args2[x][y] = list(row)
             r_desc = self._kernel(self._reader_src, self._worker_grid, ct, w_args, tt.ReaderConfigDescriptor())
@@ -346,7 +369,7 @@ class H264Encoder:
         ct = self._ct_args(self._unfiltered)
         db_args = tt.RuntimeArgs()
         for rank, (x, y) in enumerate(self._db_coords):
-            db_args[x][y] = self._pad_rt([*common, rank, db_count, 0, self._wait_unit])
+            db_args[x][y] = self._pad_rt([*common, rank, db_count, 0, self._wait_unit, 0, 1])
         r_desc = self._kernel(self._deblock_reader_src, self._deblock_grid, ct, db_args, tt.ReaderConfigDescriptor())
         cbs = [
             self._cb(self._deblock_grid, 9, tt.int32, STACK, STACK),
@@ -383,11 +406,12 @@ class H264Encoder:
             status, size, level, next_qp, used_qp, debt_lo, debt_hi = unpack_from(
                 "<7I", self._download(self._completion)
             )
-            if status == 1 and size > self._output_pages * PAGE:
+            if status == 1:
+                new_cap = aligned(max(size, self._output_pages * PAGE * 2), self._num_slices * PAGE)
                 self._tt.deallocate(self._output)
                 self._output = None
-                self._output = self._allocate(size)
-                self._output_pages = pages(size, PAGE)
+                self._output = self._allocate(new_cap)
+                self._output_pages = pages(new_cap, PAGE)
                 buffers, desc = self._build_pass1(source, analyze=False, is_p=is_p,
                                                   frame_num=frame_num, idr_pic_id=idr_pic_id)
                 dev_s += self._run_op(buffers, desc)

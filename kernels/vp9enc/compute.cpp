@@ -1,0 +1,54 @@
+#include "api/compute/common.h"
+#include "api/compute/tile_move_copy.h"
+#ifdef TRISC_MATH
+#include "llk_math_eltwise_unary_sfpu_params.h"
+static inline void issue(const volatile uint32_t* image, uint32_t entry) {
+    const volatile uint32_t* code = image + image[entry];
+    uint32_t count = image[entry + 1];
+    while (count >= 8) {
+#pragma GCC unroll 8
+        for (unsigned j = 0; j < 8; ++j) ckernel::instrn_buffer[0] = code[j];
+        code += 8;
+        count -= 8;
+    }
+    while (count--) ckernel::instrn_buffer[0] = *code++;
+}
+#endif
+#include "codec_state.h"
+
+void kernel_main() {
+    constexpr uint32_t code_pages = get_compile_time_arg_val(0);
+    compute_kernel_hw_startup(0, 16);
+    copy_init(0);
+    MATH((codec_vector_init()));
+    cb_wait_front(2, code_pages);
+    cb_wait_front(1, 1);
+    const uint32_t address = get_tile_address(2, 0);
+    const auto* image = reinterpret_cast<const volatile uint32_t*>(address);
+    for (;;) {
+        cb_wait_front(4, 1);
+        asm volatile("fence" ::: "memory");
+        const uint32_t command = read_tile_value(4, 0, 0);
+        cb_pop_front(4, 1);
+        if (command == 0xffffffffu) break;
+        cb_wait_front(0, 1);
+        cb_reserve_back(16, 1);
+        tile_regs_acquire();
+        copy_tile(0, 0, 0);
+        copy_tile(1, 0, 1);
+#ifdef TRISC_MATH
+        _llk_math_eltwise_sfpu_start_(0);
+        issue(image, 2u * (command & 3u));
+        _llk_math_eltwise_sfpu_done_();
+#endif
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(2, 16);
+        tile_regs_release();
+        cb_push_back(16, 1);
+        cb_pop_front(0, 1);
+    }
+    cb_pop_front(1, 1);
+    cb_pop_front(2, code_pages);
+    codec_finish();
+}

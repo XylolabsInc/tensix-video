@@ -1,0 +1,150 @@
+/* Shared Tensix kernel definitions for AV1 Main 8-bit Stages A3-A5 multi-core encoder. */
+#pragma once
+
+#include <stdint.h>
+
+namespace av1enc {
+
+constexpr uint32_t PAGE_BYTES = 1024u;
+constexpr uint32_t CODE_PAGE_BYTES = 4096u;
+constexpr uint32_t DMA_ALIGN = 64u;
+constexpr uint32_t SB_SLOT_BYTES = 20480u; /* 20 * 1024 B */
+constexpr uint32_t SB_SLOT_PAGES = SB_SLOT_BYTES / PAGE_BYTES;
+constexpr uint32_t SB_DATA_PAGES = 19u;    /* Av1SbRecord payload <= 19,456 B */
+constexpr uint32_t EC_BODY_BYTES = 262144u; /* 256 KiB CB 11 on entropy core only */
+
+constexpr uint32_t STATUS_OK = 0u;
+constexpr uint32_t STATUS_NEED_CAPACITY = 1u;
+constexpr uint32_t STATUS_TIMEOUT = 0x54494D45u; /* 'TIME' */
+
+constexpr uint32_t FLAG_ALLOW_HP = 1u << 0;
+constexpr uint32_t FLAG_SUBPEL   = 1u << 1;
+constexpr uint32_t FLAG_LOOP_FLT = 1u << 2;
+
+enum ArgIndex : uint32_t {
+    ARG_SOURCE_ADDR = 0,
+    ARG_REF_ADDR = 1,
+    ARG_RECORDS_ADDR = 2,
+    ARG_RECON_ADDR = 3,
+    ARG_OUTPUT_ADDR = 4,
+    ARG_COMPLETION_ADDR = 5,
+    ARG_CODE_ADDR = 6,
+    ARG_UNFILT_ADDR = 7,
+    ARG_CAND1_ADDR = 8,
+    ARG_CAND2_ADDR = 9,
+    ARG_RC_ADDR = 10,
+    ARG_WIDTH = 11,
+    ARG_HEIGHT = 12,
+    ARG_BASE_Q = 13,
+    ARG_TAG = 14,
+    ARG_IS_INTER = 15,
+    ARG_RANK = 16,
+    ARG_NUM_WORKERS = 17,
+    ARG_OUTPUT_PAGES = 18,
+    ARG_WAIT_UNIT = 19,
+    ARG_FLAGS = 20,
+    ARG_TARGET_BPS_LO = 21,
+    ARG_TARGET_BPS_HI = 22,
+    ARG_FPS_NUM = 23,
+    ARG_FPS_DEN = 24,
+    ARG_FRAME_TAG = 25,
+};
+
+enum TimeoutSite : uint32_t {
+    SITE_NONE = 0,
+    SITE_WORKER_ABOVE = 1,
+    SITE_WORKER_ABOVE_RIGHT = 2,
+    SITE_EC_SB = 3,
+    SITE_WORKER_LEFT = 4,
+    SITE_LF_ALL_SBS = 5,
+    SITE_LF_BARRIER = 6,
+    SITE_LF_SSE = 7,
+    SITE_LF_CHOICE = 8,
+};
+
+/* SFPU tile word index matching Blackhole 4-face 16x16 layout. */
+static inline unsigned sfpu_word(unsigned vec, unsigned lane) {
+    return 64u * (vec >> 1) + (vec & 1u) + 2u * lane;
+}
+
+static inline uint32_t l1_addr(const volatile void *p) {
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+}
+
+static inline uint32_t align_up(uint32_t x, uint32_t a) {
+    return (x + a - 1u) & ~(a - 1u);
+}
+
+static inline uint32_t min_u32(uint32_t a, uint32_t b) {
+    return a < b ? a : b;
+}
+
+static inline uint32_t wall_units() {
+    const auto *high = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_H);
+    const auto *low = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    uint32_t hi, lo;
+    do {
+        hi = *high;
+        asm volatile("" ::: "memory");
+        lo = *low;
+    } while (*high != hi);
+    return (hi << 24) | (lo >> 8);
+}
+
+template <class Access>
+static inline void read_dram_bytes(const Access &acc, uint32_t byte_offset, void *dst, uint32_t count) {
+    uint32_t dst_addr = l1_addr(dst);
+    while (count > 0u) {
+        uint32_t page = byte_offset / PAGE_BYTES;
+        uint32_t off = byte_offset % PAGE_BYTES;
+        uint32_t chunk = min_u32(count, PAGE_BYTES - off);
+        noc_async_read(acc.get_noc_addr(page, off), dst_addr, chunk);
+        byte_offset += chunk;
+        dst_addr += chunk;
+        count -= chunk;
+    }
+}
+
+template <class Access>
+static inline void write_dram_bytes(const Access &acc, uint32_t byte_offset, const void *src, uint32_t count) {
+    uint32_t src_addr = l1_addr(src);
+    while (count > 0u) {
+        uint32_t page = byte_offset / PAGE_BYTES;
+        uint32_t off = byte_offset % PAGE_BYTES;
+        uint32_t chunk = min_u32(count, PAGE_BYTES - off);
+        noc_async_write(src_addr, acc.get_noc_addr(page, off), chunk);
+        byte_offset += chunk;
+        src_addr += chunk;
+        count -= chunk;
+    }
+}
+
+template <class Access>
+static inline bool wait_dram_tag(const Access &records, uint32_t byte_offset, uint32_t expected_tag,
+                                 uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {
+    const uint32_t start = wall_units();
+    const auto *ready_ptr = reinterpret_cast<const volatile uint32_t *>(scratch64);
+    for (;;) {
+        read_dram_bytes(records, byte_offset, scratch64, DMA_ALIGN);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        if (*ready_ptr == expected_tag) {
+            return true;
+        }
+        uint32_t now = wall_units();
+        if ((now - start) >= wait_unit || (now - frame_start) >= 4u * wait_unit) {
+            return false;
+        }
+        for (uint32_t k = 0u; k < 128u; ++k) {
+            asm volatile("nop");
+        }
+    }
+}
+
+template <class Access>
+static inline bool wait_sb_ready(const Access &records, uint32_t sb_idx, uint32_t expected_tag,
+                                 uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {
+    return wait_dram_tag(records, sb_idx * SB_SLOT_BYTES, expected_tag, scratch64, frame_start, wait_unit);
+}
+
+}  // namespace av1enc

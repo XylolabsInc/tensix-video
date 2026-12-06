@@ -1,0 +1,286 @@
+#ifndef AV1ENC_EC_H
+#define AV1ENC_EC_H
+#include <stdint.h>
+
+/* Freestanding AV1 Spec v1.0.0 OBU bit writer and 15-bit symbol range encoder. */
+
+typedef struct {
+    uint8_t *buf;
+    uint32_t cap;
+    uint32_t byte_pos;
+    uint8_t cur;
+    uint8_t bit_pos;
+    int overflow;
+} Av1BitWriter;
+
+static inline void av1_bw_init(Av1BitWriter *w, uint8_t *buf, uint32_t cap) {
+    w->buf = buf; w->cap = cap; w->byte_pos = 0; w->cur = 0; w->bit_pos = 0; w->overflow = 0;
+}
+
+static inline void av1_bw_bit(Av1BitWriter *w, uint32_t bit) {
+    w->cur = (uint8_t)((w->cur << 1) | (bit & 1u));
+    if (++w->bit_pos == 8u) {
+        if (w->byte_pos < w->cap) w->buf[w->byte_pos++] = w->cur;
+        else w->overflow = 1;
+        w->cur = 0;
+        w->bit_pos = 0;
+    }
+}
+
+static inline void av1_bw_bits(Av1BitWriter *w, uint32_t val, unsigned n) {
+    for (unsigned i = n; i > 0u; --i) av1_bw_bit(w, (val >> (i - 1u)) & 1u);
+}
+
+static inline void av1_bw_align(Av1BitWriter *w) {
+    while (w->bit_pos) av1_bw_bit(w, 0);
+}
+
+static inline void av1_bw_trailing(Av1BitWriter *w) {
+    av1_bw_bit(w, 1);
+    av1_bw_align(w);
+}
+
+static inline uint32_t av1_leb128_write(uint8_t *dst, uint32_t val) {
+    uint32_t n = 0;
+    do {
+        uint8_t b = (uint8_t)(val & 0x7fu);
+        val >>= 7;
+        if (val) b |= 0x80u;
+        dst[n++] = b;
+    } while (val);
+    return n;
+}
+
+static inline uint32_t av1_tile_log2(uint32_t blk, uint32_t target) {
+    uint32_t k = 0;
+    while ((blk << k) < target) ++k;
+    return k;
+}
+
+/* Write Temporal Delimiter OBU (2 bytes: 0x12 0x00). */
+static inline uint32_t av1enc_write_td_obu(uint8_t *dst) {
+    dst[0] = 0x12u; /* OBU_TEMPORAL_DELIMITER=2, has_size=1 */
+    dst[1] = 0x00u;
+    return 2u;
+}
+
+/* Write Main 8-bit 4:2:0 64x64-SB Sequence Header OBU (section 5.5). */
+static inline uint32_t av1enc_write_seq_obu(uint8_t *dst, uint32_t width, uint32_t height) {
+    uint8_t body[32];
+    Av1BitWriter w;
+    av1_bw_init(&w, body, sizeof(body));
+    av1_bw_bits(&w, 0u, 3);             /* seq_profile = 0 (Main) */
+    av1_bw_bit(&w, 0u);                 /* still_picture = 0 */
+    av1_bw_bit(&w, 0u);                 /* reduced_still_picture_header = 0 */
+    av1_bw_bit(&w, 0u);                 /* timing_info_present_flag = 0 */
+    av1_bw_bit(&w, 0u);                 /* initial_display_delay_present_flag = 0 */
+    av1_bw_bits(&w, 0u, 5);             /* operating_points_cnt_minus_1 = 0 */
+    av1_bw_bits(&w, 0u, 12);            /* operating_point_idc[0] = 0 */
+    av1_bw_bits(&w, 31u, 5);            /* seq_level_idx[0] = 31 (max params) */
+    av1_bw_bit(&w, 0u);                 /* seq_tier[0] = 0 (required for level > 7) */
+    av1_bw_bits(&w, 11u, 4);            /* frame_width_bits_minus_1 = 11 (12 bits) */
+    av1_bw_bits(&w, 11u, 4);            /* frame_height_bits_minus_1 = 11 (12 bits) */
+    av1_bw_bits(&w, width - 1u, 12);    /* max_frame_width_minus_1 */
+    av1_bw_bits(&w, height - 1u, 12);   /* max_frame_height_minus_1 */
+    av1_bw_bit(&w, 0u);                 /* frame_id_numbers_present_flag = 0 */
+    av1_bw_bit(&w, 0u);                 /* use_128x128_superblock = 0 (64x64 SBs) */
+    av1_bw_bit(&w, 0u);                 /* enable_filter_intra = 0 */
+    av1_bw_bit(&w, 0u);                 /* enable_intra_edge_filter = 0 */
+    av1_bw_bit(&w, 0u);                 /* enable_interintra_compound = 0 */
+    av1_bw_bit(&w, 0u);                 /* enable_masked_compound = 0 */
+    av1_bw_bit(&w, 0u);                 /* enable_warped_motion = 0 */
+    av1_bw_bit(&w, 0u);                 /* enable_dual_filter = 0 */
+    av1_bw_bit(&w, 0u);                 /* enable_order_hint = 0 */
+    av1_bw_bit(&w, 0u);                 /* seq_choose_screen_content_tools = 0 */
+    av1_bw_bit(&w, 0u);                 /* seq_force_screen_content_tools = 0 */
+    av1_bw_bit(&w, 0u);                 /* enable_superres = 0 */
+    av1_bw_bit(&w, 0u);                 /* enable_cdef = 0 */
+    av1_bw_bit(&w, 0u);                 /* enable_restoration = 0 */
+    av1_bw_bit(&w, 0u);                 /* high_bitdepth = 0 (8-bit) */
+    av1_bw_bit(&w, 0u);                 /* mono_chrome = 0 (4:2:0) */
+    av1_bw_bit(&w, 0u);                 /* color_description_present_flag = 0 */
+    av1_bw_bit(&w, 0u);                 /* color_range = 0 */
+    av1_bw_bits(&w, 0u, 2);             /* chroma_sample_position = 0 */
+    av1_bw_bit(&w, 0u);                 /* separate_uv_delta_q = 0 */
+    av1_bw_bit(&w, 0u);                 /* film_grain_params_present = 0 */
+    av1_bw_trailing(&w);
+    dst[0] = 0x0au; /* OBU_SEQUENCE_HEADER=1, has_size=1 */
+    uint32_t sz_len = av1_leb128_write(dst + 1u, w.byte_pos);
+    for (uint32_t i = 0; i < w.byte_pos; ++i) dst[1u + sz_len + i] = body[i];
+    return 1u + sz_len + w.byte_pos;
+}
+
+/* Write byte-aligned KEY/INTER frame uncompressed header body (section 5.9). */
+static inline uint32_t av1enc_write_frame_header(uint8_t *dst, uint32_t cap,
+                                                 uint32_t width, uint32_t height,
+                                                 uint32_t base_q_idx, uint32_t is_inter,
+                                                 uint32_t lf_level, uint32_t allow_hp_mv) {
+    Av1BitWriter w;
+    av1_bw_init(&w, dst, cap);
+    av1_bw_bit(&w, 0u);                         /* show_existing_frame = 0 */
+    av1_bw_bits(&w, is_inter ? 1u : 0u, 2);     /* frame_type = KEY(0) or INTER(1) */
+    av1_bw_bit(&w, 1u);                         /* show_frame = 1 */
+    if (is_inter) {
+        av1_bw_bit(&w, 1u);                     /* error_resilient_mode = 1 (primary_ref=NONE) */
+    }
+    av1_bw_bit(&w, 0u);                         /* disable_cdf_update = 0 */
+    av1_bw_bit(&w, 0u);                         /* frame_size_override_flag = 0 */
+    if (is_inter) {
+        av1_bw_bits(&w, 0x01u, 8);              /* refresh_frame_flags = 1 (slot 0 only) */
+        for (unsigned i = 0; i < 7u; ++i) av1_bw_bits(&w, 0u, 3); /* ref_frame_idx[0..6] = 0 */
+        av1_bw_bit(&w, 0u);                     /* render_and_frame_size_different = 0 (override=0) */
+        av1_bw_bit(&w, allow_hp_mv ? 1u : 0u);  /* allow_high_precision_mv */
+        av1_bw_bit(&w, 0u);                     /* is_filter_switchable = 0 */
+        av1_bw_bits(&w, 0u, 2);                 /* interpolation_filter = EIGHTTAP(0) */
+        av1_bw_bit(&w, 0u);                     /* is_motion_mode_switchable = 0 */
+    } else {
+        av1_bw_bit(&w, 0u);                     /* render_and_frame_size_different = 0 */
+    }
+    av1_bw_bit(&w, 1u);                         /* disable_frame_end_update_cdf = 1 */
+
+    /* tile_info(): single uniform tile */
+    uint32_t mi_cols = 2u * ((width + 7u) >> 3);
+    uint32_t mi_rows = 2u * ((height + 7u) >> 3);
+    uint32_t sb_cols = (mi_cols + 15u) >> 4;
+    uint32_t sb_rows = (mi_rows + 15u) >> 4;
+    uint32_t max_cols = av1_tile_log2(1u, sb_cols < 64u ? sb_cols : 64u);
+    uint32_t max_rows = av1_tile_log2(1u, sb_rows < 64u ? sb_rows : 64u);
+    av1_bw_bit(&w, 1u);                         /* uniform_tile_spacing_flag = 1 */
+    if (0u < max_cols) av1_bw_bit(&w, 0u);
+    if (0u < max_rows) av1_bw_bit(&w, 0u);
+
+    /* quantization_params() */
+    av1_bw_bits(&w, base_q_idx & 0xffu, 8);
+    av1_bw_bit(&w, 0u);                         /* DeltaQYDc present = 0 */
+    av1_bw_bit(&w, 0u);                         /* DeltaQUDc present = 0 */
+    av1_bw_bit(&w, 0u);                         /* DeltaQUAc present = 0 */
+    av1_bw_bit(&w, 0u);                         /* using_qmatrix = 0 */
+
+    /* segmentation_params() & delta_q_params() */
+    av1_bw_bit(&w, 0u);                         /* segmentation_enabled = 0 */
+    if (base_q_idx) av1_bw_bit(&w, 0u);         /* delta_q_present = 0 */
+
+    /* loop_filter_params() (AV1 Section 5.9.11): Y vert/horz + U/V if non-zero, sharpness=0, delta=0 */
+    uint32_t lf = lf_level & 0x3fu;
+    av1_bw_bits(&w, lf, 6);
+    av1_bw_bits(&w, lf, 6);
+    if (lf != 0u) {
+        av1_bw_bits(&w, lf, 6);
+        av1_bw_bits(&w, lf, 6);
+    }
+    av1_bw_bits(&w, 0u, 3);                     /* loop_filter_sharpness = 0 */
+    av1_bw_bit(&w, 0u);                         /* loop_filter_delta_enabled = 0 */
+
+    av1_bw_bit(&w, 1u);                         /* tx_mode_select = 1 (TX_MODE_SELECT) */
+    if (is_inter) {
+        av1_bw_bit(&w, 0u);                     /* reference_select = 0 (SINGLE_REFERENCE) */
+    }
+    av1_bw_bit(&w, 1u);                         /* reduced_tx_set = 1 */
+    if (is_inter) {
+        for (unsigned i = 0; i < 7u; ++i) av1_bw_bit(&w, 0u); /* global_motion is_global = 0 */
+    }
+    av1_bw_align(&w);
+    return w.byte_pos;
+}
+
+/* AV1 Section 8.2 15-bit CDF symbol range encoder with carry propagation. */
+typedef struct {
+    uint8_t *buf;
+    uint32_t cap;
+    uint32_t pos;
+    uint32_t low;
+    uint16_t rng;
+    int16_t cnt;
+    uint8_t adapt;
+    uint8_t overflow;
+} Av1RangeEnc;
+
+static inline void av1_ec_init(Av1RangeEnc *e, uint8_t *buf, uint32_t cap, uint8_t adapt) {
+    e->buf = buf; e->cap = cap; e->pos = 0;
+    e->low = 0; e->rng = 32768u; e->cnt = -1;
+    e->adapt = adapt; e->overflow = 0;
+}
+
+static inline void av1_ec_carry(Av1RangeEnc *e) {
+    uint32_t i = e->pos;
+    while (i > 0u) {
+        --i;
+        if (++e->buf[i] != 0u) break;
+    }
+}
+
+static inline void av1_ec_put(Av1RangeEnc *e, uint8_t b) {
+    if (e->pos < e->cap) e->buf[e->pos++] = b;
+    else e->overflow = 1;
+}
+
+static inline void av1_ec_renorm(Av1RangeEnc *e) {
+    while (e->rng < 32768u) {
+        e->rng <<= 1;
+        e->low <<= 1;
+        ++e->cnt;
+        if (e->cnt == 8) {
+            uint32_t out = e->low >> 16;
+            if (out >> 8) av1_ec_carry(e);
+            av1_ec_put(e, (uint8_t)(out & 0xffu));
+            e->low &= 0xffffu;
+            e->cnt = 0;
+        }
+    }
+}
+
+static inline unsigned av1enc_log2(unsigned v) {
+    unsigned r = 0;
+    while (v >>= 1) ++r;
+    return r;
+}
+
+static inline void av1_ec_symbol(Av1RangeEnc *e, uint16_t *cdf, unsigned sym, unsigned n) {
+    uint32_t rng = e->rng;
+    uint32_t u = sym == 0u ? rng : ((((rng >> 8) * ((32768u - cdf[sym - 1u]) >> 6)) >> 1) + 4u * (n - sym));
+    uint32_t v = sym == n - 1u ? 0u : ((((rng >> 8) * ((32768u - cdf[sym]) >> 6)) >> 1) + 4u * (n - 1u - sym));
+    e->low += (rng - u);
+    e->rng = (uint16_t)(u - v);
+    av1_ec_renorm(e);
+    if (e->adapt) {
+        unsigned l2 = av1enc_log2(n);
+        unsigned rate = 3u + (cdf[n] > 15u) + (cdf[n] > 31u) + (l2 < 2u ? l2 : 2u);
+        for (unsigned i = 0; i < n - 1u; ++i) {
+            unsigned p = cdf[i];
+            cdf[i] = (uint16_t)(i < sym ? p - (p >> rate) : p + ((32768u - p) >> rate));
+        }
+        if (cdf[n] < 32u) ++cdf[n];
+    }
+}
+
+static inline void av1_ec_symbol_fixed(Av1RangeEnc *e, const uint16_t *cdf, unsigned sym, unsigned n) {
+    uint32_t rng = e->rng;
+    uint32_t u = sym == 0u ? rng : ((((rng >> 8) * ((32768u - cdf[sym - 1u]) >> 6)) >> 1) + 4u * (n - sym));
+    uint32_t v = sym == n - 1u ? 0u : ((((rng >> 8) * ((32768u - cdf[sym]) >> 6)) >> 1) + 4u * (n - 1u - sym));
+    e->low += (rng - u);
+    e->rng = (uint16_t)(u - v);
+    av1_ec_renorm(e);
+}
+
+static inline void av1_ec_literal(Av1RangeEnc *e, uint32_t val, unsigned width) {
+    static const uint16_t half[2] = {16384u, 32768u};
+    for (unsigned i = width; i > 0u; --i)
+        av1_ec_symbol_fixed(e, half, (val >> (i - 1u)) & 1u, 2u);
+}
+
+static inline uint32_t av1_ec_finish(Av1RangeEnc *e) {
+    uint32_t end = ((e->low + 0x3fffu) & ~0x7fffu) | 0x4000u;
+    int bits_left = e->cnt + 2;
+    int carry_bit = 16 + e->cnt;
+    if (end >> carry_bit) av1_ec_carry(e);
+    uint32_t rem = end & ((1u << carry_bit) - 1u);
+    uint32_t top = rem << (32 - carry_bit);
+    while (bits_left > 0) {
+        av1_ec_put(e, (uint8_t)(top >> 24));
+        top <<= 8;
+        bits_left -= 8;
+    }
+    return e->pos;
+}
+
+#endif

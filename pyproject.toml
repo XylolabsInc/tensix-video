@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tensix-video"
 version = "0.1.0"
-description = "VP9 and H.264 reconstruction on Tenstorrent Tensix"
+description = "VP9 and H.264 decoding and H.264 encoding on Tenstorrent Tensix"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = ["ttnn==0.81.1"]
@@ -17,13 +17,14 @@ dependencies = ["ttnn==0.81.1"]
 test = ["pytest"]
 
 [tool.setuptools]
-packages = ["tensix_video", "kernels", "kernels.vp9", "kernels.h264", "parsers.vp9", "parsers.h264"]
+packages = ["tensix_video", "kernels", "kernels.vp9", "kernels.h264", "kernels.h264enc", "parsers.vp9", "parsers.h264"]
 
 [tool.setuptools.package-data]
 kernels = ["common/*.cpp", "common/*.hpp"]
 "kernels.vp9" = ["*.cpp", "*.hpp", "*.inc"]
 "parsers.vp9" = ["*.c", "*.h", "*.inc"]
 "kernels.h264" = ["*.cpp", "*.hpp", "*.inc"]
+"kernels.h264enc" = ["*.cpp", "*.hpp"]
 "parsers.h264" = ["*.c", "*.h", "*.inc"]
 
 [tool.pytest.ini_options]

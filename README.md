@@ -13,7 +13,7 @@
 
 </div>
 
-VP9 profile 0 and progressive H.264 Baseline, Main, and High decoders run on a simulated Tenstorrent Tensix core through the public TT-Metalium and TT-NN APIs. Both decoders take 8-bit 4:2:0 video and return I420 frames in display order. The host separates coded pictures and manages buffers. The kernels parse the bitstream, predict samples, apply inverse transforms and in-loop filters, and manage reference pictures. See the [parser interfaces and trace format](parsers/README.md).
+VP9 profile 0 and progressive H.264 Baseline, Main, and High decoders and an H.264 Baseline intra-only encoder run on simulated Tenstorrent Tensix cores through the public TT-Metalium and TT-NN APIs. Both decoders take 8-bit 4:2:0 video and return I420 frames in display order. The host separates coded pictures and manages buffers. The decoder kernels parse the bitstream, predict samples, apply inverse transforms and in-loop filters, and manage reference pictures. The H.264 encoder takes progressive 8-bit 4:2:0 I420 frames and emits Baseline Annex B IDR access units. See the [parser interfaces and trace format](parsers/README.md).
 
 ## Status
 
@@ -24,7 +24,7 @@ VP9 profile 0 and progressive H.264 Baseline, Main, and High decoders run on a s
 | VP9 profile 0 | Encoder | Planned | Pending | VP9 encoder after H.264 |
 | H.264 progressive Baseline, Main, High | Parser | Included | 67 JVT conformance streams against FFmpeg 9.1 | Maintenance |
 | H.264 progressive Baseline, Main, High | Reconstruction kernels | Included | Blackhole `ttsim`: 5/5 displayed frames across 2 streams (1 complete); Wormhole `ttsim`: 1/1 displayed frame on 1 stream; against JVT archive reference pictures | Remaining frames of the 8 H.264 reference streams on Blackhole and Wormhole `ttsim` |
-| H.264 progressive Baseline, Main, High | Encoder | Planned | Pending | H.264 encoder first |
+| H.264 progressive Baseline, Main, High | Encoder | Included (Baseline intra-only, stage E1) | Four Foreman CIF frames at QP 26: stream decodes bit-identically with FFmpeg and this repository's decoder; simulator stream is byte-identical to the host reference model | P pictures with integer motion search (E2) |
 
 The parser comparisons cover every block record and quantized coefficient in coded order; see [validation](parsers/README.md#validation). Across both codecs, Blackhole `ttsim` matched 137 of 137 displayed frames across 17 streams (14 complete) and Wormhole `ttsim` matched 11 of 11 displayed frames across 2 streams (1 complete); see [simulator conformance](#simulator-conformance).
 
@@ -55,7 +55,7 @@ python scripts/fetch_streams.py --dir "$TENSIX_VIDEO_STREAMS"
 python -m pytest -s --streams-dir "$TENSIX_VIDEO_STREAMS"
 ```
 
-Add `--full` to both commands for all 23 streams, or pass `--stream NAME` to each to select one. The fetcher verifies SHA-256 digests of the coded inputs and reference data. The tests compare each displayed frame's dimensions and I420 MD5 with the libvpx frame list or the JVT archive's reference pictures. After fetching the full set, use `python -m pytest -s --stage h264-high-idr` for the first High-profile IDR or `--stage h264-pb-small` for the first three pictures of `caba3-b`.
+Add `--full` to both commands for all 23 streams, or pass `--stream NAME` to each to select one. The fetcher verifies SHA-256 digests of the coded inputs and reference data. The tests compare each displayed frame's dimensions and I420 MD5 with the libvpx frame list or the JVT archive's reference pictures. After fetching the full set, use `python -m pytest -s --stage h264-high-idr` for the first High-profile IDR or `--stage h264-pb-small` for the first three pictures of `caba3-b`. Host tests for the H.264 encoder run with `pytest`; set `TENSIX_VIDEO_DEVICE_TEST=1` to include its simulator test.
 
 ## Decode a stream
 
@@ -82,6 +82,30 @@ with VP9Decoder(max_width=8, max_height=8) as decoder:
 ```
 
 `H264Decoder` accepts Annex B access units with the same output interface. The H.264 kernel accepts `max_mbs` from 1 to 1,200 macroblocks per coded picture and defaults to 396. VP9 accepts `max_width` and `max_height` up to 352×288 pixels. Both classes accept `max_input` in bytes.
+
+## Encoding
+
+The command line reads progressive 8-bit 4:2:0 YUV4MPEG2 (`.y4m`) input and writes an H.264 Baseline Annex B stream. Pass `--frames N` to limit the frame count and `--recon PATH` to write the visible I420 reconstruction.
+
+```sh
+python -m tensix_video encode input.y4m --qp 26 --out output.264
+```
+
+In Python, `H264Encoder` accepts even dimensions up to 1280×720 and integer QP values from 0 through 51. Each call to `encode` takes one packed I420 frame and returns an `EncodedFrame` with `annex_b`, `level_idc`, and optional `reconstruction` when `reconstruction=True`.
+
+```python
+from pathlib import Path
+
+from tensix_video import H264Encoder
+from tensix_video.y4m import frames, read_header
+
+with Path("input.y4m").open("rb") as src:
+    fmt = read_header(src)
+    with H264Encoder(fmt.width, fmt.height, qp=26, fps=(fmt.fps_num, fmt.fps_den)) as encoder:
+        with Path("output.264").open("wb") as dst:
+            for i420 in frames(src, fmt):
+                dst.write(encoder.encode(i420).annex_b)
+```
 
 ## Simulator conformance
 

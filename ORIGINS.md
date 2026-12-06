@@ -12,11 +12,11 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 
 | File | Class | Source | Lines compared | Lines in tt-metal | Notes |
 |---|---|---|---:|---:|---|
-| `ORIGINS.md` | ours |  | 49 | 0 | file classes and line counts |
-| `README.md` | ours |  | 63 | 3 | documentation |
+| `ORIGINS.md` | ours |  | 71 | 0 | file classes and line counts |
+| `README.md` | ours |  | 72 | 3 | documentation |
 | `assets/xylolabs-lockup-dark.svg` | copied | [Xylolabs tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq/blob/main/assets/xylolabs-lockup-dark.svg) | 1 | 0 | Dark-mode lockup |
 | `assets/xylolabs-lockup.svg` | copied | [Xylolabs tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq/blob/main/assets/xylolabs-lockup.svg) | 1 | 0 | Light-mode lockup |
-| `kernels/__init__.py` | ours |  | 2 | 1 | reconstruction kernel package |
+| `kernels/__init__.py` | ours |  | 2 | 1 | reconstruction and encoding kernel package |
 | `kernels/common/compute.cpp` | ours |  | 31 | 10 | tile unpack, integer vector operations, and tile pack |
 | `kernels/common/lanes.hpp` | ours |  | 21 | 1 | tile lanes and prediction operands |
 | `kernels/common/picture.hpp` | ours |  | 39 | 1 | plane storage, sample coordinates, and integer arithmetic |
@@ -30,6 +30,19 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/h264/reader.cpp` | ours |  | 4 | 1 | H.264 kernel entry point |
 | `kernels/h264/reconstruct.hpp` | ours |  | 264 | 1 | macroblock reconstruction and picture order |
 | `kernels/h264/scaling.hpp` | ours, tables from the specification | ITU-T H.264 (06/2026), sections 7.4.2.1.1, 7.4.2.2, 8.5.8, and 8.5.9, Table 8-15 | 24 | 1 | chroma QP and transform normalization factors |
+| `kernels/h264enc/__init__.py` | ours |  | 2 | 1 | H.264 encoder kernel package |
+| `kernels/h264enc/annexb.hpp` | ours, tables from the specification | ITU-T H.264 (06/2026), Annex A, Table A-1 | 65 | 1 | Annex B bit writer, parameter sets, slice headers, and level limits |
+| `kernels/h264enc/compute.cpp` | ours |  | 43 | 16 | tile SAD, transforms, quantization, scaling, and clipping |
+| `kernels/h264enc/encoder.hpp` | ours |  | 38 | 1 | picture geometry, macroblock records, and slot layout |
+| `kernels/h264enc/entropy.hpp` | ours |  | 60 | 1 | CAVLC residual coding and access unit serialization |
+| `kernels/h264enc/entropy_reader.cpp` | ours |  | 11 | 2 | entropy core record reader kernel |
+| `kernels/h264enc/entropy_writer.cpp` | ours |  | 26 | 1 | entropy core bitstream writer kernel |
+| `kernels/h264enc/noc.hpp` | ours |  | 30 | 2 | encoder runtime arguments, NoC helpers, and stack entry |
+| `kernels/h264enc/pixels.hpp` | ours, tables from the specification | ITU-T H.264 (06/2026), sections 8.5.8 and 8.5.9, Table 8-15 | 144 | 1 | intra prediction, transforms, quantization, and reconstruction |
+| `kernels/h264enc/reader.cpp` | ours |  | 32 | 1 | worker core source reader and macroblock analysis kernel |
+| `kernels/h264enc/tile_layout.hpp` | ours |  | 8 | 1 | compute operation codes and tile lane offsets |
+| `kernels/h264enc/tile_math.hpp` | ours |  | 59 | 2 | worker core tile math dispatch |
+| `kernels/h264enc/writer.cpp` | ours |  | 34 | 1 | worker core record and reconstruction writer kernel |
 | `kernels/vp9/__init__.py` | ours |  | 2 | 1 | VP9 kernel package |
 | `kernels/vp9/constants.inc` | ours, tables from the specification | VP9 Bitstream and Decoding Process Specification v0.7, sections 8.5.2.4 and 8.6.1 | 79 | 1 | interpolation filters and 8-bit DC and AC quantizer steps |
 | `kernels/vp9/programs.py` | ours, tables from the specification | VP9 Bitstream and Decoding Process Specification v0.7, section 8.7.1.1 | 55 | 1 | cos64 table and inverse transform programs |
@@ -44,16 +57,25 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `parsers/vp9/tables.inc` | ours, tables from the specification | VP9 Bitstream and Decoding Process Specification v0.7, sections 10.1 to 10.5 | 422 | 1 | default probabilities, scan orders and constant tables, transcribed |
 | `parsers/vp9/vp9.c` | ours |  | 596 | 1 | VP9 parser |
 | `parsers/vp9/vp9.h` | ours |  | 28 | 1 | VP9 parser interface |
-| `pyproject.toml` | ours |  | 12 | 2 | package metadata, kernel sources, and test configuration |
+| `pyproject.toml` | ours |  | 13 | 2 | package metadata, kernel sources, and test configuration |
 | `scripts/fetch_streams.py` | ours |  | 51 | 4 | conformance stream and reference retrieval |
 | `scripts/streams.py` | ours |  | 92 | 1 | stream sets and reference digests |
-| `tensix_video/__init__.py` | ours |  | 3 | 1 | Python decoder exports |
-| `tensix_video/__main__.py` | ours |  | 31 | 3 | I420 and frame digest command line |
+| `tensix_video/__init__.py` | ours |  | 3 | 1 | Python decoder and encoder exports |
+| `tensix_video/__main__.py` | ours |  | 58 | 3 | decode and encode command line |
 | `tensix_video/containers.py` | ours |  | 74 | 1 | IVF, WebM, VP9 superframes, and Annex B access units |
 | `tensix_video/decoder.py` | ours |  | 117 | 2 | buffer allocation, kernel dispatch, and display output |
+| `tensix_video/encoder.py` | ours |  | 116 | 5 | encoder buffer allocation, kernel dispatch, and Annex B output |
 | `tensix_video/lane_math.py` | ours |  | 24 | 1 | integer prediction and filter expressions |
 | `tensix_video/sfpu.py` | ours |  | 85 | 3 | vector instruction assembly |
+| `tensix_video/y4m.py` | ours |  | 23 | 2 | progressive 8-bit 4:2:0 YUV4MPEG2 reader |
 | `tests/conftest.py` | ours |  | 22 | 3 | simulator fixture and conformance suite selection |
+| `tests/fixtures.cpp` | ours |  | 26 | 1 | host checks for prediction, quantization, and Annex B escaping |
+| `tests/inspect_stream.cpp` | ours |  | 36 | 2 | Baseline syntax inspection using the repository H.264 parser |
+| `tests/native_model.cpp` | ours |  | 85 | 2 | host reference encoder driver |
+| `tests/proof.py` | ours |  | 127 | 3 | Foreman CIF host, x264 comparison, and simulator checks |
+| `tests/repository_decoder.cpp` | ours |  | 46 | 3 | host harness for the repository H.264 decoder |
+| `tests/repository_decoder_inputs.py` | ours |  | 23 | 1 | lane code and access unit preparation for the host decoder |
 | `tests/test_conformance.py` | ours |  | 36 | 1 | display dimensions and I420 frame comparisons |
+| `tests/test_e1.py` | ours |  | 38 | 3 | H.264 encoder host and simulator tests |
 
 On 2026-12-05, "Lines compared" counted lines of 30 or more characters after trimming and collapsing whitespace, and "Lines in tt-metal" counted how many of those lines appeared as a whitespace-normalized line anywhere in the text files of `tenstorrent/tt-metal` at tag `v0.81.1`, skipping `.git`, symbolic links, and binary files and including duplicates in both counts.

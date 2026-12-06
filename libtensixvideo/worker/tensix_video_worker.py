@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from dataclasses import dataclass
 import hashlib
 import importlib
 import inspect
@@ -62,11 +63,14 @@ TENSIX_PICT_TYPE_B = 3
 
 def _extend_sys_path() -> None:
     extra = os.environ.get("TENSIX_VIDEO_PYTHONPATH", "")
-    if not extra:
-        return
-    for entry in reversed(extra.split(os.pathsep)):
-        if entry and entry not in sys.path:
-            sys.path.insert(0, entry)
+    if extra:
+        for entry in reversed(extra.split(os.pathsep)):
+            if entry and entry not in sys.path:
+                sys.path.insert(0, entry)
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if os.path.isfile(os.path.join(repo_root, "tensix_video", "__init__.py")):
+        if repo_root not in sys.path:
+            sys.path.append(repo_root)
 
 
 def _read_exact(fd: int, length: int) -> bytes:
@@ -122,43 +126,69 @@ def _parse_plugin_overrides() -> dict[tuple[str, str], str]:
 
 
 DEFAULT_BACKENDS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("decode", "vp9"): ("tensix_video:VP9Decoder",),
-    ("decode", "h264"): ("tensix_video:H264Decoder",),
+    ("decode", "vp9"): ("tensix_video:VP9DecoderStreamed", "tensix_video:VP9Decoder"),
+    ("decode", "h264"): ("tensix_video:H264MultiCoreDecoder", "tensix_video:H264Decoder"),
     ("decode", "hevc"): ("tensix_video:HEVCDecoder",),
     ("decode", "av1"): ("tensix_video:AV1Decoder",),
-    ("encode", "h264"): ("tensix_video:H264Encoder",),
+    ("encode", "h264"): ("tensix_video:H264MainEncoder", "tensix_video:H264Encoder"),
     ("encode", "vp9"): ("tensix_video:VP9Encoder",),
     ("encode", "hevc"): ("tensix_video:HEVCEncoder",),
     ("encode", "av1"): ("tensix_video:AV1Encoder",),
 }
 
 
-def resolve_backend(direction: str, codec: str, backend_hint: str | None) -> Any:
+def resolve_backend_candidates(
+    direction: str, codec: str, backend_hint: str | None
+) -> tuple[list[tuple[str, Any]], bool]:
     overrides = _parse_plugin_overrides()
     key = (direction.lower(), codec.lower())
-    candidates: list[str] = []
+    explicit = False
+    specs: list[str] = []
 
     if backend_hint and ":" in backend_hint:
-        candidates.append(backend_hint)
-    if key in overrides:
-        candidates.append(overrides[key])
-    candidates.extend(DEFAULT_BACKENDS.get(key, ()))
+        specs.append(backend_hint)
+        explicit = True
+    elif key in overrides:
+        specs.append(overrides[key])
+        explicit = True
+    else:
+        specs.extend(DEFAULT_BACKENDS.get(key, ()))
 
+    loaded: list[tuple[str, Any]] = []
     last_err: Exception | None = None
-    for spec in candidates:
+    for spec in specs:
         try:
-            return _load_class(spec)
+            loaded.append((spec, _load_class(spec)))
         except (ImportError, AttributeError) as exc:
             last_err = exc
             continue
-    raise NotImplementedError(
-        f"no Tensix Neo {direction} backend installed for codec '{codec}'"
-        + (f" ({last_err})" if last_err else "")
-    )
+    if not loaded:
+        raise NotImplementedError(
+            f"no Tensix Neo {direction} backend installed for codec '{codec}'"
+            + (f" ({last_err})" if last_err else "")
+        )
+    return loaded, explicit
+
+
+def resolve_backend(direction: str, codec: str, backend_hint: str | None) -> Any:
+    loaded, _ = resolve_backend_candidates(direction, codec, backend_hint)
+    return loaded[0][1]
 
 
 def _is_annex_b(buf: bytes) -> bool:
     return buf.startswith(b"\x00\x00\x01") or buf.startswith(b"\x00\x00\x00\x01")
+
+
+def _read_leb128(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    for i in range(8):
+        if pos + i >= len(buf):
+            raise ValueError("truncated LEB128")
+        b = buf[pos + i]
+        val |= (b & 0x7F) << (7 * i)
+        if not (b & 0x80):
+            return val, pos + i + 1
+    raise ValueError("invalid LEB128")
 
 
 def _extract_av1_seq_obu(extradata: bytes) -> bytes:
@@ -172,6 +202,325 @@ def _extract_av1_seq_obu(extradata: bytes) -> bytes:
     if ((extradata[0] >> 3) & 0x0F) == 1:
         return extradata
     return b""
+
+
+def _av1_packet_has_seq_obu(packet: bytes) -> bool:
+    """Return True if an AV1 OBU packet already contains an OBU_SEQUENCE_HEADER."""
+    pos = 0
+    n = len(packet)
+    while pos < n:
+        hdr = packet[pos]
+        pos += 1
+        obu_type = (hdr >> 3) & 0x0F
+        if obu_type == 1:
+            return True
+        if (hdr >> 2) & 1:
+            pos += 1
+        if (hdr >> 1) & 1:
+            try:
+                sz, pos = _read_leb128(packet, pos)
+            except ValueError:
+                return False
+            pos += sz
+        else:
+            break
+    return False
+
+
+class _BitReader:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._pos = 0
+
+    def read_bits(self, n: int) -> int:
+        if self._pos + n > len(self._data) * 8:
+            raise ValueError("truncated bitstream header")
+        val = 0
+        for _ in range(n):
+            byte = self._data[self._pos >> 3]
+            bit = (byte >> (7 - (self._pos & 7))) & 1
+            val = (val << 1) | bit
+            self._pos += 1
+        return val
+
+
+def _parse_av1_seq_dims(buf: bytes) -> tuple[int, int] | None:
+    """Parse max_frame_width/height from an AV1 Sequence Header OBU or av1C box."""
+    if not buf:
+        return None
+    data = buf[4:] if (buf[0] == 0x81 and len(buf) > 4) else buf
+    pos = 0
+    n = len(data)
+    while pos < n:
+        hdr = data[pos]
+        pos += 1
+        obu_type = (hdr >> 3) & 0x0F
+        if (hdr >> 2) & 1:
+            pos += 1
+        if (hdr >> 1) & 1:
+            try:
+                sz, pos = _read_leb128(data, pos)
+            except ValueError:
+                return None
+            payload = data[pos : pos + sz]
+            pos += sz
+        else:
+            payload = data[pos:]
+            pos = n
+        if obu_type != 1 or not payload:
+            continue
+        try:
+            br = _BitReader(payload)
+            _seq_profile = br.read_bits(3)
+            _still_picture = br.read_bits(1)
+            reduced = br.read_bits(1)
+            if reduced:
+                br.read_bits(5)
+            else:
+                timing = br.read_bits(1)
+                dec_model = 0
+                buf_delay_bits = 0
+                if timing:
+                    br.read_bits(64)
+                    if br.read_bits(1):
+                        lz = 0
+                        while br.read_bits(1) == 0:
+                            lz += 1
+                        if lz > 0:
+                            br.read_bits(lz)
+                    dec_model = br.read_bits(1)
+                    if dec_model:
+                        buf_delay_bits = br.read_bits(5) + 1
+                        br.read_bits(32 + 5 + 5)
+                disp_delay = br.read_bits(1)
+                op_cnt = br.read_bits(5) + 1
+                for _ in range(op_cnt):
+                    br.read_bits(12)
+                    lvl = br.read_bits(5)
+                    if lvl > 7:
+                        br.read_bits(1)
+                    if dec_model and br.read_bits(1):
+                        br.read_bits(2 * buf_delay_bits + 1)
+                    if disp_delay and br.read_bits(1):
+                        br.read_bits(4)
+            w_bits = br.read_bits(4) + 1
+            h_bits = br.read_bits(4) + 1
+            max_w = br.read_bits(w_bits) + 1
+            max_h = br.read_bits(h_bits) + 1
+            if 1 <= max_w <= 8192 and 1 <= max_h <= 8192:
+                return max_w, max_h
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_vp9_keyframe_dims(packet: bytes) -> tuple[int, int] | None:
+    """Read frame width/height from a VP9 Profile 0 keyframe uncompressed header."""
+    if len(packet) < 10:
+        return None
+    try:
+        br = _BitReader(packet)
+        if br.read_bits(2) != 2:
+            return None
+        p_lo = br.read_bits(1)
+        p_hi = br.read_bits(1)
+        profile = (p_hi << 1) | p_lo
+        if profile == 3:
+            br.read_bits(1)
+        if br.read_bits(1):  # show_existing_frame
+            return None
+        frame_type = br.read_bits(1)
+        if frame_type != 0:
+            return None
+        br.read_bits(2)  # show_frame, error_resilient_mode
+        if br.read_bits(24) != 0x498342:
+            return None
+        if profile >= 2:
+            br.read_bits(1)
+        color_space = br.read_bits(3)
+        if color_space != 7:
+            br.read_bits(1)
+            if profile in (1, 3):
+                br.read_bits(3)
+        elif profile in (1, 3):
+            br.read_bits(1)
+        w = br.read_bits(16) + 1
+        h = br.read_bits(16) + 1
+        if 1 <= w <= 8192 and 1 <= h <= 8192:
+            return w, h
+    except ValueError:
+        return None
+    return None
+
+
+@dataclass
+class _NormalizedFrame:
+    width: int
+    height: int
+    i420: bytes
+    poc: int = 0
+    identity: int = 0
+    keyframe: bool | None = None
+    pict_type: int | None = None
+
+
+class _VP9StreamedAdapter:
+    """Adapter presenting VP9DecoderStreamed via the worker submit/drain/close API."""
+
+    def __init__(
+        self,
+        cls: Any,
+        device: Any,
+        *,
+        max_width: int = 0,
+        max_height: int = 0,
+        max_input: int = 0,
+    ) -> None:
+        self._cls = cls
+        self._device = device
+        self._largest_frame = max(131072, int(max_input))
+        self._dec: Any = None
+        self._seq = 0
+        if max_width > 0 and max_height > 0:
+            self._dec = cls(device, int(max_width), int(max_height), largest_frame=self._largest_frame)
+
+    def submit(self, unit: bytes) -> list[_NormalizedFrame]:
+        from tensix_video.containers import split_superframe
+
+        out: list[_NormalizedFrame] = []
+        for subframe in split_superframe(unit):
+            if self._dec is None:
+                dims = _parse_vp9_keyframe_dims(subframe)
+                if dims is None:
+                    raise ValueError("VP9 streamed decoder requires dimensions or an initial keyframe")
+                w, h = dims
+                self._dec = self._cls(
+                    self._device, w, h, largest_frame=max(self._largest_frame, len(subframe))
+                )
+            fr = self._dec.decode_frame(subframe)
+            self._seq += 1
+            if fr.shown and fr.i420:
+                is_key = int(fr.frame_type) == 0
+                out.append(
+                    _NormalizedFrame(
+                        width=int(fr.width),
+                        height=int(fr.height),
+                        i420=bytes(fr.i420),
+                        poc=self._seq,
+                        identity=self._seq,
+                        keyframe=is_key,
+                        pict_type=TENSIX_PICT_TYPE_I if is_key else TENSIX_PICT_TYPE_P,
+                    )
+                )
+        return out
+
+    def drain(self) -> list[_NormalizedFrame]:
+        return []
+
+    def close(self) -> None:
+        if self._dec is not None:
+            try:
+                self._dec.close()
+            finally:
+                self._dec = None
+
+
+class _HEVCDecoderAdapter:
+    """Adapter presenting HEVCDecoder (decode/flush) via submit/drain/close."""
+
+    def __init__(
+        self,
+        cls: Any,
+        device: Any,
+        *,
+        extradata: bytes = b"",
+        max_input: int = 0,
+    ) -> None:
+        self._max_au_bytes = max(131072, int(max_input))
+        geom = None
+        if extradata and _is_annex_b(extradata):
+            try:
+                from tensix_video.hevc_decoder import stream_geometry
+                geom = stream_geometry(extradata)
+            except ValueError:
+                geom = None
+        self._dec = cls(device=device, geometry=geom, max_au_bytes=self._max_au_bytes)
+
+    def submit(self, unit: bytes) -> list[Any]:
+        if getattr(self._dec, "_geometry", None) is None and unit:
+            from tensix_video.hevc_decoder import stream_geometry
+            self._dec._configure(stream_geometry(unit), max(self._max_au_bytes, len(unit)))
+        return self._dec.decode(unit)
+
+    def drain(self) -> list[Any]:
+        return self._dec.flush()
+
+    def close(self) -> None:
+        if self._dec is not None:
+            try:
+                self._dec.close()
+            finally:
+                self._dec = None
+
+
+class _AV1DecoderAdapter:
+    """Adapter presenting AV1Decoder (decode_packet) via submit/drain/close."""
+
+    def __init__(
+        self,
+        cls: Any,
+        device: Any,
+        *,
+        max_width: int = 0,
+        max_height: int = 0,
+        extradata: bytes = b"",
+    ) -> None:
+        self._cls = cls
+        self._device = device
+        self._dec: Any = None
+        self._seq = 0
+        w, h = int(max_width), int(max_height)
+        if (w <= 0 or h <= 0) and extradata:
+            dims = _parse_av1_seq_dims(extradata)
+            if dims is not None:
+                w, h = dims
+        if w > 0 and h > 0:
+            self._dec = cls(device, w, h)
+
+    def submit(self, unit: bytes) -> list[_NormalizedFrame]:
+        if self._dec is None:
+            dims = _parse_av1_seq_dims(unit)
+            if dims is None:
+                raise ValueError("AV1 decoder requires dimensions or an initial Sequence Header OBU")
+            self._dec = self._cls(self._device, dims[0], dims[1])
+        self._seq += 1
+        frames = self._dec.decode_packet(unit, identity=self._seq)
+        out: list[_NormalizedFrame] = []
+        for fr in frames:
+            if getattr(fr, "show", 1) and fr.i420:
+                is_key = int(getattr(fr, "frame_type", 1)) == 0
+                out.append(
+                    _NormalizedFrame(
+                        width=int(fr.width),
+                        height=int(fr.height),
+                        i420=bytes(fr.i420),
+                        poc=int(getattr(fr, "poc", 0)),
+                        identity=int(getattr(fr, "identity", self._seq)),
+                        keyframe=is_key,
+                        pict_type=TENSIX_PICT_TYPE_I if is_key else TENSIX_PICT_TYPE_P,
+                    )
+                )
+        return out
+
+    def drain(self) -> list[_NormalizedFrame]:
+        return []
+
+    def close(self) -> None:
+        if self._dec is not None:
+            try:
+                self._dec.close()
+            finally:
+                self._dec = None
 
 
 # ---------------------------------------------------------------------------
@@ -579,7 +928,7 @@ class WorkerSession:
         self.device: Any = None
         self.decoder: Any = None
         self.encoder: Any = None
-        self.enc_accepts_force_key: bool = False
+        self.enc_force_key_kwarg: str | None = None
         self.enc_accepts_meta: bool = False
         self.codec: str = ""
         self.open_opts: dict[str, Any] = {}
@@ -626,28 +975,83 @@ class WorkerSession:
         self.submit_seq = 0
         self.extradata_sent = False
         self.enc_extradata = b""
-        self.enc_accepts_force_key = False
+        self.enc_force_key_kwarg = None
         self.enc_accepts_meta = False
 
-    def _open_decoder_instance(self) -> None:
+    def _open_device(self, device_id: int, *, use_legacy_l1: bool = False) -> Any:
+        if use_legacy_l1:
+            from tensix_video import open_decoder_device
+            dev = open_decoder_device(device_id=device_id)
+        else:
+            import ttnn
+            dev = ttnn.open_device(device_id=device_id)
+        if hasattr(dev, "enable_program_cache"):
+            dev.enable_program_cache()
+        return dev
+
+    def _instantiate_decoder(self, spec: str, cls: Any) -> Any:
         opts = self.open_opts
         codec = opts["codec"]
-        cls = resolve_backend("decode", codec, opts.get("backend"))
         device_id = int(opts.get("device_id", 0))
         max_w = int(opts.get("max_width", 0))
         max_h = int(opts.get("max_height", 0))
         max_in = int(opts.get("max_input_bytes", 0))
         requires_device = bool(getattr(cls, "REQUIRES_DEVICE", True))
 
+        is_vp9_streamed = (
+            cls.__module__ == "tensix_video.vp9_decoder_streamed" and cls.__name__ == "VP9DecoderStreamed"
+        )
+        is_h264_mc = (
+            cls.__module__ == "tensix_video.h264_decoder_20c" and cls.__name__ == "H264Decoder"
+        )
+        is_hevc_builtin = (
+            cls.__module__ == "tensix_video.hevc_decoder" and cls.__name__ == "HEVCDecoder"
+        )
+        is_av1_builtin = (
+            cls.__module__ == "tensix_video.av1_decoder" and cls.__name__ == "AV1Decoder"
+        )
+        use_default_dev = (
+            bool(getattr(cls, "OPEN_DEVICE_DEFAULT", False))
+            or is_vp9_streamed
+            or is_h264_mc
+            or is_hevc_builtin
+            or is_av1_builtin
+        )
+
         if requires_device:
-            if bool(getattr(cls, "OPEN_DEVICE_DEFAULT", False)):
-                import ttnn
-                self.device = ttnn.open_device(device_id=device_id)
-            else:
-                from tensix_video import open_decoder_device
-                self.device = open_decoder_device(device_id=device_id)
+            self.device = self._open_device(device_id, use_legacy_l1=not use_default_dev)
 
         try:
+            if is_vp9_streamed:
+                return _VP9StreamedAdapter(
+                    cls, self.device, max_width=max_w, max_height=max_h, max_input=max_in
+                )
+            if is_hevc_builtin:
+                return _HEVCDecoderAdapter(
+                    cls, self.device, extradata=self.extradata, max_input=max_in
+                )
+            if is_av1_builtin:
+                return _AV1DecoderAdapter(
+                    cls,
+                    self.device,
+                    max_width=max_w,
+                    max_height=max_h,
+                    extradata=self.extradata,
+                )
+            if is_h264_mc:
+                if max_w > 0 and max_h > 0:
+                    w_mbs = (max_w + 15) // 16
+                    h_mbs = (max_h + 15) // 16
+                    mbs = w_mbs * h_mbs
+                else:
+                    w_mbs, mbs = 22, 396
+                return cls(
+                    device=self.device,
+                    max_mbs=mbs,
+                    width_mbs=w_mbs,
+                    max_input=max(131072, max_in),
+                )
+
             kwargs: dict[str, Any] = {}
             if requires_device:
                 kwargs["device"] = self.device
@@ -661,9 +1065,11 @@ class WorkerSession:
                 if max_w > 0 and max_h > 0:
                     kwargs["max_width"] = max_w
                     kwargs["max_height"] = max_h
-                    mbs = ((max_w + 15) // 16) * ((max_h + 15) // 16)
+                    w_mbs = (max_w + 15) // 16
+                    mbs = w_mbs * ((max_h + 15) // 16)
                     if 1 <= mbs <= 8160:
                         kwargs["max_mbs"] = mbs
+                        kwargs["width_mbs"] = w_mbs
                 if max_in > 0:
                     kwargs["max_input"] = max(49152, max_in)
             else:
@@ -683,13 +1089,29 @@ class WorkerSession:
                     kwargs["max_height"] = max_h
 
             filtered = _filter_kwargs(cls.__init__, kwargs)
-            self.decoder = cls(**filtered)
+            return cls(**filtered)
         except BaseException:
             if self.device is not None:
                 import ttnn
                 ttnn.close_device(self.device)
                 self.device = None
             raise
+
+    def _open_decoder_instance(self) -> None:
+        opts = self.open_opts
+        codec = opts["codec"]
+        candidates, explicit = resolve_backend_candidates("decode", codec, opts.get("backend"))
+        last_err: BaseException | None = None
+        for idx, (spec, cls) in enumerate(candidates):
+            try:
+                self.decoder = self._instantiate_decoder(spec, cls)
+                return
+            except BaseException as exc:
+                last_err = exc
+                if explicit or idx + 1 >= len(candidates):
+                    raise
+        assert last_err is not None
+        raise last_err
 
     def dec_open(self, opts: dict[str, Any], extradata: bytes) -> None:
         self.close()
@@ -698,6 +1120,14 @@ class WorkerSession:
         self.extradata = extradata
         self.extradata_sent = False
         self._open_decoder_instance()
+
+    def _pop_pkt_meta(self, ident: int, fallback: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        if ident in self.pkt_meta_by_id:
+            return self.pkt_meta_by_id.pop(ident)
+        if ident == 0 and self.pkt_meta_by_id:
+            oldest_key = next(iter(self.pkt_meta_by_id))
+            return self.pkt_meta_by_id.pop(oldest_key)
+        return fallback
 
     def dec_send(self, pts: int, dts: int, duration: int, flags: int, data: bytes) -> None:
         if self.decoder is None:
@@ -708,7 +1138,7 @@ class WorkerSession:
                 frames = self.decoder.drain()
                 for fr in frames:
                     ident = int(getattr(fr, "identity", 0))
-                    m_pts, m_dts, m_dur, m_flags = self.pkt_meta_by_id.pop(
+                    m_pts, m_dts, m_dur, m_flags = self._pop_pkt_meta(
                         ident, (TENSIX_NOPTS_VALUE, TENSIX_NOPTS_VALUE, 0, 0)
                     )
                     self.out_queue.append((fr, m_pts, m_dts, m_dur, m_flags))
@@ -723,7 +1153,7 @@ class WorkerSession:
                 self.extradata_sent = True
             elif self.codec == "av1":
                 seq_obu = _extract_av1_seq_obu(self.extradata)
-                if seq_obu and len(unit) > 0 and (((unit[0] >> 3) & 0x0F) != 1):
+                if seq_obu and len(unit) > 0 and not _av1_packet_has_seq_obu(unit):
                     unit = seq_obu + unit
                 self.extradata_sent = True
 
@@ -733,9 +1163,10 @@ class WorkerSession:
         for fr in frames:
             ident = int(getattr(fr, "identity", 0))
             if self.codec == "vp9":
+                self.pkt_meta_by_id.pop(self.submit_seq, None)
                 m_pts, m_dts, m_dur, m_flags = pts, dts, duration, flags
             else:
-                m_pts, m_dts, m_dur, m_flags = self.pkt_meta_by_id.pop(
+                m_pts, m_dts, m_dur, m_flags = self._pop_pkt_meta(
                     ident, (pts, dts, duration, flags)
                 )
             self.out_queue.append((fr, m_pts, m_dts, m_dur, m_flags))
@@ -753,8 +1184,9 @@ class WorkerSession:
             is_key = getattr(fr, "keyframe", None)
             if is_key is None:
                 is_key = bool(m_flags & TENSIX_PKT_FLAG_KEY)
-            pict_type = int(
-                getattr(fr, "pict_type", TENSIX_PICT_TYPE_I if is_key else TENSIX_PICT_TYPE_P)
+            raw_pt = getattr(fr, "pict_type", None)
+            pict_type = int(raw_pt) if raw_pt is not None else (
+                TENSIX_PICT_TYPE_I if is_key else TENSIX_PICT_TYPE_P
             )
             fr_flags = TENSIX_FRAME_FLAG_KEY if is_key else 0
             hdr = struct.pack(
@@ -817,27 +1249,26 @@ class WorkerSession:
         fps_den = max(1, int(opts.get("fps_den", 1)))
         profile = str(opts.get("profile", "") or "")
         level = str(opts.get("level", "") or "")
+        init_qp = int(getattr(self.encoder, "_init_qp", self.eff_qp))
 
         if codec == "h264":
             cabac = bool(getattr(self.encoder, "USE_CABAC", True))
-            # tv-e2 built-in H264Encoder is Baseline (no CABAC), E5 is Main+CABAC.
-            if self.encoder is not None and type(self.encoder).__module__.startswith("tensix_video"):
+            # Legacy Baseline H264Encoder is CAVLC (no CABAC); H264MainEncoder is Main+CABAC.
+            if self.encoder is not None and type(self.encoder).__module__ == "tensix_video.encoder":
                 cabac = False
-            return _build_h264_extradata(w, h, fps_num, fps_den, self.eff_qp, profile, level, cabac=cabac)
+            return _build_h264_extradata(w, h, fps_num, fps_den, init_qp, profile, level, cabac=cabac)
         if codec == "hevc":
-            return _build_hevc_extradata(w, h, self.eff_qp, level)
+            return _build_hevc_extradata(w, h, init_qp, level)
         if codec == "av1":
             return _build_av1_extradata(w, h)
         return b""
 
-    def _open_encoder_instance(self) -> None:
+    def _instantiate_encoder(self, cls: Any) -> Any:
         opts = self.open_opts
         codec = opts["codec"]
-        cls = resolve_backend("encode", codec, opts.get("backend"))
         width = int(opts["width"])
         height = int(opts["height"])
-        eff_qp = _resolve_effective_qp(codec, opts)
-        self.eff_qp = eff_qp
+        eff_qp = self.eff_qp
         fps_num = max(1, int(opts.get("fps_num", 30)))
         fps_den = max(1, int(opts.get("fps_den", 1)))
         device_id = int(opts.get("device_id", 0))
@@ -845,17 +1276,19 @@ class WorkerSession:
         requires_device = bool(getattr(cls, "REQUIRES_DEVICE", True))
 
         if requires_device:
-            import ttnn
-            self.device = ttnn.open_device(device_id=device_id)
+            self.device = self._open_device(device_id, use_legacy_l1=False)
 
         try:
             gop = int(opts.get("gop_size", 0))
             bitrate = int(opts.get("bitrate", 0))
             all_kwargs: dict[str, Any] = {
                 "qp": eff_qp,
+                "base_q_idx": max(1, min(255, eff_qp)),
                 "crf": int(opts.get("crf", -1)),
                 "rc_mode": str(opts.get("rc_mode", "auto")),
                 "fps": (fps_num, fps_den),
+                "fps_num": fps_num,
+                "fps_den": fps_den,
                 "reconstruction": want_recon,
                 "maxrate": int(opts.get("maxrate", 0)),
                 "bufsize": int(opts.get("bufsize", 0)),
@@ -881,11 +1314,12 @@ class WorkerSession:
                 all_kwargs["bitrate"] = bitrate
                 all_kwargs["target_bps"] = bitrate
             if gop > 0:
-                all_kwargs["gop_size"] = gop
-                all_kwargs["gop"] = gop
+                eff_gop = min(128, gop) if codec == "hevc" else gop
+                all_kwargs["gop_size"] = eff_gop
+                all_kwargs["gop"] = eff_gop
 
             filtered = _filter_kwargs(cls.__init__, all_kwargs)
-            self.encoder = cls(width, height, **filtered)
+            return cls(width, height, **filtered)
         except BaseException:
             if self.device is not None:
                 import ttnn
@@ -893,15 +1327,38 @@ class WorkerSession:
                 self.device = None
             raise
 
-        # Inspect encode() signature once for optional force_keyframe / meta kwargs.
+    def _open_encoder_instance(self) -> None:
+        opts = self.open_opts
+        codec = opts["codec"]
+        self.eff_qp = _resolve_effective_qp(codec, opts)
+        candidates, explicit = resolve_backend_candidates("encode", codec, opts.get("backend"))
+        last_err: BaseException | None = None
+        for idx, (_spec, cls) in enumerate(candidates):
+            try:
+                self.encoder = self._instantiate_encoder(cls)
+                break
+            except BaseException as exc:
+                last_err = exc
+                if explicit or idx + 1 >= len(candidates):
+                    raise
+        if self.encoder is None:
+            assert last_err is not None
+            raise last_err
+
+        # Inspect encode() signature once for optional force_keyframe / force_key / meta kwargs.
         try:
             enc_sig = inspect.signature(self.encoder.encode)
             enc_params = enc_sig.parameters
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in enc_params.values())
-            self.enc_accepts_force_key = has_var_kw or ("force_keyframe" in enc_params)
+            if has_var_kw or "force_keyframe" in enc_params:
+                self.enc_force_key_kwarg = "force_keyframe"
+            elif "force_key" in enc_params:
+                self.enc_force_key_kwarg = "force_key"
+            else:
+                self.enc_force_key_kwarg = None
             self.enc_accepts_meta = has_var_kw or ("meta" in enc_params)
         except (TypeError, ValueError):
-            self.enc_accepts_force_key = False
+            self.enc_force_key_kwarg = None
             self.enc_accepts_meta = False
 
         self.enc_extradata = self._compute_global_headers()
@@ -941,9 +1398,20 @@ class WorkerSession:
                         for item in flushed:
                             payload = getattr(item, "annex_b", None)
                             if payload is None:
+                                payload = getattr(item, "payload", None)
+                            if payload is None:
                                 payload = getattr(item, "data", b"")
                             level_idc = int(getattr(item, "level_idc", 0))
-                            is_key = bool(getattr(item, "keyframe", True))
+                            if hasattr(item, "keyframe"):
+                                is_key = bool(item.keyframe)
+                            elif hasattr(item, "is_key"):
+                                is_key = bool(item.is_key)
+                            elif hasattr(item, "is_p"):
+                                is_key = not bool(item.is_p)
+                            elif hasattr(item, "is_inter"):
+                                is_key = not bool(item.is_inter)
+                            else:
+                                is_key = True
                             pkt_flags = TENSIX_PKT_FLAG_KEY if is_key else 0
                             pkt_pts = int(getattr(item, "pts", TENSIX_NOPTS_VALUE))
                             pkt_dts = int(getattr(item, "dts", pkt_pts))
@@ -955,7 +1423,12 @@ class WorkerSession:
                                     TENSIX_PICT_TYPE_I if is_key else TENSIX_PICT_TYPE_P,
                                 )
                             )
-                            pkt_qp = int(getattr(item, "qp", self.eff_qp))
+                            if hasattr(item, "qp"):
+                                pkt_qp = int(item.qp)
+                            elif hasattr(item, "qindex"):
+                                pkt_qp = int(item.qindex)
+                            else:
+                                pkt_qp = self.eff_qp
                             self.out_queue.append(
                                 (pkt_pts, pkt_dts, pkt_dur, pkt_flags, pkt_pt, pkt_qp, level_idc, bytes(payload))
                             )
@@ -967,20 +1440,26 @@ class WorkerSession:
             or (pict_type == TENSIX_PICT_TYPE_I)
         )
         call_kwargs: dict[str, Any] = {}
-        if self.enc_accepts_force_key:
-            call_kwargs["force_keyframe"] = force_key
+        if self.enc_force_key_kwarg:
+            call_kwargs[self.enc_force_key_kwarg] = force_key
         if self.enc_accepts_meta:
             call_kwargs["meta"] = meta
 
         enc_frame = self.encoder.encode(i420, **call_kwargs)
         payload = getattr(enc_frame, "annex_b", None)
         if payload is None:
+            payload = getattr(enc_frame, "payload", None)
+        if payload is None:
             payload = getattr(enc_frame, "data", b"")
         level_idc = int(getattr(enc_frame, "level_idc", 0))
         if hasattr(enc_frame, "keyframe"):
             is_key = bool(enc_frame.keyframe)
+        elif hasattr(enc_frame, "is_key"):
+            is_key = bool(enc_frame.is_key)
         elif hasattr(enc_frame, "is_p"):
             is_key = not bool(enc_frame.is_p)
+        elif hasattr(enc_frame, "is_inter"):
+            is_key = not bool(enc_frame.is_inter)
         else:
             is_key = (self.recon_frame_idx == 0) or force_key
         pkt_flags = TENSIX_PKT_FLAG_KEY if is_key else 0
@@ -991,7 +1470,12 @@ class WorkerSession:
                 TENSIX_PICT_TYPE_I if is_key else TENSIX_PICT_TYPE_P,
             )
         )
-        pkt_qp = int(getattr(enc_frame, "qp", self.eff_qp))
+        if hasattr(enc_frame, "qp"):
+            pkt_qp = int(enc_frame.qp)
+        elif hasattr(enc_frame, "qindex"):
+            pkt_qp = int(enc_frame.qindex)
+        else:
+            pkt_qp = self.eff_qp
         recon = getattr(enc_frame, "reconstruction", None)
 
         if recon is not None:

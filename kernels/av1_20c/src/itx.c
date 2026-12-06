@@ -1,4 +1,5 @@
 #include "itx.h"
+#include "bits.h"
 
 /* Section 7.13. Coefficients entering each Main 8-bit transform are 16-bit. */
 static const uint16_t cos_quarter[65] = {
@@ -8,18 +9,21 @@ static const uint16_t cos_quarter[65] = {
     1567,1474,1380,1285,1189,1092,995,897,799,700,601,501,401,301,201,101,0
 };
 
-static int32_t bias_shift(int64_t value, unsigned shift) {
-    if (!shift) return (int32_t)value;
-    const int64_t biased = value + (INT64_C(1) << (shift - 1));
-    return (int32_t)(biased >> shift);
+static inline int32_t bias_shift32(int32_t value, unsigned shift) {
+    if (!shift) return value;
+    return (value + (1 << (shift - 1))) >> shift;
 }
 
-static int32_t floor_shift(int32_t value, unsigned shift) {
+static inline int32_t floor_shift(int32_t value, unsigned shift) {
     return value >> shift;
 }
 
-static int32_t clip16(int32_t value) {
+static inline int32_t clip16(int32_t value) {
     return value < -32768 ? -32768 : value > 32767 ? 32767 : value;
+}
+
+static inline uint8_t clip8(int32_t value) {
+    return (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
 }
 
 static unsigned reverse(unsigned n, unsigned value) {
@@ -31,7 +35,7 @@ static unsigned reverse(unsigned n, unsigned value) {
     return reversed;
 }
 
-static int32_t cos128(int angle) {
+static inline int32_t cos128(int angle) {
     unsigned index = (unsigned)angle & 255;
     int sign = 1;
     if (index > 128) index = 256 - index;
@@ -39,24 +43,65 @@ static int32_t cos128(int angle) {
         index = 128 - index;
         sign = -1;
     }
-    return sign * cos_quarter[index];
+    return sign * (int32_t)cos_quarter[index];
 }
 
-static void rotate(int32_t *t, unsigned a, unsigned b, int angle, unsigned swap) {
+static inline void rotate(int32_t *t, unsigned a, unsigned b, int angle, unsigned swap) {
     int32_t u = t[a], v = t[b], c = cos128(angle), s = cos128(angle - 64);
-    int32_t x = bias_shift((int64_t)u * c - (int64_t)v * s, 12);
-    int32_t y = bias_shift((int64_t)u * s + (int64_t)v * c, 12);
+    int32_t x = bias_shift32(u * c - v * s, 12);
+    int32_t y = bias_shift32(u * s + v * c, 12);
     t[a] = swap ? y : x;
     t[b] = swap ? x : y;
 }
 
-static void butterfly(int32_t *t, unsigned a, unsigned b, unsigned swap) {
+static inline void butterfly(int32_t *t, unsigned a, unsigned b, unsigned swap) {
     int32_t x = t[a], y = t[b];
     t[swap ? b : a] = clip16(x + y);
     t[swap ? a : b] = clip16(swap ? y - x : x - y);
 }
 
+static inline void dct4(int32_t *t) {
+    int32_t x0 = t[0], x1 = t[2], x2 = t[1], x3 = t[3];
+    int32_t b0 = bias_shift32((x0 + x1) * 2896, 12);
+    int32_t b1 = bias_shift32((x0 - x1) * 2896, 12);
+    int32_t b2 = bias_shift32(x2 * 1567 - x3 * 3784, 12);
+    int32_t b3 = bias_shift32(x2 * 3784 + x3 * 1567, 12);
+    t[0] = clip16(b0 + b3);
+    t[3] = clip16(b0 - b3);
+    t[1] = clip16(b1 + b2);
+    t[2] = clip16(b1 - b2);
+}
+
+static inline void dct8(int32_t *t) {
+    int32_t x0 = t[0], x1 = t[4], x2 = t[2], x3 = t[6];
+    int32_t x4 = t[1], x5 = t[5], x6 = t[3], x7 = t[7];
+    /* Stage 1: rotate(4,7,56,0) [c=799,s=4017], rotate(5,6,24,0) [c=3406,s=2276] */
+    int32_t r4 = bias_shift32(x4 * 799 - x7 * 4017, 12);
+    int32_t r7 = bias_shift32(x4 * 4017 + x7 * 799, 12);
+    int32_t r5 = bias_shift32(x5 * 3406 - x6 * 2276, 12);
+    int32_t r6 = bias_shift32(x5 * 2276 + x6 * 3406, 12);
+    /* Stage 2: rotate(0,1,32,1), rotate(2,3,48,0), butterfly(4,5,0), butterfly(6,7,1) */
+    int32_t b0 = bias_shift32((x0 + x1) * 2896, 12);
+    int32_t b1 = bias_shift32((x0 - x1) * 2896, 12);
+    int32_t b2 = bias_shift32(x2 * 1567 - x3 * 3784, 12);
+    int32_t b3 = bias_shift32(x2 * 3784 + x3 * 1567, 12);
+    int32_t b4 = clip16(r4 + r5), b5 = clip16(r4 - r5);
+    int32_t b7 = clip16(r6 + r7), b6 = clip16(r7 - r6);
+    /* Stage 3: butterfly(0,3,0), butterfly(1,2,0), rotate(6,5,32,1) */
+    int32_t c0 = clip16(b0 + b3), c3 = clip16(b0 - b3);
+    int32_t c1 = clip16(b1 + b2), c2 = clip16(b1 - b2);
+    int32_t c6 = bias_shift32((b6 + b5) * 2896, 12);
+    int32_t c5 = bias_shift32((b6 - b5) * 2896, 12);
+    /* Stage 4: butterfly(0,7), (1,6), (2,5), (3,4) */
+    t[0] = clip16(c0 + b7); t[7] = clip16(c0 - b7);
+    t[1] = clip16(c1 + c6); t[6] = clip16(c1 - c6);
+    t[2] = clip16(c2 + c5); t[5] = clip16(c2 - c5);
+    t[3] = clip16(c3 + b4); t[4] = clip16(c3 - b4);
+}
+
 static void dct(int32_t *t, unsigned n) {
+    if (n == 2) { dct4(t); return; }
+    if (n == 3) { dct8(t); return; }
     for (unsigned i = 0; i < (1u << n); ++i) {
         unsigned j = reverse(n, i);
         if (i < j) {
@@ -111,13 +156,13 @@ static void dct(int32_t *t, unsigned n) {
 
 static void adst(int32_t *t, unsigned n) {
     if (n == 2) {
-        int64_t a = 1321LL*t[0] + 3803LL*t[2] + 2482LL*t[3];
-        int64_t b = 2482LL*t[0] - 1321LL*t[2] - 3803LL*t[3];
-        int64_t c = 3344LL*t[1], d = 3344LL*(t[0] - t[2] + t[3]);
-        t[0] = bias_shift(a + c, 12);
-        t[1] = bias_shift(b + c, 12);
-        t[2] = bias_shift(d, 12);
-        t[3] = bias_shift(a + b - c, 12);
+        int32_t a = 1321 * t[0] + 3803 * t[2] + 2482 * t[3];
+        int32_t b = 2482 * t[0] - 1321 * t[2] - 3803 * t[3];
+        int32_t c = 3344 * t[1], d = 3344 * (t[0] - t[2] + t[3]);
+        t[0] = bias_shift32(a + c, 12);
+        t[1] = bias_shift32(b + c, 12);
+        t[2] = bias_shift32(d, 12);
+        t[3] = bias_shift32(a + b - c, 12);
         return;
     }
     unsigned size = 1u << n;
@@ -170,34 +215,34 @@ static void wht(int32_t *t, unsigned shift) {
 
 enum Axis { DCT, ADST, FLIP, IDENTITY };
 
-static void axis(int32_t *t, unsigned n, enum Axis kind) {
+static const enum Axis itx_horizontal[16] = {
+    DCT,DCT,ADST,ADST,DCT,FLIP,FLIP,FLIP,ADST,IDENTITY,IDENTITY,DCT,IDENTITY,ADST,IDENTITY,FLIP
+};
+static const enum Axis itx_vertical[16] = {
+    DCT,ADST,DCT,ADST,FLIP,DCT,FLIP,ADST,FLIP,IDENTITY,DCT,IDENTITY,ADST,IDENTITY,FLIP,IDENTITY
+};
+
+static inline void axis(int32_t *t, unsigned n, enum Axis kind) {
     if (kind == DCT) dct(t, n);
     else if (kind == ADST || kind == FLIP) adst(t, n);
     else {
-        const int32_t scale[4] = {5793, 8192, 11586, 16384};
+        static const int32_t scale[4] = {5793, 8192, 11586, 16384};
+        int32_t sc = scale[n - 2];
         for (unsigned i = 0; i < (1u << n); ++i)
-            t[i] = bias_shift((int64_t)t[i] * scale[n - 2], 12);
+            t[i] = bias_shift32(t[i] * sc, 12);
     }
 }
 
-int av1_itx(unsigned width, unsigned height, unsigned type, unsigned lossless,
-            const int32_t *coeff, const uint8_t *prediction, int32_t *residual, uint8_t *pixels) {
-    static const enum Axis horizontal[16] = {
-        DCT,DCT,ADST,ADST,DCT,FLIP,FLIP,FLIP,ADST,IDENTITY,IDENTITY,DCT,IDENTITY,ADST,IDENTITY,FLIP
-    };
-    static const enum Axis vertical[16] = {
-        DCT,ADST,DCT,ADST,FLIP,DCT,FLIP,ADST,FLIP,IDENTITY,DCT,IDENTITY,ADST,IDENTITY,FLIP,IDENTITY
-    };
+static int itx_validate(unsigned width, unsigned height, unsigned type, unsigned lossless,
+                        unsigned *out_nw, unsigned *out_nh, unsigned *out_row_shift, unsigned *out_rect) {
     if (type >= 16 || width < 4 || height < 4 || width > 64 || height > 64 ||
         (width & (width - 1)) || (height & (height - 1)) ||
         width > height * 4 || height > width * 4 ||
         (lossless && (width != 4 || height != 4 || type != 0)) ||
-        (width == 64 && horizontal[type] != DCT) || (height == 64 && vertical[type] != DCT) ||
-        (width >= 32 && (horizontal[type] == ADST || horizontal[type] == FLIP)) ||
-        (height >= 32 && (vertical[type] == ADST || vertical[type] == FLIP))) return 0;
-    unsigned nw = 2, nh = 2;
-    while ((1u << nw) != width) ++nw;
-    while ((1u << nh) != height) ++nh;
+        (width == 64 && itx_horizontal[type] != DCT) || (height == 64 && itx_vertical[type] != DCT) ||
+        (width >= 32 && (itx_horizontal[type] == ADST || itx_horizontal[type] == FLIP)) ||
+        (height >= 32 && (itx_vertical[type] == ADST || itx_vertical[type] == FLIP))) return 0;
+    unsigned nw = av1_log2(width), nh = av1_log2(height);
     unsigned longer = nw > nh ? nw : nh, shorter = nw < nh ? nw : nh;
     unsigned row_shift = 0;
     if (!lossless) {
@@ -205,39 +250,146 @@ int av1_itx(unsigned width, unsigned height, unsigned type, unsigned lossless,
         else if (longer - shorter == 2 && longer >= 5) row_shift = 2;
         else row_shift = longer > 3;
     }
+    *out_nw = nw; *out_nh = nh; *out_row_shift = row_shift; *out_rect = (longer - shorter == 1);
+    return 1;
+}
+
+int av1_itx_sparse(unsigned width, unsigned height, unsigned type, unsigned lossless,
+                   const uint32_t *sparse, unsigned nnz,
+                   const uint8_t *prediction, int32_t *residual, uint8_t *pixels) {
+    unsigned nw, nh, row_shift, rect;
+    if (!itx_validate(width, height, type, lossless, &nw, &nh, &row_shift, &rect)) return 0;
+    if (!nnz) {
+        if (prediction && pixels && prediction != pixels)
+            av1_copy(pixels, prediction, width * height);
+        return 1;
+    }
+    enum Axis hkind = itx_horizontal[type], vkind = itx_vertical[type];
+
+    /* Fast path: DC-only DCT_DCT (no row/col transforms needed). */
+    if (nnz == 1 && (sparse[0] >> 16) == 0u && !lossless && hkind == DCT && vkind == DCT && prediction && pixels) {
+        int32_t v = (int16_t)(sparse[0] & 0xffffu);
+        if (rect) v = bias_shift32(v * 2896, 12);
+        v = clip16(bias_shift32(v * 2896, 12));
+        v = clip16(bias_shift32(v, row_shift));
+        v = clip16(bias_shift32(v * 2896, 12));
+        int32_t res = bias_shift32(v, 4);
+        if (res) {
+            unsigned area = width * height;
+            for (unsigned i = 0; i < area; ++i) pixels[i] = clip8((int32_t)prediction[i] + res);
+        } else if (prediction != pixels) {
+            av1_copy(pixels, prediction, width * height);
+        }
+        return 1;
+    }
+
+    uint32_t row_mask = 0;
+    unsigned max_r = 0;
+    for (unsigned i = 0; i < nnz; ++i) {
+        unsigned pos = sparse[i] >> 16;
+        unsigned y = pos >> nw;
+        if (y < 32u) {
+            row_mask |= (1u << y);
+            if (y > max_r) max_r = y;
+        }
+    }
+    unsigned active_rows = max_r + 1u;
+    av1_zero(residual, active_rows * width * sizeof(int32_t));
+    for (unsigned i = 0; i < nnz; ++i) {
+        unsigned pos = sparse[i] >> 16;
+        unsigned y = pos >> nw, x = pos & (width - 1u);
+        if (x < 32u && y < 32u) residual[pos] = (int16_t)(sparse[i] & 0xffffu);
+    }
+
     int32_t line[64];
-    for (unsigned y = 0; y < height; ++y) {
-        for (unsigned x = 0; x < width; ++x) {
-            int32_t value = x < 32 && y < 32 ? coeff[y * width + x] : 0;
-            line[x] = longer - shorter == 1 ? bias_shift((int64_t)value * 2896, 12) : value;
+    for (unsigned y = 0; y < active_rows; ++y) {
+        if (!((row_mask >> y) & 1u)) continue;
+        int32_t *row = residual + y * width;
+        if (rect) {
+            for (unsigned x = 0; x < width; ++x)
+                line[x] = x < 32u ? bias_shift32(row[x] * 2896, 12) : 0;
+        } else {
+            for (unsigned x = 0; x < width; ++x) line[x] = x < 32u ? row[x] : 0;
         }
         if (lossless) wht(line, 2);
-        else axis(line, nw, horizontal[type]);
-        for (unsigned x = 0; x < width; ++x)
-            residual[y * width + x] = clip16(bias_shift(line[x], row_shift));
+        else axis(line, nw, hkind);
+        for (unsigned x = 0; x < width; ++x) row[x] = clip16(bias_shift32(line[x], row_shift));
     }
-    for (unsigned x = 0; x < width; ++x) {
-        for (unsigned y = 0; y < height; ++y) line[y] = residual[y * width + x];
-        if (lossless) wht(line, 0);
-        else axis(line, nh, vertical[type]);
-        for (unsigned y = 0; y < height; ++y)
-            residual[y * width + x] = bias_shift(line[y], lossless ? 0 : 4);
-    }
-    for (unsigned y = 0; y < height; ++y) {
-        unsigned yy = vertical[type] == FLIP ? height - 1 - y : y;
+
+    const unsigned flip_h = (hkind == FLIP);
+    const unsigned flip_v = (vkind == FLIP);
+    const unsigned col_shift = lossless ? 0u : 4u;
+    if (prediction && pixels) {
         for (unsigned x = 0; x < width; ++x) {
-            unsigned xx = horizontal[type] == FLIP ? width - 1 - x : x;
-            unsigned a = y * width + x, b = yy * width + xx;
-            if (a < b) {
-                int32_t temp = residual[a];
-                residual[a] = residual[b];
-                residual[b] = temp;
+            unsigned dst_x = flip_h ? (width - 1u - x) : x;
+            int32_t any = 0;
+            for (unsigned y = 0; y < active_rows; ++y) {
+                int32_t v = ((row_mask >> y) & 1u) ? residual[y * width + x] : 0;
+                line[y] = v;
+                any |= v;
             }
-            if (prediction && pixels) {
-                int32_t value = prediction[a] + residual[a];
-                pixels[a] = (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
+            if (!any) {
+                if (prediction != pixels) {
+                    for (unsigned y = 0; y < height; ++y)
+                        pixels[y * width + dst_x] = prediction[y * width + dst_x];
+                }
+                continue;
+            }
+            for (unsigned y = active_rows; y < height; ++y) line[y] = 0;
+            if (lossless) wht(line, 0);
+            else axis(line, nh, vkind);
+            if (!flip_v) {
+                for (unsigned y = 0; y < height; ++y) {
+                    unsigned idx = y * width + dst_x;
+                    pixels[idx] = clip8((int32_t)prediction[idx] + bias_shift32(line[y], col_shift));
+                }
+            } else {
+                for (unsigned y = 0; y < height; ++y) {
+                    unsigned idx = (height - 1u - y) * width + dst_x;
+                    pixels[idx] = clip8((int32_t)prediction[idx] + bias_shift32(line[y], col_shift));
+                }
+            }
+        }
+        return 1;
+    }
+
+    for (unsigned x = 0; x < width; ++x) {
+        for (unsigned y = 0; y < active_rows; ++y)
+            line[y] = ((row_mask >> y) & 1u) ? residual[y * width + x] : 0;
+        for (unsigned y = active_rows; y < height; ++y) line[y] = 0;
+        if (lossless) wht(line, 0);
+        else axis(line, nh, vkind);
+        for (unsigned y = 0; y < height; ++y)
+            residual[y * width + x] = bias_shift32(line[y], col_shift);
+    }
+    if (flip_h || flip_v) {
+        for (unsigned y = 0; y < height; ++y) {
+            unsigned yy = flip_v ? height - 1 - y : y;
+            for (unsigned x = 0; x < width; ++x) {
+                unsigned xx = flip_h ? width - 1 - x : x;
+                unsigned a = y * width + x, b = yy * width + xx;
+                if (a < b) {
+                    int32_t temp = residual[a];
+                    residual[a] = residual[b];
+                    residual[b] = temp;
+                }
             }
         }
     }
     return 1;
+}
+
+int av1_itx(unsigned width, unsigned height, unsigned type, unsigned lossless,
+            const int32_t *coeff, const uint8_t *prediction, int32_t *residual, uint8_t *pixels) {
+    uint32_t sparse[1024];
+    unsigned nnz = 0;
+    unsigned lim_w = width < 32u ? width : 32u;
+    unsigned lim_h = height < 32u ? height : 32u;
+    for (unsigned y = 0; y < lim_h; ++y) {
+        for (unsigned x = 0; x < lim_w; ++x) {
+            int32_t v = coeff[y * width + x];
+            if (v) sparse[nnz++] = ((y * width + x) << 16) | (uint16_t)(int16_t)v;
+        }
+    }
+    return av1_itx_sparse(width, height, type, lossless, sparse, nnz, prediction, residual, pixels);
 }

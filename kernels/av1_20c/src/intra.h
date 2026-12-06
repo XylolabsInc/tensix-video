@@ -56,6 +56,6 @@ void av1_intra_predict_ii(Av1IntraState *s, unsigned plane, unsigned x, unsigned
                           unsigned w, unsigned h, unsigned ii_mode,
                           unsigned above_avail, unsigned left_avail, uint8_t *dst);
 void av1_intra_palette(Av1IntraState *s, const Av1ReconPalette *map, const uint8_t *tokens);
-int av1_intra_reconstruct(Av1IntraState *s, const Av1ReconTx *tx, const int32_t *coeff);
+int av1_intra_reconstruct(Av1IntraState *s, const Av1ReconTx *tx, const uint32_t *sparse);
 
 #endif

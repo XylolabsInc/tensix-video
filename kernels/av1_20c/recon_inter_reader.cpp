@@ -62,7 +62,7 @@ struct EventReader {
 };
 
 static inline void copy_bytes(uint8_t* dst, const uint8_t* src, uint32_t n) {
-    for (uint32_t i = 0; i < n; ++i) dst[i] = src[i];
+    av1_copy(dst, src, n);
 }
 }
 
@@ -228,10 +228,12 @@ void kernel_main() {
             for (uint32_t sb_c = 0; sb_c < sb_cols && status == AV1_OK; ++sb_c) {
                 const uint32_t idx = sb_r * sb_cols + sb_c;
                 const auto& sbe = dir1[idx];
-                if (sbe.tile_idx >= dir0->num_tiles) { status = AV1_INVALID; break; }
-                const auto& tile = dir0->tiles[sbe.tile_idx];
+                const uint32_t tile_id = sbe.tile_idx & 0xffffu;
+                const bool needs_above = (sbe.tile_idx & AV1_SB_FLAG_NEEDS_ABOVE) != 0;
+                if (tile_id >= dir0->num_tiles) { status = AV1_INVALID; break; }
+                const auto& tile = dir0->tiles[tile_id];
 
-                if (cur_tile != sbe.tile_idx) {
+                if (cur_tile != tile_id) {
                     Record* rec = nullptr;
                     uint32_t next = 0;
                     status = push_slot(rec, next);
@@ -242,7 +244,7 @@ void kernel_main() {
                     av1_wait::publish(box->ready, next);
                     status = wait_math_idle();
                     if (status != AV1_OK) break;
-                    cur_tile = sbe.tile_idx;
+                    cur_tile = tile_id;
                 }
 
                 const uint32_t tile_sb_r0 = tile.row_start / sb_mi;
@@ -251,8 +253,8 @@ void kernel_main() {
                 const uint32_t stride = state->stride;
                 const uint32_t rows = state->height;
 
-                /* Wavefront import: wait for above (sb_r-1, sb_c) and above-right (sb_r-1, sb_c+1). */
-                if (n_workers > 1 && sb_r > tile_sb_r0) {
+                /* Wavefront import: only wait if this SB has intra/interintra needing above pixels. */
+                if (n_workers > 1 && needs_above && sb_r > tile_sb_r0) {
                     for (uint32_t dc = 0; dc <= 1 && status == AV1_OK; ++dc) {
                         if (dc == 1 && sb_c + 1 >= tile_sb_c1) continue;
                         const uint32_t peer = (sb_r - 1) * sb_cols + (sb_c + dc);
@@ -263,7 +265,7 @@ void kernel_main() {
                             noc_async_read_page(peer, wave_dram, sync_buf);
                             if (!av1_wait::reads_done(budget)) { status = AV1_TIMEOUT; break; }
                             if (ws->tag == wave_tag) { ok = true; break; }
-                            for (volatile uint32_t d = 0; d < 64; ++d) {}
+                            for (volatile uint32_t d = 0; d < 16; ++d) {}
                         } while (av1_wait::cycles64() - t0 < budget);
                         if (!ok) { if (status == AV1_OK) status = AV1_TIMEOUT; break; }
 
@@ -301,7 +303,7 @@ void kernel_main() {
                         status = reader.read_words(hdr, 3);
                         if (status != AV1_OK) break;
                         const uint32_t event = hdr[0], hw = hdr[1], pw = hdr[2];
-                        if (hw > sizeof(Header) / 4 || pw > 64 * 64 || 3 + hw + pw > rem) {
+                        if (hw > sizeof(Header) / 4 || pw > 1024 || 3 + hw + pw > rem) {
                             status = AV1_INVALID;
                             break;
                         }
@@ -325,11 +327,16 @@ void kernel_main() {
                 }
                 if (status != AV1_OK) break;
 
-                /* Wait for TRISC_MATH to complete this SB before exporting border / flushing row. */
-                if (n_workers > 1) {
-                    status = wait_math_idle();
-                    if (status != AV1_OK) break;
-                    if (sb_r + 1 < tile_sb_r1) {
+                /* Only stall & export wave_sync if a child SB in the next row needs above borders. */
+                if (n_workers > 1 && sb_r + 1 < tile_sb_r1) {
+                    const uint32_t below_idx = (sb_r + 1) * sb_cols + sb_c;
+                    bool below_needs = (dir1[below_idx].tile_idx & AV1_SB_FLAG_NEEDS_ABOVE) != 0;
+                    if (!below_needs && sb_c > tile.col_start / sb_mi) {
+                        below_needs = (dir1[below_idx - 1].tile_idx & AV1_SB_FLAG_NEEDS_ABOVE) != 0;
+                    }
+                    if (below_needs) {
+                        status = wait_math_idle();
+                        if (status != AV1_OK) break;
                         auto* ws = reinterpret_cast<Av1WaveSync*>(sync_buf);
                         ws->tag = wave_tag;
                         ws->pad = 0;
@@ -358,6 +365,10 @@ void kernel_main() {
                         if (!av1_wait::writes_done(budget)) { status = AV1_TIMEOUT; break; }
                     }
                 }
+            }
+            /* Wait for TRISC_MATH to finish the SB row before flushing to recon_dev. */
+            if (n_workers > 1 && status == AV1_OK) {
+                status = wait_math_idle();
             }
             /* Flush finished SB row to recon_dev (64B-aligned disjoint row range). */
             if (n_workers > 1 && status == AV1_OK) {

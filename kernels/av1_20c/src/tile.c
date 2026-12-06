@@ -37,7 +37,7 @@ static void var_tx(Tile *s, Block *b, unsigned r, unsigned c, unsigned tx, unsig
         unsigned max_tx = s->t->Tx_Size_Sqr_Up[s->t->Max_Tx_Size_Rect[b->size]];
         unsigned ctx = (s->t->Tx_Size_Sqr_Up[tx] != max_tx) * 3 + (TX_64X64 - max_tx) * 6;
         ctx += (above_tx(s, b, r, c) < w) + (left_tx(s, b, r, c) < h);
-        split = symbol(s, s->state->active.mode.Txfm_Split[ctx], 2);
+        split = symbol(s, s->cdf->mode.Txfm_Split[ctx], 2);
     }
     if (!split) {
         mark_tx(s, r, c, w, h, tx);
@@ -68,7 +68,7 @@ static void read_tx_size(Tile *s, Block *b) {
                             : left_tx(s, b, b->row, b->col);
             unsigned ctx = (above >= w) + (left >= h);
             unsigned limit = s->t->Max_Tx_Depth[b->size];
-            Av1ModeCdf *cdf = &s->state->active.mode;
+            Av1ModeCdf *cdf = &s->cdf->mode;
             uint16_t *model = limit == 4 ? cdf->Tx_64x64[ctx] : limit == 3 ? cdf->Tx_32x32[ctx]
                             : limit == 2 ? cdf->Tx_16x16[ctx] : cdf->Tx_8x8[ctx];
             unsigned steps = symbol(s, model, 1 + av1_min(limit, 2));
@@ -118,7 +118,7 @@ static void residual(Tile *s, const Block *b) {
                 } else {
                     for (unsigned y = y0; y < y0 + h && y < (s->row1 >> uv); y += txheight(s, tx)) {
                         for (unsigned x = x0; x < x0 + w && x < (s->col1 >> uv); x += txwidth(s, tx)) {
-                            if (b->mode.skip) emit_intra_tx(s, b, p, x, y, tx, AV1_DCT_DCT, NULL);
+                            if (b->mode.skip) emit_intra_tx(s, b, p, x, y, tx, AV1_DCT_DCT, NULL, 0);
                             else av1_read_coeffs(s, b, p, x, y, tx);
                         }
                     }
@@ -189,15 +189,22 @@ static void block(Tile *s, unsigned row, unsigned col, unsigned size) {
     ++s->result->blocks;
     if (s->state->observe_mode) s->state->observe_mode(s->state->observer, row, col, &b.mode);
     unsigned r1 = av1_min(row + b.bh, s->row1), c1 = av1_min(col + b.bw, s->col1);
+    unsigned mi_cols = s->f->mi_cols;
+    unsigned has_pal = b.palette[0] | b.palette[1];
     for (unsigned r = row; r < r1; ++r) {
+        unsigned base = r * mi_cols;
+        Av1Mi *grow = s->state->grid + base;
         for (unsigned c = col; c < c1; ++c) {
-            unsigned index = cell_index(s, r, c);
-            b.mode.tx_size = s->state->grid[index].tx_size;
-            s->state->grid[index] = b.mode;
-            for (unsigned p = 0; p < 2; ++p) {
-                s->state->palette_size[p][index] = (uint8_t)b.palette[p];
-                for (unsigned j = 0; j < b.palette[p]; ++j)
-                    s->state->palette_color[p][index][j] = b.color[p][j];
+            unsigned index = base + c;
+            b.mode.tx_size = grow[c].tx_size;
+            grow[c] = b.mode;
+            s->state->palette_size[0][index] = (uint8_t)b.palette[0];
+            s->state->palette_size[1][index] = (uint8_t)b.palette[1];
+            if (has_pal) {
+                for (unsigned j = 0; j < b.palette[0]; ++j)
+                    s->state->palette_color[0][index][j] = b.color[0][j];
+                for (unsigned j = 0; j < b.palette[1]; ++j)
+                    s->state->palette_color[1][index][j] = b.color[1][j];
             }
         }
     }
@@ -221,7 +228,7 @@ static unsigned partition_type(Tile *s, unsigned r, unsigned c, unsigned size, u
     unsigned top = r > s->row0 && s->t->Mi_Width_Log2[cell(s, r - 1, c)->block_size] < n;
     unsigned left = c > s->col0 && s->t->Mi_Height_Log2[cell(s, r, c - 1)->block_size] < n;
     unsigned ctx = 2 * left + top;
-    Av1ModeCdf *m = &s->state->active.mode;
+    Av1ModeCdf *m = &s->cdf->mode;
     uint16_t *cdf = n == 1 ? m->Partition_W8[ctx] : n == 2 ? m->Partition_W16[ctx]
                   : n == 3 ? m->Partition_W32[ctx] : n == 4 ? m->Partition_W64[ctx] : m->Partition_W128[ctx];
     if (rows && cols) return symbol(s, cdf, n == 1 ? 4 : n == 5 ? 8 : 10);
@@ -314,7 +321,7 @@ static int restoration_ref(Tile *s, int lo, int hi, unsigned k, int ref) {
 }
 
 static void lr_unit(Tile *s, unsigned p, unsigned row, unsigned col) {
-    Av1ModeCdf *cdf = &s->state->active.mode;
+    Av1ModeCdf *cdf = &s->cdf->mode;
     unsigned kind = s->f->lr_type[p];
     if (kind == AV1_RESTORE_SWITCHABLE) kind = symbol(s, cdf->Restoration_Type, 3);
     else if (!symbol(s, kind == AV1_RESTORE_WIENER ? cdf->Use_Wiener : cdf->Use_Sgrproj, 2))
@@ -375,19 +382,28 @@ static uint8_t filter_dimensions(unsigned width, unsigned height) {
 }
 
 static void save_filter_cells(Tile *s) {
+    const Av1Tables *t = s->t;
+    const Av1Frame *f = s->f;
+    unsigned mi_cols = f->mi_cols;
     for (unsigned r = s->row0; r < s->row1; ++r) {
+        unsigned base = r * mi_cols;
+        const Av1Mi *grow = s->state->grid + base;
+        Av1FilterCell *drow = s->state->filters->mi + base;
         for (unsigned c = s->col0; c < s->col1; ++c) {
-            unsigned i = cell_index(s, r, c);
-            const Av1Mi *mode = &s->state->grid[i];
+            const Av1Mi *mode = &grow[c];
             unsigned size = mode->block_size, tx = mode->tx_size;
-            unsigned uv_size = plane_block(s, size, 1);
+            unsigned uv_size = t->Subsampled_Size[size][1][1];
             if (uv_size == BLOCK_INVALID) uv_size = BLOCK_4X4;
-            unsigned uv_tx = s->f->lossless[mode->segment] ? TX_4X4 : s->t->Max_Tx_Size_Rect[uv_size];
-            Av1FilterCell *dst = &s->state->filters->mi[i];
-            dst->block[0] = filter_dimensions(bwidth(s, size), bheight(s, size));
-            dst->block[1] = filter_dimensions(bwidth(s, uv_size), bheight(s, uv_size));
-            dst->tx[0] = filter_dimensions(txwidth(s, tx), txheight(s, tx));
-            dst->tx[1] = filter_dimensions(av1_min(8, txwidth(s, uv_tx)), av1_min(8, txheight(s, uv_tx)));
+            unsigned uv_tx = f->lossless[mode->segment] ? TX_4X4 : t->Max_Tx_Size_Rect[uv_size];
+            Av1FilterCell *dst = &drow[c];
+            dst->block[0] = (uint8_t)(t->Mi_Width_Log2[size] | (t->Mi_Height_Log2[size] << 3));
+            dst->block[1] = (uint8_t)(t->Mi_Width_Log2[uv_size] | (t->Mi_Height_Log2[uv_size] << 3));
+            unsigned tw = t->Tx_Width[tx] >> 2, th = t->Tx_Height[tx] >> 2;
+            dst->tx[0] = (uint8_t)(av1_log2(tw) | (av1_log2(th) << 3));
+            unsigned utw = t->Tx_Width[uv_tx] >> 2, uth = t->Tx_Height[uv_tx] >> 2;
+            if (utw > 8u) utw = 8u;
+            if (uth > 8u) uth = 8u;
+            dst->tx[1] = (uint8_t)(av1_log2(utw) | (av1_log2(uth) << 3));
             dst->segment_ref = (uint8_t)(mode->segment | (mode->ref[0] << 3));
             unsigned motion = mode->mode >= MODE_NEAREST && mode->mode != MODE_GLOBAL && mode->mode != MODE_GLOBALGLOBAL;
             dst->flags = (uint8_t)((mode->skip ? AV1_FILTER_SKIP : 0) | (motion ? AV1_FILTER_MOTION_MODE : 0));
@@ -396,7 +412,18 @@ static void save_filter_cells(Tile *s) {
 }
 #endif
 
-static void initial_cdfs(Tile *s) {
+static uint8_t alloc_cdf_slot(const Av1TileState *state, unsigned keep_mask) {
+    unsigned used = keep_mask;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (state->reference_valid[i]) used |= (1u << state->ref_cdf_idx[i]);
+    }
+    for (uint8_t idx = 0; idx < 11; ++idx) {
+        if (!(used & (1u << idx))) return idx;
+    }
+    return 10;
+}
+
+static void initial_cdfs(Tile *s, Av1Cdfs *dst) {
     Av1TileState *state = s->state;
     if (s->f->primary < 7) {
         unsigned slot = s->f->refs[s->f->primary];
@@ -404,23 +431,19 @@ static void initial_cdfs(Tile *s) {
             fail(s, AV1_INVALID);
             return;
         }
-        state->initial = state->reference[slot];
-        uint16_t *w = (uint16_t *)&state->initial;
-        for (size_t i = 0; i + 1 < sizeof(state->initial) / sizeof(uint16_t); ++i)
-            if (w[i] == 32768) w[++i] = 0;
+        av1_copy(dst, &state->cdf_pool[state->ref_cdf_idx[slot]], sizeof(*dst));
+        uint16_t *w = (uint16_t *)dst;
+        size_t n16 = sizeof(*dst) / sizeof(uint16_t);
+        for (size_t i = 0; i + 1 < n16; ++i)
+            if (w[i] == 32768u) w[++i] = 0;
         return;
     }
-    Av1Cdfs *initial = &state->initial;
-    initial->mode = *state->mode_defaults;
+    av1_copy(&dst->mode, state->mode_defaults, sizeof(dst->mode));
     unsigned q = (s->f->q > 20) + (s->f->q > 60) + (s->f->q > 120);
     const Av1CoeffDefaults *d = state->coeff_defaults;
     for (unsigned k = 0; k < 4; ++k)
-        for (unsigned i = 0; i < 5; ++i) initial->delta_lf[k][i] = initial->mode.Delta_Lf[i];
-#define COPY_FIELD(field) do { \
-    uint8_t *dst = (uint8_t *)&initial->coeff.field; \
-    const uint8_t *src = (const uint8_t *)&d->field[q]; \
-    for (unsigned i = 0; i < sizeof(initial->coeff.field); ++i) dst[i] = src[i]; \
-} while (0)
+        for (unsigned i = 0; i < 5; ++i) dst->delta_lf[k][i] = dst->mode.Delta_Lf[i];
+#define COPY_FIELD(field) av1_copy(&dst->coeff.field, &d->field[q], sizeof(dst->coeff.field))
     COPY_FIELD(Txb_Skip);
     COPY_FIELD(Eob_Pt_16);
     COPY_FIELD(Eob_Pt_32);
@@ -436,21 +459,21 @@ static void initial_cdfs(Tile *s) {
     COPY_FIELD(Coeff_Br);
 #undef COPY_FIELD
     for (unsigned i = 0; i < 2; ++i) {
-        for (unsigned v = 0; v < 5; ++v) initial->mv_joint[i][v] = initial->mode.Mv_Joint[v];
+        for (unsigned v = 0; v < 5; ++v) dst->mv_joint[i][v] = dst->mode.Mv_Joint[v];
         for (unsigned j = 0; j < 2; ++j) {
-            for (unsigned v = 0; v < 12; ++v) initial->mv_class[i][j][v] = initial->mode.Mv_Class[j][v];
+            for (unsigned v = 0; v < 12; ++v) dst->mv_class[i][j][v] = dst->mode.Mv_Class[j][v];
             for (unsigned v = 0; v < 5; ++v) {
-                initial->mv_fr[i][j][v] = initial->mode.Mv_Fr[j][v];
+                dst->mv_fr[i][j][v] = dst->mode.Mv_Fr[j][v];
                 for (unsigned c = 0; c < 2; ++c)
-                    initial->mv_class0_fr[i][j][c][v] = initial->mode.Mv_Class0_Fr[j][c][v];
+                    dst->mv_class0_fr[i][j][c][v] = dst->mode.Mv_Class0_Fr[j][c][v];
             }
             for (unsigned v = 0; v < 3; ++v) {
-                initial->mv_class0_bit[i][j][v] = initial->mode.Mv_Class0_Bit[v];
-                initial->mv_sign[i][j][v] = initial->mode.Mv_Sign[v];
-                initial->mv_hp[i][j][v] = initial->mode.Mv_Hp[v];
-                initial->mv_class0_hp[i][j][v] = initial->mode.Mv_Class0_Hp[v];
+                dst->mv_class0_bit[i][j][v] = dst->mode.Mv_Class0_Bit[v];
+                dst->mv_sign[i][j][v] = dst->mode.Mv_Sign[v];
+                dst->mv_hp[i][j][v] = dst->mode.Mv_Hp[v];
+                dst->mv_class0_hp[i][j][v] = dst->mode.Mv_Class0_Hp[v];
                 for (unsigned bit = 0; bit < 10; ++bit)
-                    initial->mv_bit[i][j][bit][v] = initial->mode.Mv_Bit[bit][v];
+                    dst->mv_bit[i][j][bit][v] = dst->mode.Mv_Bit[bit][v];
             }
         }
     }
@@ -485,13 +508,23 @@ enum Av1Status av1_decode_tile(void *context, const Av1Parser *parser, unsigned 
         if (status != AV1_OK) return status;
     }
     av1_entropy_init(&s.e, data, length, !f->disable_cdf);
+    const unsigned single_tile_inplace = (f->tile_cols * f->tile_rows == 1u) && !f->disable_end_cdf;
     if (!index) {
-        initial_cdfs(&s);
+        state->initial_idx = alloc_cdf_slot(state, 0u);
+        state->saved_idx = state->initial_idx;
+        initial_cdfs(&s, &state->cdf_pool[state->initial_idx]);
         av1_zero(state->grid, (size_t)f->mi_rows * f->mi_cols * sizeof(state->grid[0]));
         if (f->ref_mvs) av1_project_motion(&s);
     }
     if (s.e.bits.status != AV1_OK) return s.e.bits.status;
-    state->active = state->initial;
+    if (single_tile_inplace) {
+        state->active_idx = state->initial_idx;
+    } else {
+        unsigned keep = (1u << state->initial_idx) | (1u << state->saved_idx);
+        state->active_idx = alloc_cdf_slot(state, keep);
+        av1_copy(&state->cdf_pool[state->active_idx], &state->cdf_pool[state->initial_idx], sizeof(Av1Cdfs));
+    }
+    s.cdf = &state->cdf_pool[state->active_idx];
     av1_zero(state->above_level, sizeof(state->above_level));
     av1_zero(state->above_dc, sizeof(state->above_dc));
     for (unsigned p = 0; p < 3; ++p) {
@@ -535,7 +568,7 @@ enum Av1Status av1_decode_tile(void *context, const Av1Parser *parser, unsigned 
 #ifdef AV1_COLLECT_FILTERS
     if (state->filters) save_filter_cells(&s);
 #endif
-    if (!f->disable_end_cdf && index == f->context_tile) state->saved = state->active;
+    if (!f->disable_end_cdf && index == f->context_tile) state->saved_idx = state->active_idx;
     return AV1_OK;
 }
 
@@ -551,6 +584,11 @@ enum Av1Status av1_finish_tiles(void *context, const Av1Parser *parser) {
     s.f = f;
     unsigned rows = f->existing ? state->ref_rows[from] : f->mi_rows;
     unsigned cols = f->existing ? state->ref_cols[from] : f->mi_cols;
+    uint8_t src_cdf = f->existing ? state->ref_cdf_idx[from]
+                                  : (f->disable_end_cdf ? state->initial_idx : state->saved_idx);
+    int first_refreshed = -1;
+    size_t seg_bytes = (size_t)rows * cols;
+    size_t mot_bytes = (size_t)(rows / 2) * (cols / 2) * sizeof(Av1Motion);
     for (unsigned i = 0; i < 8; ++i) {
         if (!(f->refresh & (1u << i))) {
             state->reference_valid[i] &= parser->ref[i].valid;
@@ -560,16 +598,19 @@ enum Av1Status av1_finish_tiles(void *context, const Av1Parser *parser) {
         if (f->existing && i == from) continue;
         state->ref_rows[i] = (uint16_t)rows;
         state->ref_cols[i] = (uint16_t)cols;
+        state->ref_cdf_idx[i] = src_cdf;
         if (f->existing) {
-            state->reference[i] = state->reference[from];
             for (unsigned k = 0; k < 8; ++k) state->ref_hints[i][k] = state->ref_hints[from][k];
-            for (unsigned k = 0; k < rows * cols; ++k) state->segmap[i][k] = state->segmap[from][k];
-            for (unsigned k = 0; k < (rows / 2) * (cols / 2); ++k)
-                state->ref_motion[i][k] = state->ref_motion[from][k];
-        } else {
-            state->reference[i] = f->disable_end_cdf ? state->initial : state->saved;
+            av1_copy(state->segmap[i], state->segmap[from], seg_bytes);
+            av1_copy(state->ref_motion[i], state->ref_motion[from], mot_bytes);
+        } else if (first_refreshed < 0) {
+            first_refreshed = (int)i;
             av1_save_motion(&s, i);
-            for (unsigned k = 0; k < rows * cols; ++k) state->segmap[i][k] = state->grid[k].segment;
+            for (size_t k = 0; k < seg_bytes; ++k) state->segmap[i][k] = state->grid[k].segment;
+        } else {
+            for (unsigned k = 0; k < 8; ++k) state->ref_hints[i][k] = state->ref_hints[first_refreshed][k];
+            av1_copy(state->segmap[i], state->segmap[first_refreshed], seg_bytes);
+            av1_copy(state->ref_motion[i], state->ref_motion[first_refreshed], mot_bytes);
         }
     }
     return AV1_OK;

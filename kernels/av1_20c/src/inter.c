@@ -181,7 +181,7 @@ static void read_refs(Tile *s, Block *b) {
         ref[0] = feature(s, b, 5) ? (uint8_t)s->f->segments.value[b->mode.segment][5] : REF_LAST;
         return;
     }
-    Av1ModeCdf *cdf = &s->state->active.mode;
+    Av1ModeCdf *cdf = &s->cdf->mode;
     unsigned co = s->f->ref_select && av1_min(b->bw, b->bh) >= 2 &&
                   symbol(s, cdf->Comp_Mode[comp_context(b)], 2);
     unsigned counts[8] = {0};
@@ -471,7 +471,7 @@ static void mv_stack(Tile *s, const Block *b, Stack *st) {
 }
 
 static int mv_component(Tile *s, unsigned kind, unsigned axis) {
-    Av1Cdfs *cdf = &s->state->active;
+    Av1Cdfs *cdf = s->cdf;
     unsigned neg = symbol(s, cdf->mv_sign[kind][axis], 2);
     unsigned cls = symbol(s, cdf->mv_class[kind][axis], 11);
     unsigned d = 0, mag = 0;
@@ -490,7 +490,7 @@ static int mv_component(Tile *s, unsigned kind, unsigned axis) {
 }
 
 static Vector read_mv(Tile *s, Vector pred, unsigned intrabc) {
-    unsigned joint = symbol(s, s->state->active.mv_joint[intrabc], 4);
+    unsigned joint = symbol(s, s->cdf->mv_joint[intrabc], 4);
     if (joint & 2) pred.y += mv_component(s, intrabc, 0);
     if (joint & 1) pred.x += mv_component(s, intrabc, 1);
     if (magnitude(pred.y) >= 16384 || magnitude(pred.x) >= 16384) fail(s, AV1_INVALID);
@@ -506,7 +506,7 @@ static unsigned list_mode(unsigned mode, unsigned list) {
 }
 
 static void read_mv_mode(Tile *s, Block *b, const Stack *st) {
-    Av1ModeCdf *m = &s->state->active.mode;
+    Av1ModeCdf *m = &s->cdf->mode;
     unsigned y;
     if (b->mode.skip_mode) y = MODE_NN;
     else if (feature(s, b, 6) || feature(s, b, 7)) y = MODE_GLOBAL;
@@ -649,7 +649,7 @@ static void compound_type(Tile *s, Block *b, unsigned motion_mode,
         pack_inter_meta(&b->mode, motion_mode, ctype, ii, ii_mode, wedge_ii, wedge_idx, 0, 1, 0);
         return;
     }
-    Av1ModeCdf *m = &s->state->active.mode;
+    Av1ModeCdf *m = &s->cdf->mode;
     const Av1Mi *neigh[2] = {b->above, b->left};
     unsigned group = 0, average = 0;
     for (unsigned i = 0; i < 2; ++i) {
@@ -687,7 +687,7 @@ static unsigned neighbor_filter(const Av1Mi *m, const Block *b, unsigned dir) {
 }
 
 static void inter_tools(Tile *s, Block *b) {
-    Av1ModeCdf *m = &s->state->active.mode;
+    Av1ModeCdf *m = &s->cdf->mode;
     unsigned co = compound(&b->mode), large = av1_min(b->bw, b->bh) >= 2;
     unsigned ref = b->mode.ref[0], gm = s->f->gm_type[ref - 1];
     unsigned global = b->mode.mode == MODE_GLOBAL || b->mode.mode == MODE_GLOBALGLOBAL;

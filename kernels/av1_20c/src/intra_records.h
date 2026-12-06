@@ -54,7 +54,7 @@ typedef struct {
 } Av1ReconPalette;
 
 typedef struct {
-    unsigned plane, x, y, width, height, type, lossless;
+    unsigned plane, x, y, width, height, type, lossless, nnz;
 } Av1ReconTx;
 
 typedef struct {

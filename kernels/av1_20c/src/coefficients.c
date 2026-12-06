@@ -12,7 +12,7 @@ static unsigned transform_set(const Tile *s, const Block *b, unsigned tx) {
     return s->f->reduced_tx || small == TX_16X16 ? 2 : 1;
 }
 
-static unsigned tx_type(Tile *s, const Block *b, unsigned p, unsigned x, unsigned y, unsigned tx) {
+static __attribute__((noinline)) unsigned tx_type(Tile *s, const Block *b, unsigned p, unsigned x, unsigned y, unsigned tx) {
     unsigned set = transform_set(s, b, tx);
     if (b->lossless || !set) return AV1_DCT_DCT;
     if (p) {
@@ -26,7 +26,7 @@ static unsigned tx_type(Tile *s, const Block *b, unsigned p, unsigned x, unsigne
     if (!block_q(s, b, s->f->q)) return AV1_DCT_DCT;
 
     unsigned square = s->t->Tx_Size_Sqr[tx];
-    Av1ModeCdf *cdf = &s->state->active.mode;
+    Av1ModeCdf *cdf = &s->cdf->mode;
     if (b->mode.inter) {
         if (set == 1) return s->t->Tx_Type_Inter_Inv_Set1[symbol(s, cdf->Inter_Tx_Type_Set1[square], 16)];
         if (set == 2) return s->t->Tx_Type_Inter_Inv_Set2[symbol(s, cdf->Inter_Tx_Type_Set2, 12)];
@@ -56,16 +56,16 @@ static const uint16_t *default_scan(const Av1Tables *t, unsigned adjusted) {
     }
 }
 
-static unsigned scan_position(const uint16_t *scan, unsigned cls, unsigned index,
-                              unsigned width, unsigned height) {
-    if (cls == 1) return (index % height) * width + index / height;
+static inline unsigned scan_position_fast(const uint16_t *scan, unsigned cls, unsigned index,
+                                          unsigned w_log2, unsigned h_log2, unsigned h_mask) {
+    if (!cls) return scan[index];
     if (cls == 2) return index;
-    return scan[index];
+    return ((index & h_mask) << w_log2) | (index >> h_log2);
 }
 
-static unsigned eob_class(Tile *s, unsigned count, unsigned plane, unsigned cls) {
+static __attribute__((noinline)) unsigned eob_class(Tile *s, unsigned count, unsigned plane, unsigned cls) {
     unsigned offset = cls != 0;
-    Av1CoeffCdf *cdf = &s->state->active.coeff;
+    Av1CoeffCdf *cdf = &s->cdf->coeff;
     switch (count) {
     case 16: return symbol(s, cdf->Eob_Pt_16[plane][offset], 5) + 1;
     case 32: return symbol(s, cdf->Eob_Pt_32[plane][offset], 6) + 1;
@@ -77,34 +77,46 @@ static unsigned eob_class(Tile *s, unsigned count, unsigned plane, unsigned cls)
     }
 }
 
-static unsigned base_context(Tile *s, unsigned tx, unsigned cls, unsigned pos,
-                             unsigned width, unsigned height) {
-    unsigned row = pos / width, col = pos % width, mag = 0;
+static inline unsigned base_context(const Tile *s, unsigned tx, unsigned cls, unsigned pos,
+                                    unsigned width, unsigned height, unsigned w_log2, unsigned w_mask) {
     if (!pos && !cls) return 0;
+    unsigned row = pos >> w_log2, col = pos & w_mask, mag = 0;
+    const int32_t *q = s->state->quant;
+    const uint8_t (*offs)[2] = s->t->Sig_Ref_Diff_Offset[cls];
     for (unsigned i = 0; i < 5; ++i) {
-        const uint8_t *delta = s->t->Sig_Ref_Diff_Offset[cls][i];
-        unsigned r = row + delta[0], c = col + delta[1];
-        if (r < height && c < width) mag += av1_min((unsigned)s->state->quant[r * width + c], 3);
+        unsigned r = row + offs[i][0], c = col + offs[i][1];
+        if (r < height && c < width) {
+            unsigned v = (unsigned)q[(r << w_log2) | c];
+            mag += v < 3u ? v : 3u;
+        }
     }
-    unsigned ctx = av1_min((mag + 1) >> 1, 4);
-    if (!cls) return ctx + s->t->Coeff_Base_Ctx_Offset[tx][av1_min(row, 4)][av1_min(col, 4)];
-    return ctx + 26 + 5 * av1_min(cls == 2 ? row : col, 2);
+    unsigned ctx = (mag + 1u) >> 1;
+    if (ctx > 4u) ctx = 4u;
+    if (!cls) return ctx + s->t->Coeff_Base_Ctx_Offset[tx][row < 4u ? row : 4u][col < 4u ? col : 4u];
+    unsigned d = cls == 2 ? row : col;
+    return ctx + 26u + 5u * (d < 2u ? d : 2u);
 }
 
-static unsigned br_context(Tile *s, unsigned cls, unsigned pos, unsigned width, unsigned height) {
-    unsigned row = pos / width, col = pos % width, mag = 0;
+static inline unsigned br_context(const Tile *s, unsigned cls, unsigned pos,
+                                  unsigned width, unsigned height, unsigned w_log2, unsigned w_mask) {
+    unsigned row = pos >> w_log2, col = pos & w_mask, mag = 0;
+    const int32_t *q = s->state->quant;
+    const uint8_t (*offs)[2] = s->t->Mag_Ref_Offset_With_Tx_Class[cls];
     for (unsigned i = 0; i < 3; ++i) {
-        const uint8_t *delta = s->t->Mag_Ref_Offset_With_Tx_Class[cls][i];
-        unsigned r = row + delta[0], c = col + delta[1];
-        if (r < height && c < width) mag += av1_min((unsigned)s->state->quant[r * width + c], 15);
+        unsigned r = row + offs[i][0], c = col + offs[i][1];
+        if (r < height && c < width) {
+            unsigned v = (unsigned)q[(r << w_log2) | c];
+            mag += v < 15u ? v : 15u;
+        }
     }
-    unsigned ctx = av1_min((mag + 1) >> 1, 6);
+    unsigned ctx = (mag + 1u) >> 1;
+    if (ctx > 6u) ctx = 6u;
     if (!pos) return ctx;
-    unsigned nearby = cls == 0 ? row < 2 && col < 2 : cls == 1 ? col == 0 : row == 0;
-    return ctx + (nearby ? 7 : 14);
+    unsigned nearby = cls == 0 ? (row < 2u && col < 2u) : (cls == 1 ? col == 0u : row == 0u);
+    return ctx + (nearby ? 7u : 14u);
 }
 
-static unsigned golomb(Tile *s) {
+static __attribute__((noinline)) unsigned golomb(Tile *s) {
     unsigned zeros = 0;
     while (!literal(s, 1) && s->e.bits.status == AV1_OK) {
         if (++zeros == 31) {
@@ -115,9 +127,10 @@ static unsigned golomb(Tile *s) {
     return (1u << zeros) + literal(s, zeros);
 }
 
-static void dequantize(Tile *s, const Block *b, unsigned p, unsigned x4, unsigned y4,
-                       unsigned tx, unsigned type,
-                       unsigned compact_w, unsigned compact_h) {
+static __attribute__((noinline)) unsigned dequantize_sparse(Tile *s, const Block *b, unsigned p, unsigned x4, unsigned y4,
+                                  unsigned tx, unsigned type,
+                                  const uint16_t *scan, unsigned cls, unsigned eob,
+                                  unsigned w_log2, unsigned w_mask, unsigned h_log2, unsigned h_mask) {
     unsigned w = s->t->Tx_Width[tx], h = s->t->Tx_Height[tx];
     unsigned area = w * h;
     unsigned shift = (area > 256) + (area > 1024);
@@ -125,21 +138,37 @@ static void dequantize(Tile *s, const Block *b, unsigned p, unsigned x4, unsigne
     uint32_t dc = s->t->Dc_Qlookup[av1_clip(qindex + s->f->dc[p], 0, 255)];
     uint32_t ac = s->t->Ac_Qlookup[av1_clip(qindex + s->f->ac[p], 0, 255)];
     unsigned qm = s->f->using_qmatrix && type < AV1_IDTX && !b->lossless ? s->f->qm[p] : 15;
-    av1_zero(s->state->dequant, area * sizeof(s->state->dequant[0]));
-    for (unsigned y = 0; y < compact_h; ++y) {
-        for (unsigned x = 0; x < compact_w; ++x) {
-            unsigned i = y * compact_w + x;
-            uint32_t q = i ? ac : dc;
-            if (qm < 15) {
-                uint32_t weight = s->t->Quantizer_Matrix[qm][p != 0][s->t->Qm_Offset[tx] + i];
-                q = (q * weight + 16) >> 5;
-            }
-            int32_t quant = s->state->quant[i];
-            uint32_t magnitude = (uint32_t)(quant < 0 ? -quant : quant);
-            int32_t value = (int32_t)(((magnitude * q) & 0xffffff) >> shift);
-            s->state->dequant[y * w + x] = av1_clip(quant < 0 ? -value : value, -32768, 32767);
+    unsigned qm_off = qm < 15 ? s->t->Qm_Offset[tx] : 0;
+    const int32_t *q_buf = s->state->quant;
+    uint32_t *sparse = s->state->sparse_tx;
+    unsigned nnz = 0;
+
+#if !defined(AV1_NO_COEFF_CHECKSUM)
+    const unsigned need_dense = 1u;
+#else
+    const unsigned need_dense = s->state->observe_tx != NULL;
+#endif
+    if (need_dense) av1_zero(s->state->dequant, area * sizeof(s->state->dequant[0]));
+
+    for (unsigned c = 0; c < eob; ++c) {
+        unsigned pos = scan_position_fast(scan, cls, c, w_log2, h_log2, h_mask);
+        int32_t quant = q_buf[pos];
+        if (!quant) continue;
+        uint32_t q = pos ? ac : dc;
+        if (qm < 15) {
+            uint32_t weight = s->t->Quantizer_Matrix[qm][p != 0][qm_off + pos];
+            q = (q * weight + 16u) >> 5;
         }
+        uint32_t magnitude = (uint32_t)(quant < 0 ? -quant : quant);
+        int32_t value = (int32_t)(((magnitude * q) & 0xffffffu) >> shift);
+        int32_t dq = av1_clip(quant < 0 ? -value : value, -32768, 32767);
+        unsigned y = pos >> w_log2, x = pos & w_mask;
+        unsigned full_pos = y * w + x;
+        if (need_dense) s->state->dequant[full_pos] = dq;
+        if (dq) sparse[nnz++] = (full_pos << 16) | (uint16_t)(int16_t)dq;
     }
+
+#if !defined(AV1_NO_COEFF_CHECKSUM)
     uint32_t hash = s->result->coefficient_checksum;
     for (unsigned i = 0; i < area; ++i) {
         uint32_t value = (uint32_t)s->state->dequant[i];
@@ -149,10 +178,12 @@ static void dequantize(Tile *s, const Block *b, unsigned p, unsigned x4, unsigne
         }
     }
     s->result->coefficient_checksum = hash;
+#endif
     ++s->result->transforms;
     if (s->state->observe_tx)
         s->state->observe_tx(s->state->observer, p, x4 * 4, y4 * 4, w, h, type,
                              b->lossless, s->state->dequant);
+    return nnz;
 }
 
 void av1_read_coeffs(Tile *s, const Block *b, unsigned plane, unsigned x, unsigned y, unsigned tx) {
@@ -162,13 +193,17 @@ void av1_read_coeffs(Tile *s, const Block *b, unsigned plane, unsigned x, unsign
     unsigned nx = av1_min(w4, max_x - x), ny = av1_min(h4, max_y - y);
     unsigned top = 0, left = 0;
     int dc_sum = 0;
+    const uint8_t *al = s->state->above_level[plane] + x;
+    const int8_t *ad = s->state->above_dc[plane] + x;
     for (unsigned k = 0; k < nx; ++k) {
-        top = av1_max(top, s->state->above_level[plane][x + k]);
-        dc_sum += s->state->above_dc[plane][x + k];
+        if (al[k] > top) top = al[k];
+        dc_sum += ad[k];
     }
+    const uint8_t *ll = s->state->left_level[plane] + y;
+    const int8_t *ld = s->state->left_dc[plane] + y;
     for (unsigned k = 0; k < ny; ++k) {
-        left = av1_max(left, s->state->left_level[plane][y + k]);
-        dc_sum += s->state->left_dc[plane][y + k];
+        if (ll[k] > left) left = ll[k];
+        dc_sum += ld[k];
     }
     unsigned psize = plane_block(s, b->size, plane), ctx;
     if (psize == BLOCK_INVALID) {
@@ -188,22 +223,23 @@ void av1_read_coeffs(Tile *s, const Block *b, unsigned plane, unsigned x, unsign
         ctx = av1_max(top, left) <= 3 ? 4 : av1_min(top, left) <= 3 ? 5 : 6;
     }
     unsigned tx_ctx = (s->t->Tx_Size_Sqr[tx] + s->t->Tx_Size_Sqr_Up[tx] + 1) >> 1;
-    Av1CoeffCdf *cdf = &s->state->active.coeff;
+    Av1CoeffCdf *cdf = &s->cdf->coeff;
     unsigned empty = symbol(s, cdf->Txb_Skip[tx_ctx][ctx], 2);
     unsigned type = empty ? AV1_DCT_DCT : tx_type(s, b, plane, x, y, tx);
     if (!plane) {
         for (unsigned r = 0; r < ny; ++r)
             for (unsigned c = 0; c < nx; ++c) cell(s, y + r, x + c)->tx_type = (uint8_t)type;
     }
-    unsigned total = 0;
+    unsigned total = 0, nnz = 0;
     int dc = 0;
     if (!empty && s->e.bits.status == AV1_OK) {
         unsigned cls = type < AV1_V_DCT ? 0 : (type & 1 ? 1 : 2);
         unsigned adjusted = s->t->Adjusted_Tx_Size[tx];
         unsigned width = s->t->Tx_Width[adjusted], height = s->t->Tx_Height[adjusted];
+        unsigned w_log2 = av1_log2(width), h_log2 = av1_log2(height);
+        unsigned w_mask = width - 1u, h_mask = height - 1u;
         const uint16_t *scan = default_scan(s->t, adjusted);
         unsigned area = width * height;
-        av1_zero(s->state->quant, area * sizeof(s->state->quant[0]));
         unsigned eob_pt = eob_class(s, area, uv, cls);
         unsigned eob = eob_pt <= 2 ? eob_pt : (1u << (eob_pt - 2)) + 1;
         if (eob_pt > 2) {
@@ -215,37 +251,67 @@ void av1_read_coeffs(Tile *s, const Block *b, unsigned plane, unsigned x, unsign
             fail(s, AV1_INVALID);
             return;
         }
-        for (unsigned i = eob; i > 0 && s->e.bits.status == AV1_OK; --i) {
-            unsigned c = i - 1, pos = scan_position(scan, cls, c, width, height);
-            unsigned value;
-            if (i == eob) {
-                unsigned context = c == 0 ? 0 : c <= area / 8 ? 1 : c <= area / 4 ? 2 : 3;
-                value = 1 + symbol(s, cdf->Coeff_Base_Eob[tx_ctx][uv][context], 3);
-            } else {
-                unsigned context = base_context(s, tx, cls, pos, width, height);
-                value = symbol(s, cdf->Coeff_Base[tx_ctx][uv][context], 4);
-            }
-            if (value > 2) {
-                unsigned context = br_context(s, cls, pos, width, height);
+        unsigned br_tx = tx_ctx < TX_32X32 ? tx_ctx : TX_32X32;
+        if (eob == 1) {
+            /* Fast path: single EOB coefficient (no neighbor lookups, no quant zeroing needed). */
+            unsigned pos = scan_position_fast(scan, cls, 0, w_log2, h_log2, h_mask);
+            unsigned value = 1u + symbol(s, cdf->Coeff_Base_Eob[tx_ctx][uv][0], 3);
+            if (value > 2u) {
+                unsigned row = pos >> w_log2, col = pos & w_mask;
+                unsigned bctx = !pos ? 0u : ((cls == 0 ? (row < 2u && col < 2u) : (cls == 1 ? col == 0u : row == 0u)) ? 7u : 14u);
                 for (unsigned k = 0; k < 4; ++k) {
-                    unsigned more = symbol(s, cdf->Coeff_Br[av1_min(tx_ctx, TX_32X32)][uv][context], 4);
+                    unsigned more = symbol(s, cdf->Coeff_Br[br_tx][uv][bctx], 4);
                     value += more;
-                    if (more < 3) break;
+                    if (more < 3u) break;
                 }
             }
-            s->state->quant[pos] = (int32_t)value;
-        }
-        for (unsigned c = 0; c < eob && s->e.bits.status == AV1_OK; ++c) {
-            unsigned pos = scan_position(scan, cls, c, width, height);
-            unsigned value = (unsigned)s->state->quant[pos];
-            if (!value) continue;
-            unsigned sign = c ? literal(s, 1) : symbol(s, cdf->Dc_Sign[uv][dc_sum < 0 ? 1 : dc_sum > 0 ? 2 : 0], 2);
-            if (value > 14) value = (14 + golomb(s)) & 0xfffff;
-            total += value;
+            unsigned sign = symbol(s, cdf->Dc_Sign[uv][dc_sum < 0 ? 1 : dc_sum > 0 ? 2 : 0], 2);
+            if (value > 14u) value = (14u + golomb(s)) & 0xfffffu;
+            total = value;
             if (!pos && value) dc = sign ? -1 : 1;
             s->state->quant[pos] = sign ? -(int32_t)value : (int32_t)value;
+            if (s->e.bits.status == AV1_OK)
+                nnz = dequantize_sparse(s, b, plane, x, y, tx, type, scan, cls, 1,
+                                        w_log2, w_mask, h_log2, h_mask);
+        } else {
+            av1_zero(s->state->quant, area * sizeof(s->state->quant[0]));
+            int32_t *q_buf = s->state->quant;
+            unsigned area_div8 = area >> 3, area_div4 = area >> 2;
+            for (unsigned i = eob; i > 0 && s->e.bits.status == AV1_OK; --i) {
+                unsigned c = i - 1u;
+                unsigned pos = scan_position_fast(scan, cls, c, w_log2, h_log2, h_mask);
+                unsigned value;
+                if (i == eob) {
+                    unsigned context = c == 0u ? 0u : c <= area_div8 ? 1u : c <= area_div4 ? 2u : 3u;
+                    value = 1u + symbol(s, cdf->Coeff_Base_Eob[tx_ctx][uv][context], 3);
+                } else {
+                    unsigned context = base_context(s, tx, cls, pos, width, height, w_log2, w_mask);
+                    value = symbol(s, cdf->Coeff_Base[tx_ctx][uv][context], 4);
+                }
+                if (value > 2u) {
+                    unsigned context = br_context(s, cls, pos, width, height, w_log2, w_mask);
+                    for (unsigned k = 0; k < 4; ++k) {
+                        unsigned more = symbol(s, cdf->Coeff_Br[br_tx][uv][context], 4);
+                        value += more;
+                        if (more < 3u) break;
+                    }
+                }
+                q_buf[pos] = (int32_t)value;
+            }
+            for (unsigned c = 0; c < eob && s->e.bits.status == AV1_OK; ++c) {
+                unsigned pos = scan_position_fast(scan, cls, c, w_log2, h_log2, h_mask);
+                unsigned value = (unsigned)q_buf[pos];
+                if (!value) continue;
+                unsigned sign = c ? literal(s, 1) : symbol(s, cdf->Dc_Sign[uv][dc_sum < 0 ? 1 : dc_sum > 0 ? 2 : 0], 2);
+                if (value > 14u) value = (14u + golomb(s)) & 0xfffffu;
+                total += value;
+                if (!pos && value) dc = sign ? -1 : 1;
+                q_buf[pos] = sign ? -(int32_t)value : (int32_t)value;
+            }
+            if (s->e.bits.status == AV1_OK)
+                nnz = dequantize_sparse(s, b, plane, x, y, tx, type, scan, cls, eob,
+                                        w_log2, w_mask, h_log2, h_mask);
         }
-        if (s->e.bits.status == AV1_OK) dequantize(s, b, plane, x, y, tx, type, width, height);
     }
     total = av1_min(total, 63);
     for (unsigned i = 0; i < nx; ++i) {
@@ -257,5 +323,5 @@ void av1_read_coeffs(Tile *s, const Block *b, unsigned plane, unsigned x, unsign
         s->state->left_dc[plane][y + i] = (int8_t)dc;
     }
     if (s->e.bits.status == AV1_OK)
-        emit_intra_tx(s, b, plane, x, y, tx, type, empty ? NULL : s->state->dequant);
+        emit_intra_tx(s, b, plane, x, y, tx, type, nnz ? s->state->sparse_tx : NULL, nnz);
 }

@@ -23,7 +23,7 @@ struct Record {
     Header header;
     Av1ReconEvent event;
     bool has_payload;
-    alignas(16) int32_t payload[64 * 64];
+    alignas(16) uint32_t payload[1024];
 };
 
 constexpr uint32_t queue_size = 2;

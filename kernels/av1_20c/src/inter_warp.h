@@ -67,20 +67,20 @@ static inline void av1_resolve_divisor(int64_t d, int *div_shift, int32_t *div_f
 static inline unsigned av1_setup_shear(const int32_t warp_params[6],
                                        int32_t *alpha, int32_t *beta,
                                        int32_t *gamma, int32_t *delta) {
-    int32_t alpha_0 = (int32_t)av1_clip_i64((int64_t)warp_params[2] - 65536, -32768, 32767);
-    int32_t beta_0 = (int32_t)av1_clip_i64((int64_t)warp_params[3], -32768, 32767);
+    int32_t alpha_init = (int32_t)av1_clip_i64((int64_t)warp_params[2] - 65536, -32768, 32767);
+    int32_t beta_init = (int32_t)av1_clip_i64((int64_t)warp_params[3], -32768, 32767);
     if (!warp_params[2]) return 0;
     int div_shift = 0;
     int32_t div_factor = 0;
     av1_resolve_divisor((int64_t)warp_params[2], &div_shift, &div_factor);
-    int64_t v = (int64_t)warp_params[4] << 16;
-    int32_t gamma_0 = (int32_t)av1_clip_i64(av1_round2_signed_i64(v * div_factor, (unsigned)div_shift), -32768, 32767);
+    int64_t v = (int64_t)warp_params[4] * INT64_C(65536);
+    int32_t gamma_init = (int32_t)av1_clip_i64(av1_round2_signed_i64(v * div_factor, (unsigned)div_shift), -32768, 32767);
     int64_t w = (int64_t)warp_params[3] * (int64_t)warp_params[4];
-    int32_t delta_0 = (int32_t)av1_clip_i64((int64_t)warp_params[5] - av1_round2_signed_i64(w * div_factor, (unsigned)div_shift) - 65536, -32768, 32767);
-    int32_t a = av1_round2_signed_i64(alpha_0, 6) * 64;
-    int32_t b = av1_round2_signed_i64(beta_0, 6) * 64;
-    int32_t g = av1_round2_signed_i64(gamma_0, 6) * 64;
-    int32_t d = av1_round2_signed_i64(delta_0, 6) * 64;
+    int32_t delta_init = (int32_t)av1_clip_i64((int64_t)warp_params[5] - av1_round2_signed_i64(w * div_factor, (unsigned)div_shift) - 65536, -32768, 32767);
+    int32_t a = av1_round2_signed_i64(alpha_init, 6) * 64;
+    int32_t b = av1_round2_signed_i64(beta_init, 6) * 64;
+    int32_t g = av1_round2_signed_i64(gamma_init, 6) * 64;
+    int32_t d = av1_round2_signed_i64(delta_init, 6) * 64;
     if (alpha) *alpha = a;
     if (beta) *beta = b;
     if (gamma) *gamma = g;

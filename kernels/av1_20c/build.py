@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Assemble freestanding C99 AV1 sources into the three Tensix kernel stages."""
 from pathlib import Path
 import re
@@ -29,13 +30,13 @@ FILTER_SOURCE = ("deblock.c", "cdef.c", "restoration.c", "grain_gaussian.h", "gr
 
 def source_bundle(files, optimize_entropy=False, compact_coefficients=False):
     pieces = []
-    hot = ("bits.h", "entropy.c") if compact_coefficients else ("bits.h", "entropy.c", "coefficients.c")
+    hot = ("bits.h", "entropy.c", "palette.c") if compact_coefficients else ("bits.h", "entropy.c", "palette.c", "coefficients.c")
     for name in files:
         text = (SRC / name).read_text()
         text = re.sub(r'^#include "[^"]*"\s*$', "", text, flags=re.M)
         if optimize_entropy and name in hot:
             text = (
-                '#pragma GCC push_options\n#pragma GCC optimize ("O2", "inline-functions")\n'
+                '#pragma GCC push_options\n#pragma GCC optimize ("O2", "no-inline-functions")\n'
                 + text + "\n#pragma GCC pop_options\n"
             )
         pieces.append(text)

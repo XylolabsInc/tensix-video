@@ -3,7 +3,7 @@
 #ifdef TRISC_MATH
 #include "internal/tt-1xx/blackhole/stream_io_map.h"
 #pragma GCC push_options
-#pragma GCC optimize ("Os")
+#pragma GCC optimize ("O2")
 // AV1_C99_SOURCE
 #pragma GCC pop_options
 #endif

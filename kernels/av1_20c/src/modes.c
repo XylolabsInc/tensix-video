@@ -7,7 +7,7 @@ static unsigned spatial_segment(Tile *s, const Block *b) {
     unsigned ref = (unsigned)(up < 0 ? left < 0 ? 0 : left : left < 0 || corner == up ? up : left);
     if (b->mode.skip) return ref;
     unsigned ctx = corner < 0 ? 0 : up == left && up == corner ? 2 : up == left || up == corner || left == corner;
-    unsigned diff = symbol(s, s->state->active.mode.Segment_Id[ctx], 8);
+    unsigned diff = symbol(s, s->cdf->mode.Segment_Id[ctx], 8);
     unsigned n = s->f->last_seg + 1;
     if (diff >= n || ref >= n) {
         fail(s, AV1_INVALID);
@@ -39,7 +39,7 @@ static unsigned segment(Tile *s, Block *b) {
     if (!s->f->update_map) return pred;
     if (s->f->temporal_map && !b->mode.skip) {
         unsigned ctx = (b->above ? b->above->seg_pred : 0) + (b->left ? b->left->seg_pred : 0);
-        b->mode.seg_pred = (uint8_t)symbol(s, s->state->active.mode.Segment_Id_Predicted[ctx], 2);
+        b->mode.seg_pred = (uint8_t)symbol(s, s->cdf->mode.Segment_Id_Predicted[ctx], 2);
         if (b->mode.seg_pred) return pred;
     }
     return spatial_segment(s, b);
@@ -65,7 +65,7 @@ static void cdef_and_deltas(Tile *s, const Block *b) {
         }
     }
     if (s->deltas && !(b->mode.skip && b->bw == s->sb && b->bh == s->sb)) {
-        Av1Cdfs *cdf = &s->state->active;
+        Av1Cdfs *cdf = s->cdf;
         s->q = av1_clip(s->q + small_delta(s, cdf->mode.Delta_Q) * (1 << s->f->delta_q_res), 1, 255);
         if (s->f->delta_lf) {
             unsigned count = s->f->delta_lf_multi ? s->parser->seq.monochrome ? 2 : 4 : 1;
@@ -81,7 +81,7 @@ static void cdef_and_deltas(Tile *s, const Block *b) {
 
 static void intra_modes(Tile *s, Block *b) {
     unsigned y, uv = 0;
-    Av1ModeCdf *cdf = &s->state->active.mode;
+    Av1ModeCdf *cdf = &s->cdf->mode;
     if (intra_frame(s)) {
         unsigned up_mode = b->above && !b->above->inter ? b->above->mode : 0;
         unsigned left_mode = b->left && !b->left->inter ? b->left->mode : 0;
@@ -122,7 +122,7 @@ static void intra_modes(Tile *s, Block *b) {
 }
 
 void av1_read_modes(Tile *s, Block *b) {
-    Av1ModeCdf *cdf = &s->state->active.mode;
+    Av1ModeCdf *cdf = &s->cdf->mode;
     unsigned skip_flags = s->f->seg_preskip;
     if (skip_flags) b->mode.segment = (uint8_t)segment(s, b);
     unsigned forced_skip = feature(s, b, 6);

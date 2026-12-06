@@ -65,7 +65,9 @@ typedef struct {
     void *observer;
     Av1ReconSink reconstruct;
     void *recon_context;
-    Av1Cdfs active, initial, saved, reference[8];
+    Av1Cdfs cdf_pool[11];
+    uint8_t ref_cdf_idx[8];
+    uint8_t initial_idx, active_idx, saved_idx, pad_idx;
     uint8_t reference_valid[8];
     uint16_t ref_rows[8], ref_cols[8];
     uint8_t ref_hints[8][8];
@@ -76,6 +78,7 @@ typedef struct {
     int8_t above_dc[3][AV1_MI_CAPACITY], left_dc[3][AV1_MI_CAPACITY];
     uint8_t palette_size[2][AV1_MI_CELLS], palette_color[2][AV1_MI_CELLS][8], palette_tokens[64 * 64];
     int32_t quant[1024], dequant[4096];
+    uint32_t sparse_tx[1024];
 } Av1TileState;
 
 enum Av1Status av1_decode_tile(void *context, const Av1Parser *parser, unsigned tile,

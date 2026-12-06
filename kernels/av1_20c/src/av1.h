@@ -28,6 +28,8 @@ typedef struct {
     Av1Bits bits;
     int32_t remaining;
     uint32_t range, value, symbols;
+    uint32_t bitbuf;
+    int32_t bitcnt;
     unsigned adapt;
 } Av1Entropy;
 

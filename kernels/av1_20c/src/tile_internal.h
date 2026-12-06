@@ -13,6 +13,7 @@ enum { MODE_NEAREST = 13, MODE_NEAR, MODE_GLOBAL, MODE_NEW, MODE_NN, MODE_NEARNE
 
 typedef struct {
     Av1TileState *state;
+    Av1Cdfs *cdf;
     const Av1Parser *parser;
     const Av1Frame *f;
     const Av1Tables *t;
@@ -97,11 +98,11 @@ void av1_read_palette_tokens(Tile *s, const Block *b);
 void av1_read_coeffs(Tile *s, const Block *b, unsigned plane, unsigned x, unsigned y, unsigned tx);
 
 static inline void emit_intra_tx(Tile *s, const Block *b, unsigned plane, unsigned x, unsigned y,
-                                 unsigned tx, unsigned type, const int32_t *coeff) {
-    if (s->state->reconstruct && (!b->mode.inter || coeff != NULL)) {
+                                 unsigned tx, unsigned type, const uint32_t *sparse, unsigned nnz) {
+    if (s->state->reconstruct && (!b->mode.inter || nnz > 0)) {
         Av1ReconTx record = {plane, x * 4, y * 4, s->t->Tx_Width[tx], s->t->Tx_Height[tx],
-                             type, b->lossless};
-        fail(s, s->state->reconstruct(s->state->recon_context, AV1_RECON_TX, &record, coeff));
+                             type, b->lossless, nnz};
+        fail(s, s->state->reconstruct(s->state->recon_context, AV1_RECON_TX, &record, nnz ? sparse : NULL));
     }
 }
 

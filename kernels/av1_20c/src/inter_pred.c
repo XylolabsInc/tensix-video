@@ -12,10 +12,17 @@ static inline int32_t floor_shr16_i64(int64_t v) {
 }
 
 /* AV1 Section 7.11.3.3 Motion vector scaling process */
-static void mv_scale(const Av1IntraState *s, const Av1RefPic *ref,
-                     unsigned plane, int x, int y, int16_t mvy, int16_t mvx,
-                     int32_t *start_x, int32_t *start_y, int32_t *step_x, int32_t *step_y) {
+static inline void mv_scale(const Av1IntraState *s, const Av1RefPic *ref,
+                            unsigned plane, int x, int y, int16_t mvy, int16_t mvx,
+                            int32_t *start_x, int32_t *start_y, int32_t *step_x, int32_t *step_y) {
     unsigned sub = plane != 0;
+    if (ref->width == s->tile.width && ref->height == s->tile.height) {
+        *start_x = ((((int32_t)x * 16) + (sub ? (int32_t)mvx : (int32_t)2 * mvx)) * 64) + 32;
+        *start_y = ((((int32_t)y * 16) + (sub ? (int32_t)mvy : (int32_t)2 * mvy)) * 64) + 32;
+        *step_x = 1024;
+        *step_y = 1024;
+        return;
+    }
     int64_t x_scale = (((int64_t)ref->width << 14) + (int64_t)(s->tile.width / 2)) / (int64_t)s->tile.width;
     int64_t y_scale = (((int64_t)ref->height << 14) + (int64_t)(s->tile.height / 2)) / (int64_t)s->tile.height;
     int64_t orig_x = ((int64_t)x << 4) + (sub ? (int64_t)mvx : (int64_t)2 * mvx) + 8;
@@ -36,6 +43,15 @@ static inline unsigned subpel_filter_idx(unsigned filt, unsigned dim) {
     return filt;
 }
 
+static inline int32_t dot8_u8(const int16_t t[8], const uint8_t *p) {
+    return t[0]*p[0] + t[1]*p[1] + t[2]*p[2] + t[3]*p[3]
+         + t[4]*p[4] + t[5]*p[5] + t[6]*p[6] + t[7]*p[7];
+}
+
+static inline int32_t dot4_u8(const int16_t t[8], const uint8_t *p) {
+    return t[2]*p[2] + t[3]*p[3] + t[4]*p[4] + t[5]*p[5];
+}
+
 /* AV1 Section 7.11.3.4 Block inter prediction process (chunk w<=64, h<=64; intermediateHeight<=72) */
 static void block_mc(const Av1RefPic *ref, unsigned plane,
                      int32_t start_x, int32_t start_y, int32_t step_x, int32_t step_y,
@@ -46,11 +62,169 @@ static void block_mc(const Av1RefPic *ref, unsigned plane,
     int last_y = (int)((ref->height + sub) >> sub) - 1;
     unsigned ref_stride = ref->stride >> sub;
     const uint8_t *rp = ref->plane[plane];
+    int32_t y_int = floor_shr10(start_y);
+
+    if (step_x == 1024 && step_y == 1024) {
+        unsigned px = (unsigned)((start_x >> 6) & 15);
+        unsigned py = (unsigned)((start_y >> 6) & 15);
+        int x_int = floor_shr10(start_x);
+        if (!px && !py) {
+            unsigned sh = inter_round1 == 7u ? 4u : 0u;
+            int interior_x = (x_int >= 0 && x_int + (int)w - 1 <= last_x);
+            for (unsigned r = 0; r < h; ++r) {
+                int ry = av1_clip(y_int + (int)r, 0, last_y);
+                const uint8_t *row = rp + (unsigned)ry * ref_stride;
+                int16_t *dst = pred_out + r * w;
+                if (interior_x) {
+                    const uint8_t *src = row + x_int;
+                    if (sh) for (unsigned c = 0; c < w; ++c) dst[c] = (int16_t)((unsigned)src[c] << 4);
+                    else    for (unsigned c = 0; c < w; ++c) dst[c] = (int16_t)src[c];
+                } else {
+                    for (unsigned c = 0; c < w; ++c) {
+                        uint8_t v = row[av1_clip(x_int + (int)c, 0, last_x)];
+                        dst[c] = (int16_t)(sh ? ((unsigned)v << 4) : (unsigned)v);
+                    }
+                }
+            }
+            return;
+        }
+        if (px && !py) {
+            unsigned fx = subpel_filter_idx(filter[1], w);
+            int16_t ht[8];
+            av1_get_subpel_taps(fx, px, ht);
+            int is4 = (ht[0] == 0 && ht[1] == 0 && ht[6] == 0 && ht[7] == 0);
+            int interior_x = (x_int - 3 >= 0 && x_int + (int)w + 3 <= last_x);
+            unsigned final_sh = inter_round1 == 11u ? 4u : 0u;
+            for (unsigned r = 0; r < h; ++r) {
+                int ry = av1_clip(y_int + (int)r, 0, last_y);
+                const uint8_t *row = rp + (unsigned)ry * ref_stride;
+                int16_t *dst = pred_out + r * w;
+                if (interior_x) {
+                    const uint8_t *src = row + (x_int - 3);
+                    if (is4) {
+                        for (unsigned c = 0; c < w; ++c) {
+                            int32_t hv = av1_round2_i32(dot4_u8(ht, src + c), 3);
+                            dst[c] = (int16_t)(final_sh ? av1_round2_i32(hv, 4) : hv);
+                        }
+                    } else {
+                        for (unsigned c = 0; c < w; ++c) {
+                            int32_t hv = av1_round2_i32(dot8_u8(ht, src + c), 3);
+                            dst[c] = (int16_t)(final_sh ? av1_round2_i32(hv, 4) : hv);
+                        }
+                    }
+                } else {
+                    for (unsigned c = 0; c < w; ++c) {
+                        int x0 = x_int + (int)c - 3;
+                        int32_t sum = 0;
+                        if (x0 >= 0 && x0 + 7 <= last_x) sum = dot8_u8(ht, row + x0);
+                        else for (unsigned t = 0; t < 8; ++t) sum += ht[t] * row[av1_clip(x0 + (int)t, 0, last_x)];
+                        int32_t hv = av1_round2_i32(sum, 3);
+                        dst[c] = (int16_t)(final_sh ? av1_round2_i32(hv, 4) : hv);
+                    }
+                }
+            }
+            return;
+        }
+        if (!px && py) {
+            unsigned fy = subpel_filter_idx(filter[0], h);
+            int16_t vt[8];
+            av1_get_subpel_taps(fy, py, vt);
+            int is4 = (vt[0] == 0 && vt[1] == 0 && vt[6] == 0 && vt[7] == 0);
+            int interior_x = (x_int >= 0 && x_int + (int)w - 1 <= last_x);
+            unsigned vsh = inter_round1 - 4u;
+            const uint8_t *rows_p[72];
+            unsigned inter_h = h + 7u;
+            for (unsigned r = 0; r < inter_h; ++r)
+                rows_p[r] = rp + (unsigned)av1_clip(y_int + (int)r - 3, 0, last_y) * ref_stride;
+            for (unsigned r = 0; r < h; ++r) {
+                int16_t *dst = pred_out + r * w;
+                if (interior_x) {
+                    const uint8_t *r0 = rows_p[r + 0] + x_int, *r1 = rows_p[r + 1] + x_int;
+                    const uint8_t *r2 = rows_p[r + 2] + x_int, *r3 = rows_p[r + 3] + x_int;
+                    const uint8_t *r4 = rows_p[r + 4] + x_int, *r5 = rows_p[r + 5] + x_int;
+                    const uint8_t *r6 = rows_p[r + 6] + x_int, *r7 = rows_p[r + 7] + x_int;
+                    if (is4) {
+                        int16_t t2 = vt[2], t3 = vt[3], t4 = vt[4], t5 = vt[5];
+                        for (unsigned c = 0; c < w; ++c) {
+                            int32_t s4 = t2*r2[c] + t3*r3[c] + t4*r4[c] + t5*r5[c];
+                            dst[c] = (int16_t)av1_round2_i32(s4, vsh);
+                        }
+                    } else {
+                        int16_t t0 = vt[0], t1 = vt[1], t2 = vt[2], t3 = vt[3];
+                        int16_t t4 = vt[4], t5 = vt[5], t6 = vt[6], t7 = vt[7];
+                        for (unsigned c = 0; c < w; ++c) {
+                            int32_t s8 = t0*r0[c] + t1*r1[c] + t2*r2[c] + t3*r3[c]
+                                       + t4*r4[c] + t5*r5[c] + t6*r6[c] + t7*r7[c];
+                            dst[c] = (int16_t)av1_round2_i32(s8, vsh);
+                        }
+                    }
+                } else {
+                    for (unsigned c = 0; c < w; ++c) {
+                        int cx = av1_clip(x_int + (int)c, 0, last_x);
+                        int32_t sum = 0;
+                        for (unsigned t = 0; t < 8; ++t) sum += vt[t] * rows_p[r + t][cx];
+                        dst[c] = (int16_t)av1_round2_i32(sum, vsh);
+                    }
+                }
+            }
+            return;
+        }
+        /* Unscaled 2D subpel (px != 0 && py != 0): hoist taps once! */
+        unsigned fx = subpel_filter_idx(filter[1], w);
+        unsigned fy = subpel_filter_idx(filter[0], h);
+        int16_t ht[8], vt[8];
+        av1_get_subpel_taps(fx, px, ht);
+        av1_get_subpel_taps(fy, py, vt);
+        int h4 = (ht[0] == 0 && ht[1] == 0 && ht[6] == 0 && ht[7] == 0);
+        int v4 = (vt[0] == 0 && vt[1] == 0 && vt[6] == 0 && vt[7] == 0);
+        int interior_x = (x_int - 3 >= 0 && x_int + (int)w + 3 <= last_x);
+        unsigned inter_h = h + 7u;
+        for (unsigned r = 0; r < inter_h; ++r) {
+            int ry = av1_clip(y_int + (int)r - 3, 0, last_y);
+            const uint8_t *row = rp + (unsigned)ry * ref_stride;
+            int16_t *ib = inter_buf + r * w;
+            if (interior_x) {
+                const uint8_t *src = row + (x_int - 3);
+                if (h4) {
+                    for (unsigned c = 0; c < w; ++c) ib[c] = (int16_t)av1_round2_i32(dot4_u8(ht, src + c), 3);
+                } else {
+                    for (unsigned c = 0; c < w; ++c) ib[c] = (int16_t)av1_round2_i32(dot8_u8(ht, src + c), 3);
+                }
+            } else {
+                for (unsigned c = 0; c < w; ++c) {
+                    int x0 = x_int + (int)c - 3;
+                    int32_t sum = 0;
+                    if (x0 >= 0 && x0 + 7 <= last_x) sum = dot8_u8(ht, row + x0);
+                    else for (unsigned t = 0; t < 8; ++t) sum += ht[t] * row[av1_clip(x0 + (int)t, 0, last_x)];
+                    ib[c] = (int16_t)av1_round2_i32(sum, 3);
+                }
+            }
+        }
+        int16_t t0 = vt[0], t1 = vt[1], t2 = vt[2], t3 = vt[3];
+        int16_t t4 = vt[4], t5 = vt[5], t6 = vt[6], t7 = vt[7];
+        for (unsigned r = 0; r < h; ++r) {
+            const int16_t *ib = inter_buf + r * w;
+            int16_t *dst = pred_out + r * w;
+            if (v4) {
+                const int16_t *b2 = ib + 2*w, *b3 = ib + 3*w, *b4 = ib + 4*w, *b5 = ib + 5*w;
+                for (unsigned c = 0; c < w; ++c)
+                    dst[c] = (int16_t)av1_round2_i32(t2*b2[c] + t3*b3[c] + t4*b4[c] + t5*b5[c], inter_round1);
+            } else {
+                const int16_t *b0 = ib, *b1 = ib + w, *b2 = ib + 2*w, *b3 = ib + 3*w;
+                const int16_t *b4 = ib + 4*w, *b5 = ib + 5*w, *b6 = ib + 6*w, *b7 = ib + 7*w;
+                for (unsigned c = 0; c < w; ++c) {
+                    int32_t sum = t0*b0[c] + t1*b1[c] + t2*b2[c] + t3*b3[c]
+                                + t4*b4[c] + t5*b5[c] + t6*b6[c] + t7*b7[c];
+                    dst[c] = (int16_t)av1_round2_i32(sum, inter_round1);
+                }
+            }
+        }
+        return;
+    }
+
     unsigned inter_h = (unsigned)((((int32_t)(h - 1) * step_y + 1023) >> 10) + 8);
     unsigned fx = subpel_filter_idx(filter[1], w);
     unsigned fy = subpel_filter_idx(filter[0], h);
-    int32_t y_int = floor_shr10(start_y);
-
     for (unsigned r = 0; r < inter_h; ++r) {
         int ry = av1_clip(y_int + (int)r - 3, 0, last_y);
         const uint8_t *row = rp + (unsigned)ry * ref_stride;
@@ -62,7 +236,7 @@ static void block_mc(const Av1RefPic *ref, unsigned plane,
             av1_get_subpel_taps(fx, phase, taps);
             int32_t sum = 0;
             if (x0 >= 0 && x0 + 7 <= last_x) {
-                for (unsigned t = 0; t < 8; ++t) sum += taps[t] * row[x0 + (int)t];
+                sum = dot8_u8(taps, row + x0);
             } else {
                 for (unsigned t = 0; t < 8; ++t)
                     sum += taps[t] * row[av1_clip(x0 + (int)t, 0, last_x)];
@@ -112,34 +286,50 @@ static void block_warp(const Av1RefPic *ref, unsigned plane, const int32_t wp[6]
             int32_t iy4 = floor_shr16_i64(y4);
             int32_t sy4 = (int32_t)(y4 - ((int64_t)iy4 << 16));
 
+            int interior_x = (ix4 - 7 >= 0 && ix4 + 7 <= last_x);
             for (int i1 = -7; i1 < 8; ++i1) {
                 int ry = av1_clip(iy4 + i1, 0, last_y);
                 const uint8_t *row = rp + (unsigned)ry * ref_stride;
-                for (int i2 = -4; i2 < 4; ++i2) {
-                    int32_t sx = sx4 + alpha * i2 + beta * i1;
-                    int offs = av1_clip(av1_round2_i32(sx, 10) + 64, 0, 192);
-                    int8_t taps[8];
-                    av1_get_warped_taps(offs, taps);
-                    int32_t sum = 0;
-                    for (int i3 = 0; i3 < 8; ++i3)
-                        sum += taps[i3] * row[av1_clip(ix4 + i2 - 3 + i3, 0, last_x)];
-                    tmp[(i1 + 7) * 8 + (i2 + 4)] = (int16_t)av1_round2_i32(sum, 3);
+                int16_t *trow = tmp + (i1 + 7) * 8;
+                int32_t sx = sx4 + beta * i1 - 4 * alpha;
+                if (interior_x) {
+                    const uint8_t *rbase = row + (ix4 - 7);
+                    for (int i2 = 0; i2 < 8; ++i2, sx += alpha) {
+                        int offs = av1_clip(av1_round2_i32(sx, 10) + 64, 0, 192);
+                        int8_t taps[8];
+                        av1_get_warped_taps(offs, taps);
+                        const uint8_t *p = rbase + i2;
+                        int32_t sum = taps[0]*p[0] + taps[1]*p[1] + taps[2]*p[2] + taps[3]*p[3]
+                                    + taps[4]*p[4] + taps[5]*p[5] + taps[6]*p[6] + taps[7]*p[7];
+                        trow[i2] = (int16_t)av1_round2_i32(sum, 3);
+                    }
+                } else {
+                    for (int i2 = -4; i2 < 4; ++i2, sx += alpha) {
+                        int offs = av1_clip(av1_round2_i32(sx, 10) + 64, 0, 192);
+                        int8_t taps[8];
+                        av1_get_warped_taps(offs, taps);
+                        int32_t sum = 0;
+                        for (int i3 = 0; i3 < 8; ++i3)
+                            sum += taps[i3] * row[av1_clip(ix4 + i2 - 3 + i3, 0, last_x)];
+                        trow[i2 + 4] = (int16_t)av1_round2_i32(sum, 3);
+                    }
                 }
             }
 
             int r_end = (int)av1_min(4, (int)h - (int)(i8 * 8) - 4);
             int c_end = (int)av1_min(4, (int)w - (int)(j8 * 8) - 4);
             for (int i1 = -4; i1 < r_end; ++i1) {
-                for (int i2 = -4; i2 < c_end; ++i2) {
-                    int32_t sy = sy4 + gamma * i2 + delta * i1;
+                int16_t *pout = pred_out + (i8 * 8 + (unsigned)(i1 + 4)) * w + j8 * 8;
+                const int16_t *tbase = tmp + (i1 + 4) * 8;
+                int32_t sy = sy4 + delta * i1 - 4 * gamma;
+                for (int i2 = -4; i2 < c_end; ++i2, sy += gamma) {
                     int offs = av1_clip(av1_round2_i32(sy, 10) + 64, 0, 192);
                     int8_t taps[8];
                     av1_get_warped_taps(offs, taps);
-                    int32_t sum = 0;
-                    for (int i3 = 0; i3 < 8; ++i3)
-                        sum += taps[i3] * tmp[(i1 + i3 + 4) * 8 + (i2 + 4)];
-                    pred_out[(i8 * 8 + (unsigned)(i1 + 4)) * w + (j8 * 8 + (unsigned)(i2 + 4))] =
-                        (int16_t)av1_round2_i32(sum, inter_round1);
+                    const int16_t *tp = tbase + (i2 + 4);
+                    int32_t sum = taps[0]*tp[0]  + taps[1]*tp[8]  + taps[2]*tp[16] + taps[3]*tp[24]
+                                + taps[4]*tp[32] + taps[5]*tp[40] + taps[6]*tp[48] + taps[7]*tp[56];
+                    pout[i2 + 4] = (int16_t)av1_round2_i32(sum, inter_round1);
                 }
             }
         }
@@ -228,6 +418,36 @@ static int predict_chunk(Av1IntraState *s, const Av1ReconInter *rec,
                          unsigned mask_stride, const uint8_t *mask_base) {
     unsigned sub = plane != 0;
     unsigned is_comp = rec->is_compound;
+    unsigned stride = s->stride >> sub;
+    uint8_t *dst = s->frame[plane] + y * stride + x;
+
+    /* Ultra-fast path: single-ref, non-interintra, non-warped, unscaled integer MV -> direct copy! */
+    if (!is_comp && !rec->interintra && !((w >= 8 && h >= 8) ? rec->use_warp[0] : 0)) {
+        unsigned slot = rec->ref_slot[0];
+        if (slot >= 8 || !s->refs || !s->refs[slot].valid) return 0;
+        const Av1RefPic *ref = &s->refs[slot];
+        if (ref->width == s->tile.width && ref->height == s->tile.height) {
+            int32_t sx, sy, step_x, step_y;
+            mv_scale(s, ref, plane, (int)x, (int)y, rec->mv[0][0], rec->mv[0][1], &sx, &sy, &step_x, &step_y);
+            if (((sx >> 6) & 15) == 0 && ((sy >> 6) & 15) == 0) {
+                int last_x = (int)((ref->width + sub) >> sub) - 1;
+                int last_y = (int)((ref->height + sub) >> sub) - 1;
+                int x_int = floor_shr10(sx), y_int = floor_shr10(sy);
+                unsigned ref_stride = ref->stride >> sub;
+                const uint8_t *rp = ref->plane[plane];
+                int interior_x = (x_int >= 0 && x_int + (int)w - 1 <= last_x);
+                for (unsigned r = 0; r < h; ++r) {
+                    int ry = av1_clip(y_int + (int)r, 0, last_y);
+                    const uint8_t *row = rp + (unsigned)ry * ref_stride;
+                    uint8_t *drow = dst + r * stride;
+                    if (interior_x) av1_copy(drow, row + x_int, w);
+                    else for (unsigned c = 0; c < w; ++c) drow[c] = row[av1_clip(x_int + (int)c, 0, last_x)];
+                }
+                return 1;
+            }
+        }
+    }
+
     unsigned inter_round1 = is_comp ? 7u : 11u;
     unsigned post_round = is_comp ? 4u : 0u;
     int16_t *pred0 = (int16_t *)s->residual;
@@ -270,9 +490,6 @@ static int predict_chunk(Av1IntraState *s, const Av1ReconInter *rec,
     } else if (rec->compound_type == AV1_COMP_INTRA) {
         build_ii_mask(w, h, rec->interintra_mode, s->inter_mask);
     }
-
-    unsigned stride = s->stride >> sub;
-    uint8_t *dst = s->frame[plane] + y * stride + x;
 
     if (!is_comp && !rec->interintra) {
         for (unsigned r = 0; r < h; ++r)

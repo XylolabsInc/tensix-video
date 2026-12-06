@@ -380,10 +380,19 @@ static void predict(Av1IntraState *s, const Av1ReconTx *tx) {
         unsigned bw = s->palette_width[sub], bh = s->palette_height[sub];
         unsigned x0 = tx->x - 4 * (s->block.col >> sub);
         unsigned y0 = tx->y - 4 * (s->block.row >> sub);
-        for (unsigned y = 0; y < h; ++y) {
-            const uint8_t *map = s->palette_map[sub] + av1_min(y0 + y, bh - 1) * bw;
-            for (unsigned x = 0; x < w; ++x)
-                s->prediction[y * w + x] = s->block.colors[p][map[av1_min(x0 + x, bw - 1)]];
+        const uint8_t *colors = s->block.colors[p];
+        if (x0 + w <= bw && y0 + h <= bh) {
+            for (unsigned y = 0; y < h; ++y) {
+                const uint8_t *map = s->palette_map[sub] + (y0 + y) * bw + x0;
+                uint8_t *dst = s->prediction + y * w;
+                for (unsigned x = 0; x < w; ++x) dst[x] = colors[map[x]];
+            }
+        } else {
+            for (unsigned y = 0; y < h; ++y) {
+                const uint8_t *map = s->palette_map[sub] + av1_min(y0 + y, bh - 1) * bw;
+                for (unsigned x = 0; x < w; ++x)
+                    s->prediction[y * w + x] = colors[map[av1_min(x0 + x, bw - 1)]];
+            }
         }
         ++s->counts.palette;
         return;
@@ -432,27 +441,28 @@ static void predict(Av1IntraState *s, const Av1ReconTx *tx) {
     }
 }
 
-int av1_intra_reconstruct(Av1IntraState *s, const Av1ReconTx *tx, const int32_t *coeff) {
+int av1_intra_reconstruct(Av1IntraState *s, const Av1ReconTx *tx, const uint32_t *sparse) {
     unsigned p = tx->plane, sub = p != 0, w = tx->width, h = tx->height;
     unsigned x = tx->x, y = tx->y;
     unsigned stride = s->stride >> sub;
     if (p > 2 || !w || !h || w > 64 || h > 64 || x + w > stride || y + h > (s->height >> sub))
         return 0;
+    unsigned nnz = sparse ? tx->nnz : 0u;
     if (s->block_is_inter) {
-        if (!coeff) return 1;
+        if (!nnz) return 1;
         const uint8_t *src = s->frame[p] + y * stride + x;
         for (unsigned j = 0; j < h; ++j) {
-            for (unsigned i = 0; i < w; ++i) s->prediction[j * w + i] = src[i];
+            av1_copy(s->prediction + j * w, src, w);
             src += stride;
         }
     } else {
         predict(s, tx);
     }
-    if (coeff && !av1_itx(w, h, tx->type, tx->lossless, coeff, s->prediction, s->residual, s->prediction))
+    if (nnz && !av1_itx_sparse(w, h, tx->type, tx->lossless, sparse, nnz, s->prediction, s->residual, s->prediction))
         return 0;
     uint8_t *dst = s->frame[p] + y * stride + x;
     for (unsigned j = 0; j < h; ++j) {
-        for (unsigned i = 0; i < w; ++i) dst[i] = s->prediction[j * w + i];
+        av1_copy(dst, s->prediction + j * w, w);
         dst += stride;
     }
     if (!s->block_is_inter) av1_intra_mark_decoded(s, p, x, y, w, h);

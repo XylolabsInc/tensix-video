@@ -1,4 +1,5 @@
 #include "api/dataflow/dataflow_api.h"
+#define AV1_NO_COEFF_CHECKSUM 1
 #pragma GCC push_options
 #pragma GCC optimize ("Os", "no-inline-functions")
 // AV1_C99_SOURCE
@@ -120,6 +121,7 @@ Av1Status submit(void* context, Av1ReconEvent event, const void* header, const v
     uint32_t header_bytes = 0, payload_words = 0;
     switch (event) {
     case AV1_RECON_BLOCK:
+        if (st.cur_sb >= 0) st.dir1[st.cur_sb].tile_idx |= AV1_SB_FLAG_NEEDS_ABOVE;
         header_bytes = sizeof(Av1ReconBlock);
         break;
     case AV1_RECON_PALETTE: {
@@ -129,8 +131,13 @@ Av1Status submit(void* context, Av1ReconEvent event, const void* header, const v
         break;
     }
     case AV1_RECON_INTER: {
-        header_bytes = sizeof(Av1ReconInter);
         const auto& ir = *static_cast<const Av1ReconInter*>(header);
+        if (ir.interintra && st.cur_sb >= 0) st.dir1[st.cur_sb].tile_idx |= AV1_SB_FLAG_NEEDS_ABOVE;
+        if (!ir.use_warp[0] && !ir.use_warp[1] && !ir.sub_chroma && !ir.obmc_above_n && !ir.obmc_left_n) {
+            header_bytes = offsetof(Av1ReconInter, warp_params);
+        } else {
+            header_bytes = sizeof(Av1ReconInter);
+        }
         if (ir.ref_slot[0] < 8) st.ref_used_mask |= (1u << ir.ref_slot[0]);
         if (ir.is_compound && !ir.interintra && ir.ref_slot[1] < 8)
             st.ref_used_mask |= (1u << ir.ref_slot[1]);
@@ -150,7 +157,7 @@ Av1Status submit(void* context, Av1ReconEvent event, const void* header, const v
     case AV1_RECON_TX: {
         header_bytes = sizeof(Av1ReconTx);
         const auto& tx = *static_cast<const Av1ReconTx*>(header);
-        payload_words = data ? tx.width * tx.height : 0;
+        payload_words = data ? tx.nnz : 0;
         break;
     }
     default:

@@ -19,6 +19,11 @@ extern "C" {
 int av1_itx(unsigned width, unsigned height, unsigned type, unsigned lossless,
             const int32_t *coeff, const uint8_t *prediction, int32_t *residual, uint8_t *pixels);
 
+/* Sparse entry: sparse[i] = ((uint32_t)pos << 16) | (uint16_t)(int16_t)val, pos = y*width + x. */
+int av1_itx_sparse(unsigned width, unsigned height, unsigned type, unsigned lossless,
+                   const uint32_t *sparse, unsigned nnz,
+                   const uint8_t *prediction, int32_t *residual, uint8_t *pixels);
+
 #ifdef __cplusplus
 }
 #endif

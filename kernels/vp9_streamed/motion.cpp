@@ -36,8 +36,9 @@ static void copy_span(uint8_t* dest, const uint8_t* source, unsigned count) {
 struct Window {
     const uint8_t* tile_ptrs[6];
     unsigned plane, side, row_shift, cols, lo, hi;
-    unsigned sx0, sx_cnt, py0;
+    unsigned sx0, sx_cnt, py0, x_in0;
     int x, y, width, height;
+    bool fast;
 
     __attribute__((noinline)) void init(FrameWork* w, unsigned phys, unsigned pl, unsigned n,
                                         unsigned nrows, int left, int top, int pw, int ph) {
@@ -65,9 +66,18 @@ struct Window {
                 need[cnt++] = base + SB_TILE_PAGES * (sy * sb_cols + sx) + sub_p;
         }
         fetch_ref_pages(w, need, cnt, tile_ptrs);
+        x_in0 = unsigned(bounded(left + int(lo), 0, pw - 1)) & (side - 1u);
+        fast = (!lo && hi == cols && sx_cnt == 1 && top >= 0 && top + int(nrows) <= ph);
     }
 
-    const uint8_t* line(unsigned row, uint8_t* border) const {
+    inline const uint8_t* fast_line(unsigned row) const {
+        unsigned cy = unsigned(y) + row;
+        unsigned py = cy >> row_shift;
+        unsigned in_y = cy & ((1u << row_shift) - 1u);
+        return tile_ptrs[py - py0] + in_y * side + x_in0;
+    }
+
+    __attribute__((noinline)) const uint8_t* line(unsigned row, uint8_t* border) const {
         unsigned cy = unsigned(bounded(y + int(row), 0, height - 1));
         unsigned py = cy >> row_shift;
         unsigned in_y = cy & ((1u << row_shift) - 1u);
@@ -99,54 +109,84 @@ struct Window {
     }
 };
 
-static void input_row(volatile int32_t* tile, unsigned y, const uint8_t* src,
+#pragma GCC push_options
+#pragma GCC optimize("O2")
+static void input_row(int32_t* tile, unsigned y, const uint8_t* src,
                       unsigned cols, bool vertical) {
     if (vertical) {
-        auto* out = tile + word(y,0);
-        for (unsigned x = 0; x < cols; ++x) out[2*x] = src[x];
+        auto* out = tile + word(y, 0);
+        unsigned x = 0;
+        for (; x + 4 <= cols; x += 4) {
+            out[2 * x] = src[x];
+            out[2 * x + 2] = src[x + 1];
+            out[2 * x + 4] = src[x + 2];
+            out[2 * x + 6] = src[x + 3];
+        }
+        for (; x < cols; ++x) out[2 * x] = src[x];
     } else {
-        auto* out = tile + word(0,y);
+        auto* out = tile + word(0, y);
         unsigned pairs = cols >> 1;
         for (unsigned i = 0; i < pairs; ++i) {
-            out[0] = *src++;
-            out[1] = *src++;
+            out[0] = src[0];
+            out[1] = src[1];
+            src += 2;
             out += 64;
         }
         if (cols & 1) *out = *src;
     }
 }
 
-static void output_row(uint8_t* dst, unsigned y, const volatile int32_t* tile,
+static void output_row(uint8_t* dst, unsigned y, const int32_t* tile,
                        unsigned cols, bool vertical) {
     if (vertical) {
-        const auto* in = tile + word(y,0);
-        for (unsigned x = 0; x < cols; ++x) dst[x] = in[2*x];
+        const auto* in = tile + word(y, 0);
+        unsigned x = 0;
+        for (; x + 4 <= cols; x += 4) {
+            dst[x] = uint8_t(in[2 * x]);
+            dst[x + 1] = uint8_t(in[2 * x + 2]);
+            dst[x + 2] = uint8_t(in[2 * x + 4]);
+            dst[x + 3] = uint8_t(in[2 * x + 6]);
+        }
+        for (; x < cols; ++x) dst[x] = uint8_t(in[2 * x]);
     } else {
-        const auto* in = tile + word(0,y);
-        for (unsigned i = 0; i < cols/2; ++i) {
-            *dst++ = in[0];
-            *dst++ = in[1];
+        const auto* in = tile + word(0, y);
+        unsigned pairs = cols >> 1;
+        for (unsigned i = 0; i < pairs; ++i) {
+            dst[0] = uint8_t(in[0]);
+            dst[1] = uint8_t(in[1]);
+            dst += 2;
             in += 64;
         }
-        if (cols & 1) *dst = *in;
+        if (cols & 1) *dst = uint8_t(*in);
     }
 }
 
-static void gather(volatile int32_t* tile, const Window& window, unsigned rows, bool vertical) {
-    uint8_t border[32];
-    for (unsigned y = 0; y < rows; ++y)
-        input_row(tile, y, window.line(y,border), window.cols, vertical);
+#pragma GCC pop_options
+static void gather(int32_t* tile, const Window& window, unsigned rows, bool vertical) {
+    if (window.fast) {
+        for (unsigned y = 0; y < rows; ++y)
+            input_row(tile, y, window.fast_line(y), window.cols, vertical);
+    } else {
+        uint8_t border[32];
+        for (unsigned y = 0; y < rows; ++y)
+            input_row(tile, y, window.line(y, border), window.cols, vertical);
+    }
 }
 
-static void predict_chunk(FrameWork* w, unsigned phys, unsigned plane, uint8_t* dst, unsigned stride,
+static __attribute__((noinline)) void predict_chunk(FrameWork* w, unsigned phys, unsigned plane, uint8_t* dst, unsigned stride,
                           int width, int height, int src_x, int src_y, unsigned cols,
                           unsigned rows, unsigned px, unsigned py, unsigned filter, bool average) {
     Window window;
     if (!px && !py && !average) {
         window.init(w, phys, plane, cols, rows, src_x, src_y, width, height);
-        uint8_t border[32];
-        for (unsigned y = 0; y < rows; ++y)
-            copy_span(dst+y*stride, window.line(y,border), cols);
+        if (window.fast) {
+            for (unsigned y = 0; y < rows; ++y)
+                copy_span(dst + y * stride, window.fast_line(y), cols);
+        } else {
+            uint8_t border[32];
+            for (unsigned y = 0; y < rows; ++y)
+                copy_span(dst + y * stride, window.line(y, border), cols);
+        }
         return;
     }
     window.init(w, phys, plane, cols+(px ? 7 : 0), rows+(py ? 7 : 0),
@@ -155,15 +195,16 @@ static void predict_chunk(FrameWork* w, unsigned phys, unsigned plane, uint8_t* 
     if (px && py) {
         command(fir_command(cols, px, filter, false));
         gather(produce(0), window, rows+7, false);
-        cb_push_back(0, 1);
+        commit_cb(0);
         unsigned start=tick();
         const auto* horizontal = consume(25);
         w->rt.fir+=tick()-start;
         auto* tile = produce(0);
-        for (unsigned y = 0; y < rows+7; ++y) {
-            auto* out = tile + word(y,0);
-            const auto* in = horizontal + word(0,y);
-            for (unsigned i = 0; i < cols/2; ++i) {
+        for (unsigned y = 0; y < rows + 7; ++y) {
+            auto* out = tile + word(y, 0);
+            const auto* in = horizontal + word(0, y);
+            unsigned pairs = cols >> 1;
+            for (unsigned i = 0; i < pairs; ++i) {
                 out[0] = in[0];
                 out[2] = in[1];
                 out += 4;
@@ -179,9 +220,9 @@ static void predict_chunk(FrameWork* w, unsigned phys, unsigned plane, uint8_t* 
     if (average) {
         auto* other = produce(1);
         for (unsigned y = 0; y < rows; ++y) input_row(other, y, dst+y*stride, cols, vertical);
-        cb_push_back(1, 1);
+        commit_cb(1);
     }
-    cb_push_back(0, 1);
+    commit_cb(0);
     unsigned start=tick();
     const auto* result = consume(25);
     w->rt.fir+=tick()-start;

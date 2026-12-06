@@ -14,14 +14,48 @@ void attach_tables(FrameWork *w) { rom=&w->rom; }
 #define ac_step (rom->ac)
 
 #pragma GCC push_options
-#pragma GCC optimize ("Os")
+#pragma GCC optimize ("O2")
 #include "vp9/bool.c"
+#pragma GCC pop_options
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
 #include "vp9/vp9.c"
 #pragma GCC pop_options
-#define vp9_read_bool vp9_bool_step
-#include "vp9/tile.c"
-#undef vp9_read_bool
+static uint16_t cap_dc[2], cap_ac[2];
 
+static inline void record_transform_direct(FrameWork *w, const Vp9Block *b, unsigned plane,
+                                           unsigned x4, unsigned y4, unsigned eob,
+                                           unsigned tx, unsigned type)
+{
+    Entropy *e = &w->entropy;
+    e->any |= eob;
+    if (b->inter && !eob) return;
+    Record *r = &e->outgoing;
+    const Vp9 *s = &e->parser;
+    const Vp9Frame *f = &s->frame;
+    Transform *t = &r->blocks[r->used++];
+    unsigned sub = plane != 0, scale = 2u >> sub;
+    unsigned x = x4 - b->mi_col * scale, y = y4 - b->mi_row * scale;
+    unsigned mode = plane ? b->uv_mode : b->y_mode[b->width < 8 || b->height < 8 ? 2 * y + x : 3];
+    unsigned right = x + (1u << tx) < ((b->width < 8 ? 8u : b->width) >> (2 + sub));
+    t->dc = cap_dc[sub];
+    t->ac = cap_ac[sub];
+    t->plane = plane; t->tx = tx; t->x = 4 * x4; t->y = 4 * y4;
+    t->kind = f->lossless ? 4 : type; t->mode = b->inter ? INTER_PRED : mode;
+    t->edges = b->inter ? 0 : (x4 > s->tiles[b->tile].col_start * scale ? LEFT : 0) |
+               (y4 ? ABOVE : 0) | (!tx && right && y4 ? ABOVE_RIGHT : 0);
+    t->nonzero = eob > 1 ? 2 : eob;
+    t->offset = r->samples;
+    if (eob) r->samples += eob == 1 ? 1u : (16u << (2 * tx));
+}
+
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+#include "vp9/tile.c"
+#pragma GCC pop_options
+
+#pragma GCC push_options
+#pragma GCC optimize("Os")
 static unsigned clip_u(int n, unsigned max) { return n < 0 ? 0 : (unsigned)n > max ? max : (unsigned)n; }
 
 static void close_block(Entropy *e)
@@ -69,30 +103,16 @@ static void capture(void *user, Vp9Event event, const void *record)
         vp9_copy(&e->block,record,sizeof(e->block));
         e->active_block=1;
         e->any=0;
-        if (e->block.inter) vp9_copy(&r->motion[r->motions++],record,sizeof(e->block));
-    } else if (event==VP9_EVENT_TRANSFORM) {
-        const Vp9Transform *v=record;
-        const Vp9Block *b=&e->block;
-        e->any|=v->eob;
-        if (b->inter && !v->eob) return;
-        Transform *t=&r->blocks[r->used++];
-        unsigned sub=v->plane!=0, scale=2u>>sub, x=v->x4-b->mi_col*scale, y=v->y4-b->mi_row*scale;
-        unsigned mode=v->plane ? b->uv_mode : b->y_mode[b->width<8 || b->height<8 ? 2*y+x : 3];
-        unsigned right=x+(1u<<v->tx_size)<((b->width<8 ? 8 : b->width)>>(2+sub));
         const Vp9Parameters *p=&s->pending_params;
         const Vp9Frame *f=&s->frame;
         int q=f->base_q;
-        if (f->seg_enabled && p->feature_enabled[b->segment][0])
-            q=clip_u((p->seg_absolute ? 0 : q)+p->feature[b->segment][0],255);
-        t->dc=dc_step[clip_u(q+f->delta_q[sub],255)];
-        t->ac=ac_step[clip_u(q+(sub ? f->delta_q[2] : 0),255)];
-        t->plane=v->plane; t->tx=v->tx_size; t->x=4*v->x4; t->y=4*v->y4;
-        t->kind=f->lossless ? 4 : v->tx_type; t->mode=b->inter ? INTER_PRED : mode;
-        t->edges=b->inter ? 0 : (v->x4>s->tiles[b->tile].col_start*scale ? LEFT : 0) |
-                 (v->y4 ? ABOVE : 0) | (!v->tx_size && right && v->y4 ? ABOVE_RIGHT : 0);
-        t->nonzero=v->eob>1 ? 2 : v->eob;
-        t->offset=r->samples;
-        if (v->eob) r->samples+=v->eob==1 ? 1 : 16u<<(2*v->tx_size);
+        if (f->seg_enabled && p->feature_enabled[e->block.segment][0])
+            q=clip_u((p->seg_absolute ? 0 : q)+p->feature[e->block.segment][0],255);
+        cap_dc[0]=dc_step[clip_u(q+f->delta_q[0],255)];
+        cap_ac[0]=ac_step[clip_u(q,255)];
+        cap_dc[1]=dc_step[clip_u(q+f->delta_q[1],255)];
+        cap_ac[1]=ac_step[clip_u(q+f->delta_q[2],255)];
+        if (e->block.inter) vp9_copy(&r->motion[r->motions++],record,sizeof(e->block));
     }
 }
 
@@ -104,3 +124,5 @@ void record_tile(FrameWork *w, unsigned index)
     close_block(e);
     if (e->parser.tiles[index].status==VP9_OK && e->sb_y!=UINT32_MAX) send_record(w);
 }
+
+#pragma GCC pop_options

@@ -28,7 +28,6 @@ extern "C" __attribute__((used,externally_visible)) void send_record(FrameWork* 
     put(owner,r.tokens,dst->tokens,r.samples*sizeof(int16_t));
     sent(t.waits);
     notify_word(owner,&w->rec_ready[k],tag);
-    sent(t.waits);
     t.transfer+=tick()-begin-(t.waits-waits);
 }
 
@@ -250,8 +249,8 @@ static void unpack_share(Vp9& s, const HeaderShare& src, unsigned col) {
     unsigned pad=(hi+7u)&~7u;
     for (unsigned i=lo; i<pad; ++i) { s.above_partition[i]=0; s.above_seg[i]=0; }
     for (unsigned p=0; p<3; ++p) {
-        unsigned a=p ? lo : 2u*lo, b=p ? pad : 2u*pad;
-        for (unsigned i=a; i<b; ++i) s.above_nonzero[p][i]=0;
+        unsigned plo=p ? lo : 2u*lo, phi=p ? pad : 2u*pad;
+        for (unsigned i=plo; i<phi; ++i) s.above_nonzero[p][i]=0;
     }
 }
 
@@ -303,15 +302,15 @@ static uint32_t parse_frame(FrameWork* w, uint8_t* input, unsigned epoch, unsign
         meta.rows=(s.frame.picture.height+63)>>6;
         cols=1u<<s.frame.tile_cols_log2;
         count=meta.status ? 0 : s.tile_count;
-        unsigned max_sb_cols=get_arg_val<uint32_t>(17);
-        unsigned frame_pages=get_arg_val<uint32_t>(9);
-        unsigned output_pages=get_arg_val<uint32_t>(15);
-        uint32_t pw=s.frame.picture.width, ph=s.frame.picture.height;
-        uint32_t cw=(pw+1u)>>1, ch=(ph+1u)>>1;
-        uint32_t out_need=(pw*ph+2u*cw*ch+uint32_t(PAGE)-1u)/uint32_t(PAGE);
-        if (cols>parsers || cols>workers || meta.columns>max_sb_cols ||
-            meta.columns*meta.rows*SB_TILE_PAGES>frame_pages || out_need>output_pages) {
-            meta.status=VP9_CAPACITY; count=0;
+        unsigned out_w=s.frame.picture.width, out_h=s.frame.picture.height;
+        unsigned packed_bytes=out_w*out_h+2u*((out_w+1u)>>1)*((out_h+1u)>>1);
+        unsigned packed_pages=(packed_bytes+PAGE-1u)/PAGE;
+        if (cols>parsers || cols>workers ||
+            meta.columns>get_arg_val<uint32_t>(17) ||
+            meta.columns*meta.rows*SB_TILE_PAGES>get_arg_val<uint32_t>(9) ||
+            packed_pages>get_arg_val<uint32_t>(15)) {
+            meta.status=VP9_CAPACITY;
+            count=0;
         }
         meta.tile_cols=cols;
         for (unsigned c=0; c<cols && c<count; ++c) {
@@ -367,6 +366,7 @@ static uint32_t parse_frame(FrameWork* w, uint8_t* input, unsigned epoch, unsign
                 put(0,&s.tiles[idx],&s.tiles[idx],sizeof(Vp9Tile));
             sent(t.waits);
             t.end=tick();
+            asm volatile("fence" ::: "memory");
             notify_word(0,&w->column_done[rank],epoch);
             sent(t.waits);
         }
@@ -404,6 +404,7 @@ __attribute__((naked,noinline)) static void on_stack(FrameWork*,uint8_t*,uint32_
 
 void kernel_main() {
     start_deadline();
+    init_peer_noc(get_arg_val<uint32_t>(12), get_arg_val<uint32_t>(14));
     writer_status=0;
     constexpr unsigned data_pages=INPUT_RING_PAGES+INPUT_STAGE_PAGES;
     cb_reserve_back(6,data_pages+STACK_BYTES/PAGE);
@@ -411,8 +412,9 @@ void kernel_main() {
     on_stack(reinterpret_cast<FrameWork*>(get_arg_val<uint32_t>(4)),
              reinterpret_cast<uint8_t*>(base),base+data_pages*PAGE+STACK_BYTES);
     uint32_t drain_waits=0;
-    if (!timeout_site || timeout_site<INPUT_HEADER) drain_reads_bounded(drain_waits);
-    drain_writes_bounded(drain_waits);
+    if (!timeout_site) wait_reads(drain_waits,INPUT_DRAIN);
+    else if (timeout_site<INPUT_HEADER) drain_reads_preserving_timeout();
+    wait_writes(drain_waits,NOC_WRITE_DRAIN);
     unsigned rank=get_arg_val<uint32_t>(13);
     uint32_t report_addr=base+data_pages*PAGE;
     auto* report=reinterpret_cast<volatile uint32_t*>(report_addr);
@@ -420,9 +422,8 @@ void kernel_main() {
     report[1]=rank;
     report[2]=get_arg_val<uint32_t>(7);
     report[3]=timeout_site;
-    asm volatile("fence" ::: "memory");
     const auto profile=TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(5)>(),
                                       get_arg_val<uint32_t>(5),PAGE);
     noc_async_write_page(get_arg_val<uint32_t>(12)+rank,profile,report_addr,4*sizeof(uint32_t));
-    drain_writes_bounded(drain_waits);
+    noc_async_write_barrier();
 }

@@ -16,41 +16,38 @@ static int reference_physical(FrameWork* w, unsigned selector) {
 
 static __attribute__((noinline)) void fetch_ref_pages(FrameWork* w, const uint32_t* need,
                                                       unsigned count, const uint8_t** ptrs) {
-    const auto refs = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(4)>(),
-                                     get_arg_val<uint32_t>(3), PAGE);
     uint8_t pinned[REF_WIN_PAGES] = {};
     int8_t slot_of[6];
+    unsigned misses = 0;
     for (unsigned i = 0; i < count; ++i) {
         slot_of[i] = -1;
+        uint32_t tag = need[i];
         for (unsigned s = 0; s < REF_WIN_PAGES; ++s) {
-            if (w->ref_tag[s] == need[i]) {
+            if (w->ref_tag[s] == tag) {
                 slot_of[i] = int8_t(s);
                 pinned[s] = 1;
                 break;
             }
         }
+        if (slot_of[i] < 0) ++misses;
     }
-    bool issued = false;
-    for (unsigned i = 0; i < count; ++i) {
-        if (slot_of[i] >= 0) continue;
-        unsigned s = w->ref_hand;
-        while (pinned[s]) s = (s + 1) & (REF_WIN_PAGES - 1);
-        w->ref_hand = (s + 1) & (REF_WIN_PAGES - 1);
-        pinned[s] = 1;
-        w->ref_tag[s] = need[i];
-        slot_of[i] = int8_t(s);
-        noc_async_read_page(need[i], refs, addr(w->ref_win) + s * PAGE);
-        issued = true;
+    if (misses) {
+        const auto refs = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(4)>(),
+                                         get_arg_val<uint32_t>(3), PAGE);
+        for (unsigned i = 0; i < count; ++i) {
+            if (slot_of[i] >= 0) continue;
+            unsigned s = w->ref_hand;
+            while (pinned[s]) s = (s + 1) & (REF_WIN_PAGES - 1);
+            w->ref_hand = (s + 1) & (REF_WIN_PAGES - 1);
+            pinned[s] = 1;
+            w->ref_tag[s] = need[i];
+            slot_of[i] = int8_t(s);
+            noc_async_read_page(need[i], refs, addr(w->ref_win) + s * PAGE);
+        }
+        received(w->rt.waits);
     }
-    if (issued) received(w->rt.waits);
     for (unsigned i = 0; i < count; ++i)
         ptrs[i] = w->ref_win + unsigned(slot_of[i]) * PAGE;
-}
-
-static const uint8_t* ref_get_page(FrameWork* w, uint32_t page) {
-    const uint8_t* ptr = nullptr;
-    fetch_ref_pages(w, &page, 1, &ptr);
-    return ptr;
 }
 
 static __attribute__((noinline)) void flush_sb_pages(FrameWork* w, unsigned sy, unsigned sx,
@@ -64,7 +61,12 @@ static __attribute__((noinline)) void flush_sb_pages(FrameWork* w, unsigned sy, 
         noc_async_write_page(base + first_sub + i, refs, addr(src) + i * PAGE);
 }
 
+// Post-fence output packer: reuses the 48 contiguous freed L1 arena pages
+// [ref_win .. out_stage) as a 44-page DRAM cache (>30 SB cols at 1080p!)
+// plus a 2-page double-buffered output stage with batched async reads and
+// incremental raster coordinates (zero divides inside the page loop).
 static __attribute__((noinline)) void pack_output(FrameWork* w, unsigned phys) {
+    constexpr unsigned PACK_CACHE = 44;
     const auto& f = w->active->frame;
     const unsigned width = f.picture.width, height = f.picture.height;
     const unsigned cw = (width + 1) >> 1, ch = (height + 1) >> 1;
@@ -73,28 +75,48 @@ static __attribute__((noinline)) void pack_output(FrameWork* w, unsigned phys) {
     const unsigned total_pages = pages(out_bytes);
     const unsigned sb_cols = w->active->columns;
     const uint32_t ref_base = phys * w->frame_pages;
+    const auto refs = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(4)>(),
+                                     get_arg_val<uint32_t>(3), PAGE);
     const auto out = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(3)>(),
                                     get_arg_val<uint32_t>(2), PAGE);
-    reset_ref_cache(w);
+    uint8_t* cache_base = w->ref_win;
+    uint8_t* out_bufs[2] = { cache_base + PACK_CACHE * PAGE, cache_base + (PACK_CACHE + 1) * PAGE };
+    uint32_t tags[PACK_CACHE];
+    for (unsigned i = 0; i < PACK_CACHE; ++i) tags[i] = 0xffffffffu;
+    unsigned hand = 0;
+
     unsigned p_lo = (total_pages * w->rank) / w->workers;
     unsigned p_hi = (total_pages * (w->rank + 1)) / w->workers;
     w->profile_buf[30] = p_hi - p_lo;
-    for (unsigned out_page = p_lo; out_page < p_hi && !timeout_site; ++out_page) {
+    if (p_lo >= p_hi) return;
+
+    // Initialize incremental (plane, row, col) once from p_lo * PAGE.
+    uint32_t init_pos = p_lo * PAGE;
+    unsigned plane, row, col, pitch, ph;
+    if (init_pos < y_bytes) {
+        plane = 0; row = init_pos / width; col = init_pos % width; pitch = width; ph = height;
+    } else if (init_pos < y_bytes + uv_bytes) {
+        uint32_t p = init_pos - y_bytes;
+        plane = 1; row = p / cw; col = p % cw; pitch = cw; ph = ch;
+    } else {
+        uint32_t p = init_pos - y_bytes - uv_bytes;
+        plane = 2; row = p / cw; col = p % cw; pitch = cw; ph = ch;
+    }
+
+    struct Seg { uint16_t dst_pos, src_off, take; uint8_t slot; };
+    unsigned buf_idx = 0;
+    bool pending_write = false;
+
+    for (unsigned out_page = p_lo; out_page < p_hi; ++out_page) {
         uint32_t byte_off = out_page * PAGE;
         unsigned remain = smaller(PAGE, out_bytes - byte_off);
-        unsigned dst_pos = 0;
-        while (dst_pos < remain && !timeout_site) {
-            uint32_t pos = byte_off + dst_pos;
-            unsigned plane, row, col, pitch;
-            if (pos < y_bytes) {
-                plane = 0; row = pos / width; col = pos % width; pitch = width;
-            } else if (pos < y_bytes + uv_bytes) {
-                uint32_t p = pos - y_bytes;
-                plane = 1; row = p / cw; col = p % cw; pitch = cw;
-            } else {
-                uint32_t p = pos - y_bytes - uv_bytes;
-                plane = 2; row = p / cw; col = p % cw; pitch = cw;
-            }
+        Seg segs[36];
+        uint8_t pinned[PACK_CACHE] = {};
+        unsigned nseg = 0, dst_pos = 0;
+        bool issued_read = false;
+        uint8_t* dst = out_bufs[buf_idx];
+
+        while (dst_pos < remain) {
             unsigned sub = plane != 0, side = 64u >> sub;
             unsigned sx = col >> (6 - sub), sy = row >> (6 - sub);
             unsigned in_x = col & (side - 1), in_y = row & (side - 1);
@@ -102,12 +124,51 @@ static __attribute__((noinline)) void pack_output(FrameWork* w, unsigned phys) {
                                  (plane ? (3u + plane) : (in_y >> 4));
             unsigned src_off = plane ? ((in_y << 5) | in_x) : (((in_y & 15) << 6) | in_x);
             unsigned take = smaller(remain - dst_pos, smaller(pitch - col, side - in_x));
-            const uint8_t* src_page = ref_get_page(w, dram_page);
-            copy_span(w->out_stage + dst_pos, src_page + src_off, take);
+
+            // Lookup or allocate cache slot (batching reads across the whole output page).
+            unsigned slot = PACK_CACHE;
+            for (unsigned s = 0; s < PACK_CACHE; ++s) {
+                if (tags[s] == dram_page) { slot = s; break; }
+            }
+            if (slot == PACK_CACHE) {
+                while (pinned[hand]) { if (++hand == PACK_CACHE) hand = 0; }
+                slot = hand;
+                if (++hand == PACK_CACHE) hand = 0;
+                tags[slot] = dram_page;
+                noc_async_read_page(dram_page, refs, addr(cache_base) + slot * PAGE);
+                issued_read = true;
+            }
+            pinned[slot] = 1;
+            segs[nseg++] = { uint16_t(dst_pos), uint16_t(src_off), uint16_t(take), uint8_t(slot) };
             dst_pos += take;
+            col += take;
+            if (col == pitch) {
+                col = 0;
+                if (++row == ph && plane < 2) {
+                    ++plane; row = 0; pitch = cw; ph = ch;
+                }
+            }
+            if (nseg == 36 || dst_pos == remain) {
+                if (issued_read) {
+                    received(w->rt.waits);
+                    if (timeout_site) return;
+                    issued_read = false;
+                }
+                for (unsigned i = 0; i < nseg; ++i)
+                    copy_span(dst + segs[i].dst_pos, cache_base + unsigned(segs[i].slot) * PAGE + segs[i].src_off, segs[i].take);
+                nseg = 0;
+                for (unsigned s = 0; s < PACK_CACHE; ++s) pinned[s] = 0;
+            }
         }
-        for (unsigned i = remain; i < PAGE; ++i) w->out_stage[i] = 0;
-        noc_async_write_page(out_page, out, addr(w->out_stage));
-        sent(w->rt.waits);
+        for (unsigned i = remain; i < PAGE; ++i) dst[i] = 0;
+        if (pending_write) {
+            sent(w->rt.waits);
+            if (timeout_site) return;
+        }
+        asm volatile("fence" ::: "memory");
+        noc_async_write_page(out_page, out, addr(dst));
+        pending_write = true;
+        buf_idx ^= 1u;
     }
+    if (pending_write) sent(w->rt.waits);
 }

@@ -40,7 +40,7 @@ typedef struct {
     uint8_t left_partition[8], left_seg[8], left_nonzero[3][16];
 } TileWork;
 
-static void count_bit(TileWork *w, const uint8_t *prob, unsigned bit)
+static inline void count_bit(TileWork *w, const uint8_t *prob, unsigned bit)
 {
     if (w->counts) {
         uintptr_t offset = (uintptr_t)prob - (uintptr_t)&w->s->probs;
@@ -48,24 +48,63 @@ static void count_bit(TileWork *w, const uint8_t *prob, unsigned bit)
     }
 }
 
-static unsigned model_bit(TileWork *w, const uint8_t *prob)
+#pragma GCC push_options
+#pragma GCC optimize("O2")
+static __attribute__((noinline)) unsigned model_bit(TileWork *w, const uint8_t *prob)
 {
-    unsigned b = vp9_read_bool(&w->bits, *prob);
-    count_bit(w, prob, b);
+    unsigned b = vp9_bool_step(&w->bits, *prob);
+    if (w->counts) {
+        uintptr_t offset = (uintptr_t)prob - (uintptr_t)&w->s->probs;
+        ++w->counts->branch[offset][b];
+    }
     return b;
 }
 
-static unsigned read_tree(TileWork *w, const int8_t *tree, const uint8_t *prob,
-                          int adapt)
+static __attribute__((noinline)) unsigned read_tree(TileWork *w, const int8_t *tree, const uint8_t *prob,
+                                                    int adapt)
 {
+    uint32_t range = w->bits.range;
+    uint32_t value = w->bits.value;
+    int32_t buffered = w->bits.buffered;
+    const uint8_t *next = w->bits.next;
+    const uint8_t *end = w->bits.end;
+    uint32_t (*cnt)[2] = (adapt && w->counts) ? (w->counts->branch + ((uintptr_t)prob - (uintptr_t)&w->s->probs)) : 0;
     int node = 0;
     do {
-        const uint8_t *p = &prob[node >> 1];
-        unsigned b = adapt ? model_bit(w, p) : vp9_read_bool(&w->bits, *p);
-        node = tree[node + b];
+        unsigned idx = (unsigned)node >> 1;
+        uint32_t split = 1u + (((range - 1u) * prob[idx]) >> 8);
+        uint32_t thresh = split << 24;
+        uint32_t bit = value >= thresh;
+        if (bit) { range -= split; value -= thresh; } else { range = split; }
+        unsigned shift = (unsigned)__builtin_clz(range) - 24u;
+        range <<= shift;
+        value <<= shift;
+        buffered -= (int32_t)shift;
+        if (__builtin_expect(buffered < 0, 0)) {
+            if (__builtin_expect((unsigned)(end - next) >= 3u, 1)) {
+                uint32_t word = ((uint32_t)next[0] << 16) | ((uint32_t)next[1] << 8) | next[2];
+                value |= word << -buffered;
+                next += 3;
+                buffered += 24;
+            } else {
+                w->bits.range = range; w->bits.value = value;
+                w->bits.buffered = buffered; w->bits.next = next;
+                vp9_bool_refill_slow(&w->bits);
+                range = w->bits.range; value = w->bits.value;
+                buffered = w->bits.buffered; next = w->bits.next; end = w->bits.end;
+            }
+        }
+        if (cnt) ++cnt[idx][bit];
+        node = tree[node + bit];
     } while (node > 0);
+    w->bits.range = range;
+    w->bits.value = value;
+    w->bits.buffered = buffered;
+    w->bits.next = next;
+    w->bits.end = end;
     return (unsigned)-node;
 }
+#pragma GCC pop_options
 
 static unsigned mi_extent(unsigned log4)
 {
@@ -606,18 +645,21 @@ static int coefficient_value(TileWork *w, unsigned token)
 
 #endif
 
-static unsigned dc_context(const TileWork *w, unsigned plane, unsigned x4,
-                           unsigned y4, unsigned step)
+static inline unsigned dc_context(const TileWork *w, unsigned plane, unsigned x4,
+                                  unsigned y4, unsigned step)
 {
     const Vp9 *s = w->s;
-    unsigned scale = plane ? 1 : 2;
+    unsigned scale = plane ? 1u : 2u;
+    unsigned mask = 8u * scale - 1u;
+    unsigned lim_x = s->frame.mi_cols * scale;
+    unsigned lim_y = s->frame.mi_rows * scale;
+    const uint8_t *ab = s->above_nonzero[plane] + x4;
+    const uint8_t *lf = w->left_nonzero[plane];
     unsigned a = 0, l = 0;
-    for (unsigned i = 0; i < step; ++i) {
-        if (x4 + i < s->frame.mi_cols * scale)
-            a |= s->above_nonzero[plane][x4 + i];
-        if (y4 + i < s->frame.mi_rows * scale)
-            l |= w->left_nonzero[plane][(y4 + i) & (8 * scale - 1)];
-    }
+    unsigned nx = x4 + step <= lim_x ? step : (x4 < lim_x ? lim_x - x4 : 0u);
+    unsigned ny = y4 + step <= lim_y ? step : (y4 < lim_y ? lim_y - y4 : 0u);
+    for (unsigned i = 0; i < nx; ++i) a |= ab[i];
+    for (unsigned i = 0; i < ny; ++i) l |= lf[(y4 + i) & mask];
     return a + l;
 }
 
@@ -692,6 +734,23 @@ static unsigned residual(TileWork *w, const Vp9Block *b, unsigned size)
     };
     const Vp9Frame *f = &w->s->frame;
     unsigned any = 0, dimensions = size < B8X8 ? B8X8 : size;
+#ifdef VP9_RECORD_KERNEL
+    if (b->inter && b->skip) {
+        for (unsigned plane = 0; plane < 3; ++plane) {
+            unsigned sub = plane != 0;
+            unsigned scale = 2u >> sub;
+            unsigned bw4 = 1u << (log_w4[dimensions] - sub);
+            unsigned bh4 = 1u << (log_h4[dimensions] - sub);
+            unsigned x0 = b->mi_col * scale, y0 = b->mi_row * scale;
+            unsigned mask = 8u * scale - 1u;
+            uint8_t *ab = w->s->above_nonzero[plane] + x0;
+            uint8_t *lf = w->left_nonzero[plane];
+            for (unsigned i = 0; i < bw4; ++i) ab[i] = 0;
+            for (unsigned i = 0; i < bh4; ++i) lf[(y0 + i) & mask] = 0;
+        }
+        return 0;
+    }
+#endif
     for (unsigned plane = 0; plane < 3; ++plane) {
         unsigned sub = plane != 0;
         unsigned lw = log_w4[dimensions] - sub;
@@ -700,9 +759,13 @@ static unsigned residual(TileWork *w, const Vp9Block *b, unsigned size)
         unsigned step = 1u << tx;
         unsigned scale = 2u >> sub;
         unsigned end_x = f->mi_cols * scale, end_y = f->mi_rows * scale;
+        unsigned mask = 8u * scale - 1u;
+        uint8_t *ab_plane = w->s->above_nonzero[plane];
+        uint8_t *lf_plane = w->left_nonzero[plane];
         for (unsigned y = 0; y < 1u << lh; y += step) {
+            unsigned y4 = b->mi_row * scale + y;
             for (unsigned x = 0; x < 1u << lw; x += step) {
-                unsigned x4 = b->mi_col * scale + x, y4 = b->mi_row * scale + y;
+                unsigned x4 = b->mi_col * scale + x;
                 unsigned nonzero = 0;
                 if (x4 < end_x && y4 < end_y) {
                     unsigned type = DCT_DCT;
@@ -713,19 +776,43 @@ static unsigned residual(TileWork *w, const Vp9Block *b, unsigned size)
                     unsigned eob = b->skip ? 0 : tokens(w, b, plane, x4, y4, tx, type);
                     nonzero = eob != 0;
                     any |= nonzero;
+#ifdef VP9_RECORD_KERNEL
+                    if (w->bits.status == VP9_OK)
+                        record_transform_direct((FrameWork *)w->user, b, plane, x4, y4, eob, tx, type);
+#else
                     if (w->emit && w->bits.status == VP9_OK) {
                         Vp9Transform out = {w->index, plane, x4, y4, eob, tx, type};
                         w->emit(w->user, VP9_EVENT_TRANSFORM, &out);
                     }
+#endif
                 }
                 for (unsigned i = 0; i < step; ++i) {
-                    w->s->above_nonzero[plane][x4 + i] = nonzero;
-                    w->left_nonzero[plane][(y4 + i) & (8 * scale - 1)] = nonzero;
+                    ab_plane[x4 + i] = nonzero;
+                    lf_plane[(y4 + i) & mask] = nonzero;
                 }
             }
         }
     }
     return any;
+}
+
+static __attribute__((noinline)) void copy_neighbor(Vp9Neighbor *dst, const Vp9Neighbor *src)
+{
+    uint16_t *d = (uint16_t *)dst;
+    const uint16_t *s = (const uint16_t *)src;
+    if (!(((uintptr_t)d | (uintptr_t)s) & 3u)) {
+        uint32_t *d32 = (uint32_t *)d;
+        const uint32_t *s32 = (const uint32_t *)s;
+        for (unsigned i = 0; i < 10; ++i) d32[i] = s32[i];
+        d[20] = s[20];
+    } else if ((((uintptr_t)d ^ (uintptr_t)s) & 3u) == 0) {
+        d[0] = s[0];
+        uint32_t *d32 = (uint32_t *)(d + 1);
+        const uint32_t *s32 = (const uint32_t *)(s + 1);
+        for (unsigned i = 0; i < 10; ++i) d32[i] = s32[i];
+    } else {
+        for (unsigned i = 0; i < 21; ++i) d[i] = s[i];
+    }
 }
 
 static void store_block(TileWork *w, const Vp9Block *b, unsigned bw, unsigned bh,
@@ -736,23 +823,30 @@ static void store_block(TileWork *w, const Vp9Block *b, unsigned bw, unsigned bh
     unsigned r = b->mi_row, c = b->mi_col;
     unsigned width = vp9_min(bw, f->mi_cols - c);
     unsigned height = vp9_min(bh, f->mi_rows - r);
+    Vp9Neighbor tmpl;
+    vp9_copy(tmpl.mv, b->mv, sizeof(tmpl.mv));
+    vp9_copy(tmpl.mode, b->y_mode, sizeof(tmpl.mode));
+    tmpl.ref[0] = b->ref[0];
+    tmpl.ref[1] = b->ref[1];
+    tmpl.tx = b->tx_size;
+    tmpl.skip = skip;
+    tmpl.filter = b->filter;
+    Vp9Motion mtmpl;
+    mtmpl.ref[0] = b->ref[0];
+    mtmpl.ref[1] = b->ref[1];
+    mtmpl.mv[0] = b->mv[3][0];
+    mtmpl.mv[1] = b->mv[3][1];
+    unsigned r0 = r - s->sb_row, c0 = c + 3 - s->sb_col;
+    unsigned do_seg = f->seg_enabled && f->seg_update_map;
+    uint8_t seg = b->segment;
     for (unsigned y = 0; y < height; ++y) {
+        Vp9Neighbor *nrow = &s->sb_neighbors[r0 + y][c0];
+        Vp9Motion *mrow = &s->cur_motion_sb[(r + y) & 7][c & 7];
+        uint8_t *srow = &s->cur_seg_sb[(r + y) & 7][c & 7];
         for (unsigned x = 0; x < width; ++x) {
-            Vp9Neighbor *dst = neighbor(s, r + y, c + x);
-            vp9_copy(dst->mv, b->mv, sizeof(dst->mv));
-            vp9_copy(dst->mode, b->y_mode, sizeof(dst->mode));
-            dst->ref[0] = b->ref[0];
-            dst->ref[1] = b->ref[1];
-            dst->tx = b->tx_size;
-            dst->skip = skip;
-            dst->filter = b->filter;
-            Vp9Motion *m = &s->cur_motion_sb[(r + y) & 7][(c + x) & 7];
-            m->ref[0] = b->ref[0];
-            m->ref[1] = b->ref[1];
-            m->mv[0] = b->mv[3][0];
-            m->mv[1] = b->mv[3][1];
-            if (f->seg_enabled && f->seg_update_map)
-                s->cur_seg_sb[(r + y) & 7][(c + x) & 7] = b->segment;
+            copy_neighbor(&nrow[x], &tmpl);
+            mrow[x] = mtmpl;
+            if (do_seg) srow[x] = seg;
         }
     }
 }
@@ -897,13 +991,13 @@ Vp9Status vp9_decode_tile(Vp9 *s, unsigned index, Vp9Emit emit, void *user)
                     s->motion_io->store_sb(s->motion_io->user, s, sb_id);
                 for (unsigned k = 0; k < 3; ++k) {
                     for (unsigned j = 0; j < 3; ++j)
-                        s->above_left[k][j] = s->above[k][c + 5 + j];
+                        copy_neighbor(&s->above_left[k][j], &s->above[k][c + 5 + j]);
                     for (unsigned j = 0; j < 8; ++j)
-                        s->above[k][c + j] = s->sb_neighbors[5 + k][3 + j];
+                        copy_neighbor(&s->above[k][c + j], &s->sb_neighbors[5 + k][3 + j]);
                 }
                 for (unsigned y = 0; y < 8; ++y)
                     for (unsigned j = 0; j < 3; ++j)
-                        s->sb_neighbors[y][j] = s->sb_neighbors[y][8 + j];
+                        copy_neighbor(&s->sb_neighbors[y][j], &s->sb_neighbors[y][8 + j]);
             }
         }
     }

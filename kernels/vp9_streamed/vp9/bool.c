@@ -115,7 +115,7 @@ static inline __attribute__((always_inline)) uint32_t vp9_bool_step(Vp9Bool *b, 
     return bit;
 }
 
-uint32_t vp9_read_bool(Vp9Bool *b, uint32_t probability)
+__attribute__((noinline)) uint32_t vp9_read_bool(Vp9Bool *b, uint32_t probability)
 {
     return vp9_bool_step(b, probability);
 }

@@ -212,12 +212,12 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
         uint32_t rec_seq=0;
         int prev_owned_y=-1;
 
-        for (unsigned y=my_local; y<rows && !timeout_site; y+=g_c) {
+        for (unsigned y=my_local; y<rows; y+=g_c) {
             if (g_c>=2 && prev_owned_y>=0) {
                 if (!flush_row_deferred(w,unsigned(prev_owned_y),epoch,x_lo,x_hi,my_col,tile_cols,g_c,rows))
                     return;
             }
-            for (unsigned x=x_lo; x<x_hi && !timeout_site; ++x) {
+            for (unsigned x=x_lo; x<x_hi; ++x) {
                 uint32_t seq=++rec_seq;
                 unsigned k=(seq-1)&(REC_RING_SLOTS-1);
                 uint32_t rec_tag=(epoch<<12)|seq;
@@ -255,7 +255,6 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
                     for (unsigned c=0; c<8; ++c)
                         w->active_filter[r][c]=w->job->filter[r][c];
                 notify_word(my_col,&w->rec_free[w->rank][k],rec_tag);
-                sent(w->rt.waits);
                 ++w->rt.jobs;
 
                 // Coupled loop filter on active_tile.
@@ -266,10 +265,10 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
                     w->rt.transfer+=tick()-tstart-(w->rt.waits-twaits);
 
                     unsigned lstart=tick();
-                    for (unsigned p=0; p<3; ++p) {
-                        filter_sb(w,8*y,8*x,p,false);
-                        filter_sb(w,8*y,8*x,p,true);
-                    }
+                    filter_sb(w,8*y,8*x,0,false);
+                    filter_sb(w,8*y,8*x,0,true);
+                    filter_sb(w,8*y,8*x,1,false);
+                    filter_sb(w,8*y,8*x,1,true);
                     w->rt.loop+=tick()-lstart;
 
                     tstart=tick(); twaits=w->rt.waits;
@@ -302,6 +301,7 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
                             flush_sb_pages(w,y-1,x,row_sb_ptr(w,y-1,x-x_lo,col_sbs,g_c),3,ROW_SB_PAGES);
                         sent(w->rt.waits);
                     } else {
+                        asm volatile("fence" ::: "memory");
                         notify_word(up_owner,&w->above_lf_done[x],(epoch<<12)|y);
                     }
                 }
@@ -311,6 +311,7 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
                 }
 
                 // Notify wavefront dependents of (y,x).
+                asm volatile("fence" ::: "memory");
                 uint32_t tag_w=(epoch<<12)|(y+1);
                 if (x+1==x_hi && my_col+1<tile_cols) {
                     unsigned rpeer=sb_owner(y,my_col+1,tile_cols,w->workers);
@@ -327,7 +328,7 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
                         if (dn!=w->rank) notify_word(dn,&w->wave_done[x],tag_w);
                     }
                 }
-                sent(w->rt.waits);
+                if (timeout_site) return;
             }
             prev_owned_y=int(y);
         }
@@ -362,8 +363,7 @@ void kernel_main() {
     cb_reserve_back(2,cp);
     unsigned image=get_write_ptr(2);
     for (unsigned i=0;i<cp;++i) noc_async_read_page(i,code,image+4096*i);
-    uint32_t boot_waits=0;
-    drain_reads_bounded(boot_waits);
+    noc_async_read_barrier();
     cb_push_back(2,cp);
     auto* w=reinterpret_cast<FrameWork*>(get_arg_val<uint32_t>(4));
     unsigned max_sb_cols=get_arg_val<uint32_t>(17);
@@ -386,6 +386,7 @@ void kernel_main() {
     w->row_buf=ptr;
     w->rank=get_arg_val<uint32_t>(13);
     w->workers=get_arg_val<uint32_t>(12);
+    init_peer_noc(w->workers, get_arg_val<uint32_t>(14));
     w->frame_pages=get_arg_val<uint32_t>(9);
     w->sb_count=get_arg_val<uint32_t>(10);
     w->row_slots=row_slots;
@@ -402,8 +403,11 @@ void kernel_main() {
     result[words-3]=get_arg_val<uint32_t>(7);
     result[words-2]=timeout_site;
     if (!timeout_site) {
-        result[2]=e.begin; result[3]=e.end; result[4]=e.header; result[5]=e.tile;
-        result[6]=e.adapt; result[7]=e.waits; result[8]=e.transfer; result[9]=e.bools;
+        invalidate_l1_cache();
+        uint32_t et_end=*reinterpret_cast<const volatile uint32_t*>(&w->et.end);
+        uint32_t et_adapt=et_end ? *reinterpret_cast<const volatile uint32_t*>(&w->et.adapt) : 0u;
+        result[2]=e.begin; result[3]=et_end; result[4]=e.header; result[5]=e.tile;
+        result[6]=et_adapt; result[7]=e.waits; result[8]=e.transfer; result[9]=e.bools;
         result[10]=e.tiles; result[11]=r.begin; result[12]=r.end; result[13]=r.transform;
         result[14]=r.intra; result[15]=r.inter-r.fir; result[16]=r.fir; result[17]=r.loop;
         result[18]=r.waits; result[19]=r.transfer; result[20]=r.jobs;
@@ -414,10 +418,10 @@ void kernel_main() {
     } else {
         result[words-1]=0;
     }
-    asm volatile("fence" ::: "memory");
+    uint32_t end_waits=0;
+    wait_writes(end_waits, NOC_WRITE_DRAIN);
     const auto profile=TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(5)>(),
                                       get_arg_val<uint32_t>(5),PAGE);
     noc_async_write_page(rank,profile,addr(result));
-    uint32_t exit_waits=0;
-    drain_writes_bounded(exit_waits);
+    noc_async_write_barrier();
 }

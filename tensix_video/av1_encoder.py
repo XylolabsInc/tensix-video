@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-"""Multi-core AV1 Main 8-bit A5 encoder (1/8-pel subpel + deblock + 64-bit rate control)."""
+"""Multi-core AV1 Main 8-bit A5-v2 encoder (2D multi-tile + parallel EC + deblock + 64-bit RC)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -19,11 +19,14 @@ PAGE_BYTES = 1024
 CODE_PAGE_BYTES = 4096
 DMA_ALIGN = 64
 SB_SLOT_BYTES = 20480
-EC_BODY_BYTES = 262144
+EC_BODY_BYTES = 131072
+TILE_STAGE_BYTES = 131072
+MAX_TILES = 8
 WORKER_SCRATCH_BYTES = 49152
 L1_BYTES = 1_461_760
 L1_MARGIN = 16 * 1024
-MAX_WORKERS = 19
+MAX_WORKERS = 16
+MAX_EC_CORES = 4
 
 STATUS_OK = 0
 STATUS_NEED_CAPACITY = 1
@@ -33,7 +36,7 @@ FLAG_ALLOW_HP = 1 << 0
 FLAG_SUBPEL = 1 << 1
 FLAG_LOOP_FLT = 1 << 2
 
-_CACHED_SOURCES: tuple[str, str, str, list[int]] | None = None
+_CACHED_SOURCES: tuple[str, str, str, str, str, list[int]] | None = None
 
 
 def _align_up(x: int, a: int) -> int:
@@ -82,7 +85,7 @@ def _read_u32(tensor):
     return ttnn.to_torch(ttnn.from_device(tensor)).view(torch.uint32).numpy()
 
 
-def _load_sources() -> tuple[str, str, str, list[int]]:
+def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
     global _CACHED_SOURCES
     if _CACHED_SOURCES is not None:
         return _CACHED_SOURCES
@@ -90,7 +93,7 @@ def _load_sources() -> tuple[str, str, str, list[int]]:
 
     tables = (KERNELS / "av1enc_tables.h").read_text()
     ec_h = (KERNELS / "av1enc_ec.h").read_text()
-    log2_helper = "static inline unsigned av1enc_log2(unsigned v) { unsigned r = 0; while (v >>= 1) ++r; return r; }"
+    log2_helper = "static inline unsigned av1enc_log2(unsigned v) { return (unsigned)(31 - __builtin_clz(v)); }"
     math_h = (KERNELS / "av1enc_math.h").read_text().replace('#include "av1enc_tables.h"', "")
     loop_h = (KERNELS / "av1enc_loop.h").read_text()
     tile_h = (
@@ -102,8 +105,8 @@ def _load_sources() -> tuple[str, str, str, list[int]]:
     )
     common = (KERNELS / "common.hpp").read_text().replace("#pragma once", "")
 
-    def expand(path: Path) -> str:
-        text = path.read_text()
+    def expand(path: Path, role_define: str) -> str:
+        text = f"#define {role_define}\n" + path.read_text()
         text = text.replace("// AV1ENC_INCLUDE_TABLES", tables)
         text = text.replace("// AV1ENC_INCLUDE_EC_LOG2", log2_helper)
         text = text.replace("// AV1ENC_INCLUDE_EC", ec_h)
@@ -116,7 +119,14 @@ def _load_sources() -> tuple[str, str, str, list[int]]:
     compute_src = (KERNELS / "compute.cpp").read_text().replace(
         '#include "codec_state.h"', CODEC_STATE_H.read_text()
     )
-    _CACHED_SOURCES = (expand(KERNELS / "reader.cpp"), expand(KERNELS / "writer.cpp"), compute_src, program_image())
+    _CACHED_SOURCES = (
+        expand(KERNELS / "reader.cpp", "AV1ENC_ROLE_WORKER"),
+        expand(KERNELS / "writer.cpp", "AV1ENC_ROLE_WORKER"),
+        expand(KERNELS / "reader.cpp", "AV1ENC_ROLE_EC"),
+        expand(KERNELS / "writer.cpp", "AV1ENC_ROLE_EC"),
+        compute_src,
+        program_image(),
+    )
     return _CACHED_SOURCES
 
 
@@ -140,7 +150,7 @@ class AV1EncodedFrame:
 
 
 class AV1Encoder:
-    """Multi-core AV1 Main 8-bit A5 encoder on public ttnn (up to 1920x1088)."""
+    """Multi-core AV1 Main 8-bit A5-v2 encoder on public ttnn (up to 1920x1088)."""
 
     def __init__(
         self,
@@ -153,7 +163,7 @@ class AV1Encoder:
         target_bps: int = 0,
         fps: tuple[int, int] = (30, 1),
         reconstruction: bool = True,
-        allow_hp: bool = True,
+        allow_hp: bool = False,
         enable_subpel: bool = True,
         enable_lf: bool = True,
         output_capacity: int | None = None,
@@ -163,7 +173,14 @@ class AV1Encoder:
         if not (1 <= base_q_idx <= 255):
             raise ValueError(f"base_q_idx must be in 1..255, got {base_q_idx}")
 
-        self.reader_src, self.writer_src, self.compute_src, code_words = _load_sources()
+        (
+            self.w_reader_src,
+            self.w_writer_src,
+            self.ec_reader_src,
+            self.ec_writer_src,
+            self.compute_src,
+            code_words,
+        ) = _load_sources()
         self.device = device
         self.width = width
         self.height = height
@@ -197,14 +214,18 @@ class AV1Encoder:
         gx, gy = int(grid.x), int(grid.y)
         if gx * gy < 2:
             raise RuntimeError(f"Device grid {gx}x{gy} needs at least 2 cores")
-        all_coords = [(x, y) for y in range(gy) for x in range(gx)]
-        self.ec_coord = (gx - 1, gy - 1)
-        avail_workers = [c for c in all_coords if c != self.ec_coord]
+        if gx >= 2 and gy >= MAX_EC_CORES and gx * gy >= 8:
+            self.ec_coords = [(gx - 1, y) for y in range(MAX_EC_CORES)]
+        else:
+            self.ec_coords = [(gx - 1, gy - 1)]
+        ec_set = set(self.ec_coords)
+        avail_workers = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in ec_set]
         self.worker_coords = avail_workers[: min(len(avail_workers), MAX_WORKERS)]
         self.num_workers = len(self.worker_coords)
+        self.num_ec = len(self.ec_coords)
         self.worker_cores = _coords_to_range_set(self.worker_coords)
-        self.ec_core = _coords_to_range_set([self.ec_coord])
-        self.all_cores = _coords_to_range_set([*self.worker_coords, self.ec_coord])
+        self.ec_core = _coords_to_range_set(self.ec_coords)
+        self.all_cores = _coords_to_range_set([*self.worker_coords, *self.ec_coords])
 
         self.wait_unit = (1 << 26) // 256
         self.code_pages = _ceil_pages(len(code_words) * 4, CODE_PAGE_BYTES)
@@ -255,8 +276,7 @@ class AV1Encoder:
         rc_buf = torch.frombuffer(rc_init_bytes, dtype=torch.uint32).reshape(1, PAGE_BYTES // 4)
 
         self.code = self.records = self.ref_buf = self.recon_buf = None
-        self.unfilt = self.cand1 = self.cand2 = self.rc_state = None
-        self.output = self.completion = None
+        self.unfilt = self.rc_state = self.output = self.completion = self.tile_stage = None
         try:
             self.code = _upload_u32(code_buf.reshape(-1, CODE_PAGE_BYTES // 4), device)
             self.records = _upload_u32(
@@ -265,11 +285,13 @@ class AV1Encoder:
             self.ref_buf = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
             self.recon_buf = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
             self.unfilt = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
-            self.cand1 = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
-            self.cand2 = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
             self.rc_state = _upload_u32(rc_buf, device)
             self.output = _allocate_u32([self.output_pages, PAGE_BYTES // 4], device)
             self.completion = _allocate_u32([1, PAGE_BYTES // 4], device)
+            self.tile_stage = _upload_u32(
+                torch.zeros([MAX_TILES * (TILE_STAGE_BYTES // PAGE_BYTES), PAGE_BYTES // 4], dtype=torch.uint32),
+                device,
+            )
         except BaseException:
             self.close()
             raise
@@ -309,10 +331,10 @@ class AV1Encoder:
                 off += stride
         return bytes(out)
 
-    def encode(self, raw_i420: bytes, *, timed: bool = False) -> AV1EncodedFrame:
+    def encode(self, raw_i420: bytes, *, force_key: bool = False, timed: bool = False) -> AV1EncodedFrame:
         self.tag += 1
         frame_tag = self.frame_idx + 1
-        is_inter = 1 if (self.gop > 0 and (self.frame_idx % self.gop) != 0) else 0
+        is_inter = 0 if (force_key or self.gop <= 0 or (self.frame_idx % self.gop) == 0) else 1
         source_t = _upload_u32(self._pack_source(raw_i420), self.device)
         tensors = [
             source_t,
@@ -323,15 +345,14 @@ class AV1Encoder:
             self.completion,
             self.code,
             self.unfilt,
-            self.cand1,
-            self.cand2,
             self.rc_state,
+            self.tile_stage,
         ]
         try:
             access = [ttnn.TensorAccessorArgs(t).get_compile_time_args() for t in tensors]
             flat, offsets = [], []
             for field in access:
-                offsets.append(11 + len(flat))
+                offsets.append(10 + len(flat))
                 flat.extend(field)
             ct = [self.code_pages, *offsets[1:], *flat]
 
@@ -353,35 +374,57 @@ class AV1Encoder:
                 self.fps_num,
                 self.fps_den,
                 frame_tag,
+                self.num_ec,
             ]
 
             def pad32(vals: list[int]) -> list[int]:
                 return [*vals, *([0] * (32 - len(vals)))]
 
-            rt_args = ttnn.RuntimeArgs()
+            w_rt = ttnn.RuntimeArgs()
             for rank, (x, y) in enumerate(self.worker_coords):
-                rt_args[x][y] = pad32([*common_rt, rank, *tail_rt])
-            ex, ey = self.ec_coord
-            rt_args[ex][ey] = pad32([*common_rt, self.num_workers, *tail_rt])
+                w_rt[x][y] = pad32([*common_rt, rank, *tail_rt])
 
-            reader_desc = ttnn.KernelDescriptor(
-                kernel_source=self.reader_src,
+            ec_rt = ttnn.RuntimeArgs()
+            for idx, (ex, ey) in enumerate(self.ec_coords):
+                ec_rt[ex][ey] = pad32([*common_rt, self.num_workers + idx, *tail_rt])
+
+            w_reader = ttnn.KernelDescriptor(
+                kernel_source=self.w_reader_src,
                 source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.all_cores,
+                core_ranges=self.worker_cores,
                 compile_time_args=ct,
-                runtime_args=rt_args,
+                runtime_args=w_rt,
                 config=ttnn.ReaderConfigDescriptor(),
             )
-            writer_desc = ttnn.KernelDescriptor(
-                kernel_source=self.writer_src,
+            w_writer = ttnn.KernelDescriptor(
+                kernel_source=self.w_writer_src,
                 source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.all_cores,
+                core_ranges=self.worker_cores,
                 compile_time_args=ct,
-                runtime_args=rt_args,
+                runtime_args=w_rt,
+                config=ttnn.WriterConfigDescriptor(),
+            )
+            ec_reader = ttnn.KernelDescriptor(
+                kernel_source=self.ec_reader_src,
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=self.ec_core,
+                compile_time_args=ct,
+                runtime_args=ec_rt,
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            ec_writer = ttnn.KernelDescriptor(
+                kernel_source=self.ec_writer_src,
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=self.ec_core,
+                compile_time_args=ct,
+                runtime_args=ec_rt,
                 config=ttnn.WriterConfigDescriptor(),
             )
 
-            desc = ttnn.ProgramDescriptor(kernels=[writer_desc, reader_desc, self.compute_desc], cbs=self.cbs)
+            desc = ttnn.ProgramDescriptor(
+                kernels=[w_writer, w_reader, ec_writer, ec_reader, self.compute_desc],
+                cbs=self.cbs,
+            )
             if timed:
                 ttnn.synchronize_device(self.device)
                 t0 = perf_counter_ns()
@@ -419,8 +462,8 @@ class AV1Encoder:
 
     def close(self) -> None:
         for name in (
-            "code", "records", "ref_buf", "recon_buf", "unfilt",
-            "cand1", "cand2", "rc_state", "output", "completion",
+            "tile_stage", "code", "records", "ref_buf", "recon_buf",
+            "unfilt", "rc_state", "output", "completion",
         ):
             tensor = getattr(self, name, None)
             if tensor is not None:

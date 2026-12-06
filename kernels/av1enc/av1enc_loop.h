@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 /* Freestanding AV1 Spec v1.0.0 Section 7.14 normative in-loop deblocking filter
- * (BLOCK_16X16, TX_8X8 luma filter8 + chroma filter6, sharpness=0, delta=0)
+ * (BLOCK_16X16, TX_8X8 luma filter8, TX_16X16 skipped inter filter14, chroma filter6)
  * and 64-bit integer debt rate control (idempotent per frame_tag). */
 
 #ifndef AV1ENC_NO_LF_FILTERS
@@ -38,9 +38,12 @@ static __attribute__((noinline, unused)) void av1enc_lf_narrow4(
 static __attribute__((noinline, unused)) void av1enc_lf_filter8_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh)
 {
-    int p1 = q[-2 * step], p0 = q[-step], q0 = q[0], q1 = q[step];
+    int p0 = q[-step], q0 = q[0];
+    int d0 = av1enc_lf_abs(p0 - q0);
+    if (2 * d0 > blimit) return;
+    int p1 = q[-2 * step], q1 = q[step];
     if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
-        2 * av1enc_lf_abs(p0 - q0) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) {
+        2 * d0 + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) {
         return;
     }
     int p3 = q[-4 * step], p2 = q[-3 * step], q2 = q[2 * step], q3 = q[3 * step];
@@ -61,14 +64,16 @@ static __attribute__((noinline, unused)) void av1enc_lf_filter8_1d(
     av1enc_lf_narrow4(q, step, p1, p0, q0, q1, thresh);
 }
 
-/* AV1 Section 7.14 Luma TX_16X16 14-sample deblock filter (filterSize=14: flat14, flat8, or narrow4).
- * Used at 16px luma block boundaries where both sides are skipped inter BLOCK_16X16 (tx_size=TX_16X16). */
+/* AV1 Section 7.14 Luma TX_16X16 14-sample deblock filter (filterSize=14: flat14, flat8, or narrow4). */
 static __attribute__((noinline, unused)) void av1enc_lf_filter14_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh)
 {
-    int p1 = q[-2 * step], p0 = q[-step], q0 = q[0], q1 = q[step];
+    int p0 = q[-step], q0 = q[0];
+    int d0 = av1enc_lf_abs(p0 - q0);
+    if (2 * d0 > blimit) return;
+    int p1 = q[-2 * step], q1 = q[step];
     if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
-        2 * av1enc_lf_abs(p0 - q0) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) {
+        2 * d0 + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) {
         return;
     }
     int p3 = q[-4 * step], p2 = q[-3 * step], q2 = q[2 * step], q3 = q[3 * step];
@@ -109,9 +114,12 @@ static __attribute__((noinline, unused)) void av1enc_lf_filter14_1d(
 static __attribute__((noinline, unused)) void av1enc_lf_filter6_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh)
 {
-    int p1 = q[-2 * step], p0 = q[-step], q0 = q[0], q1 = q[step];
+    int p0 = q[-step], q0 = q[0];
+    int d0 = av1enc_lf_abs(p0 - q0);
+    if (2 * d0 > blimit) return;
+    int p1 = q[-2 * step], q1 = q[step];
     if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
-        2 * av1enc_lf_abs(p0 - q0) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) {
+        2 * d0 + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) {
         return;
     }
     int p2 = q[-3 * step], q2 = q[2 * step];
@@ -130,18 +138,11 @@ static __attribute__((noinline, unused)) void av1enc_lf_filter6_1d(
 }
 #endif /* AV1ENC_NO_LF_FILTERS */
 
-/* Candidate loop filter levels for base_q_idx: {0, L, min(63, L+4)} with L = min(63, q/4). */
-static inline unsigned av1enc_lf_candidates(unsigned base_q_idx, unsigned out[3])
+/* Deterministic A5-fast loop filter level: L = min(63, base_q_idx >> 2) (0.00% BD-rate delta, 1-pass). */
+static inline unsigned av1enc_lf_det_level(unsigned base_q_idx)
 {
     unsigned L = base_q_idx >> 2;
-    if (L > 63u) L = 63u;
-    unsigned L2 = L + 4u;
-    if (L2 > 63u) L2 = 63u;
-    out[0] = 0u;
-    unsigned n = 1u;
-    if (L != 0u) out[n++] = L;
-    if (L2 != out[n - 1u]) out[n++] = L2;
-    return n;
+    return L > 63u ? 63u : L;
 }
 
 /* 64-bit integer debt rate control state (64 B aligned for wide DRAM DMA). */

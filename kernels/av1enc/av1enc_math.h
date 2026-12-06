@@ -7,7 +7,7 @@
  * 8x8 DCT/IDCT, and SFPMUL24-matched quant/dequant + integer RDO helpers. */
 
 enum { AV1ENC_DC = 0, AV1ENC_V = 1, AV1ENC_H = 2 };
-enum { AV1ENC_INTER_GLOBAL = 0, AV1ENC_INTER_NEAREST = 1, AV1ENC_INTER_NEW = 2 };
+enum { AV1ENC_INTER_GLOBAL = 0, AV1ENC_INTER_NEAREST = 1, AV1ENC_INTER_NEW = 2, AV1ENC_INTER_NEAR = 3 };
 
 static inline int32_t av1enc_clip16(int32_t v) {
     return v < -32768 ? -32768 : v > 32767 ? 32767 : v;
@@ -130,13 +130,13 @@ static __attribute__((noinline, unused)) void av1enc_mc_luma_16x16_win(
         for (int r = 0; r < 16; ++r) {
             const uint8_t *rp = base + r * 104;
             uint8_t *dp = dst + r * 16;
-            int tap0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
+            int qa0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
             for (int c = 0; c < 16; ++c) {
                 int a5 = rp[c + 3];
-                int s = t1 * tap0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
+                int s = t1 * qa0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
                 int h = (s + 4) >> 3;
                 dp[c] = av1enc_clip8((h + 8) >> 4);
-                tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -147,14 +147,14 @@ static __attribute__((noinline, unused)) void av1enc_mc_luma_16x16_win(
         for (int c = 0; c < 16; ++c) {
             const uint8_t *rp = base + c;
             uint8_t *dp = dst + c;
-            int tap0 = rp[-208], a1 = rp[-104], a2 = rp[0], a3 = rp[104], a4 = rp[208];
+            int qa0 = rp[-208], a1 = rp[-104], a2 = rp[0], a3 = rp[104], a4 = rp[208];
             const uint8_t *np = rp + 312;
             for (int r = 0; r < 16; ++r) {
                 int a5 = *np; np += 104;
-                int s = t1 * tap0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
+                int s = t1 * qa0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
                 *dp = av1enc_clip8((s + 64) >> 7);
                 dp += 16;
-                tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -166,25 +166,25 @@ static __attribute__((noinline, unused)) void av1enc_mc_luma_16x16_win(
     for (int r = 0; r < 21; ++r) {
         const uint8_t *rp = base + (r - 2) * 104;
         int16_t *dp = tmp[r];
-        int tap0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
+        int qa0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
         for (int c = 0; c < 16; ++c) {
             int a5 = rp[c + 3];
-            int s = h1 * tap0 + h2 * a1 + h3 * a2 + h4 * a3 + h5 * a4 + h6 * a5;
+            int s = h1 * qa0 + h2 * a1 + h3 * a2 + h4 * a3 + h5 * a4 + h6 * a5;
             dp[c] = (int16_t)((s + 4) >> 3); /* InterRound0 = 3 */
-            tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+            qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
         }
     }
     const int16_t *tv = av1enc_subpel_taps[pr];
     const int v1 = tv[1], v2 = tv[2], v3 = tv[3], v4 = tv[4], v5 = tv[5], v6 = tv[6];
     for (int c = 0; c < 16; ++c) {
         uint8_t *dp = dst + c;
-        int tap0 = tmp[0][c], a1 = tmp[1][c], a2 = tmp[2][c], a3 = tmp[3][c], a4 = tmp[4][c];
+        int qa0 = tmp[0][c], a1 = tmp[1][c], a2 = tmp[2][c], a3 = tmp[3][c], a4 = tmp[4][c];
         for (int r = 0; r < 16; ++r) {
             int a5 = tmp[r + 5][c];
-            int s = v1 * tap0 + v2 * a1 + v3 * a2 + v4 * a3 + v5 * a4 + v6 * a5;
+            int s = v1 * qa0 + v2 * a1 + v3 * a2 + v4 * a3 + v5 * a4 + v6 * a5;
             *dp = av1enc_clip8((s + 1024) >> 11); /* InterRound1 = 11 */
             dp += 16;
-            tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+            qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
         }
     }
 }
@@ -213,13 +213,13 @@ static __attribute__((noinline, unused)) void av1enc_mc_chroma_8x8_win(
         for (int r = 0; r < 8; ++r) {
             const uint8_t *rp = base + r * 56;
             uint8_t *dp = dst + r * 8;
-            int tap0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
+            int qa0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
             for (int c = 0; c < 8; ++c) {
                 int a5 = rp[c + 3];
-                int s = t1 * tap0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
+                int s = t1 * qa0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
                 int h = (s + 4) >> 3;
                 dp[c] = av1enc_clip8((h + 8) >> 4);
-                tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -230,14 +230,14 @@ static __attribute__((noinline, unused)) void av1enc_mc_chroma_8x8_win(
         for (int c = 0; c < 8; ++c) {
             const uint8_t *rp = base + c;
             uint8_t *dp = dst + c;
-            int tap0 = rp[-112], a1 = rp[-56], a2 = rp[0], a3 = rp[56], a4 = rp[112];
+            int qa0 = rp[-112], a1 = rp[-56], a2 = rp[0], a3 = rp[56], a4 = rp[112];
             const uint8_t *np = rp + 168;
             for (int r = 0; r < 8; ++r) {
                 int a5 = *np; np += 56;
-                int s = t1 * tap0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
+                int s = t1 * qa0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
                 *dp = av1enc_clip8((s + 64) >> 7);
                 dp += 8;
-                tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -249,164 +249,193 @@ static __attribute__((noinline, unused)) void av1enc_mc_chroma_8x8_win(
     for (int r = 0; r < 13; ++r) {
         const uint8_t *rp = base + (r - 2) * 56;
         int16_t *dp = tmp[r];
-        int tap0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
+        int qa0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
         for (int c = 0; c < 8; ++c) {
             int a5 = rp[c + 3];
-            int s = h1 * tap0 + h2 * a1 + h3 * a2 + h4 * a3 + h5 * a4 + h6 * a5;
+            int s = h1 * qa0 + h2 * a1 + h3 * a2 + h4 * a3 + h5 * a4 + h6 * a5;
             dp[c] = (int16_t)((s + 4) >> 3); /* InterRound0 = 3 */
-            tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+            qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
         }
     }
     const int16_t *tv = av1enc_subpel_taps[pr];
     const int v1 = tv[1], v2 = tv[2], v3 = tv[3], v4 = tv[4], v5 = tv[5], v6 = tv[6];
     for (int c = 0; c < 8; ++c) {
         uint8_t *dp = dst + c;
-        int tap0 = tmp[0][c], a1 = tmp[1][c], a2 = tmp[2][c], a3 = tmp[3][c], a4 = tmp[4][c];
+        int qa0 = tmp[0][c], a1 = tmp[1][c], a2 = tmp[2][c], a3 = tmp[3][c], a4 = tmp[4][c];
         for (int r = 0; r < 8; ++r) {
             int a5 = tmp[r + 5][c];
-            int s = v1 * tap0 + v2 * a1 + v3 * a2 + v4 * a3 + v5 * a4 + v6 * a5;
+            int s = v1 * qa0 + v2 * a1 + v3 * a2 + v4 * a3 + v5 * a4 + v6 * a5;
             *dp = av1enc_clip8((s + 1024) >> 11); /* InterRound1 = 11 */
             dp += 8;
-            tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+            qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
         }
     }
 }
 
-static inline uint32_t av1enc_sad_int_16x16_win(
+static inline uint32_t av1enc_u8_adiff(uint32_t a, uint32_t b) {
+    int32_t d = (int32_t)a - (int32_t)b;
+    int32_t m = d >> 31;
+    return (uint32_t)((d ^ m) - m);
+}
+
+static __attribute__((noinline, unused)) uint32_t av1enc_sad_int_16x16_win(
     const uint8_t src_y16[256], const uint8_t ref_y[104 * 104],
-    unsigned lx0, unsigned ly0, int dy, int dx, uint32_t max_sad)
+    unsigned lx0, unsigned ly0, int dy, int dx, uint32_t max_sad, unsigned rstep)
 {
     uint32_t sad = 0u;
     const uint8_t *sp = src_y16;
     const uint8_t *rp = &ref_y[(unsigned)((int)ly0 + 19 + dy) * 104u + (unsigned)((int)lx0 + 19 + dx)];
-    for (int r = 0; r < 16; ++r) {
-        for (int c = 0; c < 16; c += 4) {
-            int d0 = (int)sp[c + 0] - (int)rp[c + 0];
-            int d1 = (int)sp[c + 1] - (int)rp[c + 1];
-            int d2 = (int)sp[c + 2] - (int)rp[c + 2];
-            int d3 = (int)sp[c + 3] - (int)rp[c + 3];
-            sad += (uint32_t)(d0 < 0 ? -d0 : d0) + (uint32_t)(d1 < 0 ? -d1 : d1)
-                 + (uint32_t)(d2 < 0 ? -d2 : d2) + (uint32_t)(d3 < 0 ? -d3 : d3);
+    const unsigned s_inc = 16u * rstep;
+    const unsigned r_inc = 104u * rstep;
+    const uint32_t lim = (rstep == 2u) ? (max_sad >> 1) : max_sad;
+    for (unsigned r = 0u; r < 16u; r += rstep) {
+        for (unsigned c = 0u; c < 16u; c += 4u) {
+            sad += av1enc_u8_adiff(sp[c + 0u], rp[c + 0u])
+                 + av1enc_u8_adiff(sp[c + 1u], rp[c + 1u])
+                 + av1enc_u8_adiff(sp[c + 2u], rp[c + 2u])
+                 + av1enc_u8_adiff(sp[c + 3u], rp[c + 3u]);
         }
-        if (sad > max_sad) return sad;
-        sp += 16;
-        rp += 104;
+        if (sad > lim) return (rstep == 2u) ? (sad << 1) : sad;
+        sp += s_inc; rp += r_inc;
     }
-    return sad;
+    return (rstep == 2u) ? (sad << 1) : sad;
 }
 
-/* 6-tap 1-load/px rotating-ring horizontal filter (AV1 regular taps 0 and 7 are always 0). */
-static __attribute__((noinline, unused)) void av1enc_fill_hstrip_16(
-    const uint8_t ref_y[104 * 104], unsigned lx0, unsigned ly0,
-    int ic, int pc, int base_ir, int nrows, int16_t hstrip[23][16])
+static __attribute__((noinline, unused)) uint32_t av1enc_sad_bilin_16x16_win(
+    const uint8_t src_y16[256], const uint8_t ref_y[104 * 104],
+    unsigned lx0, unsigned ly0, int tr, int tc, uint32_t max_sad)
 {
-    const uint8_t *rp = &ref_y[(unsigned)((int)ly0 + 19 + base_ir) * 104u + (unsigned)((int)lx0 + 19 + ic)];
-    if (pc == 8) {
-        for (int r = 0; r < nrows; ++r) {
-            int16_t *dp = hstrip[r];
-            int tap0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
-            for (int c = 0; c < 16; ++c) {
-                int a5 = rp[c + 3];
-                int s = 2 * (tap0 + a5) - 14 * (a1 + a4) + 76 * (a2 + a3);
-                dp[c] = (int16_t)((s + 4) >> 3);
-                tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
-            }
-            rp += 104;
-        }
-        return;
+    int ir = tr >> 3, ic = tc >> 3;
+    int fr = tr & 7, fc = tc & 7;
+    if (fr == 0 && fc == 0) {
+        return av1enc_sad_int_16x16_win(src_y16, ref_y, lx0, ly0, ir, ic, max_sad, 2u);
     }
-    const int16_t *th = av1enc_subpel_taps[pc];
-    const int t1 = th[1], t2 = th[2], t3 = th[3], t4 = th[4], t5 = th[5], t6 = th[6];
-    for (int r = 0; r < nrows; ++r) {
-        int16_t *dp = hstrip[r];
-        int tap0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
-        for (int c = 0; c < 16; ++c) {
-            int a5 = rp[c + 3];
-            int s = t1 * tap0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
-            dp[c] = (int16_t)((s + 4) >> 3); /* InterRound0 = 3 */
-            tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
-        }
-        rp += 104;
-    }
-}
-
-/* 6-tap 1-load/px column-major rotating-ring vertical SAD with strict early-out. */
-static __attribute__((noinline, unused)) uint32_t av1enc_sad_subpel_16x16(
-    const uint8_t src_y16[256], const uint8_t *ref_u8, const int16_t *hstrip,
-    int pr, int pc, uint32_t max_sad)
-{
+    const uint8_t *rp = &ref_y[(unsigned)((int)ly0 + 19 + ir) * 104u + (unsigned)((int)lx0 + 19 + ic)];
+    const uint8_t *sp = src_y16;
+    const uint32_t lim = max_sad >> 1;
     uint32_t sad = 0u;
-    if (pc == 0) {
-        if (pr == 0) {
-            for (int r = 0; r < 16; ++r) {
-                const uint8_t *sp = src_y16 + r * 16;
-                const uint8_t *rp = ref_u8 + r * 104;
-                for (int c = 0; c < 16; ++c) {
-                    int d = (int)sp[c] - (int)rp[c];
-                    sad += (uint32_t)(d < 0 ? -d : d);
-                }
-                if (sad > max_sad) return sad;
+
+    if (fr == 0 && fc == 4) {
+        for (unsigned r = 0u; r < 16u; r += 2u) {
+            for (unsigned c = 0u; c < 16u; c += 4u) {
+                uint32_t r0 = rp[c], r1 = rp[c + 1u], r2 = rp[c + 2u], r3 = rp[c + 3u], r4 = rp[c + 4u];
+                sad += av1enc_u8_adiff(sp[c + 0u], (r0 + r1 + 1u) >> 1)
+                     + av1enc_u8_adiff(sp[c + 1u], (r1 + r2 + 1u) >> 1)
+                     + av1enc_u8_adiff(sp[c + 2u], (r2 + r3 + 1u) >> 1)
+                     + av1enc_u8_adiff(sp[c + 3u], (r3 + r4 + 1u) >> 1);
             }
-            return sad;
+            if (sad > lim) return sad << 1;
+            sp += 32u; rp += 208u;
         }
-        const int16_t *tv = av1enc_subpel_taps[pr];
-        const int t1 = tv[1], t2 = tv[2], t3 = tv[3], t4 = tv[4], t5 = tv[5], t6 = tv[6];
-        for (int c = 0; c < 16; ++c) {
-            const uint8_t *sp = src_y16 + c;
-            const uint8_t *rp = ref_u8 + c;
-            int tap0 = rp[-208], a1 = rp[-104], a2 = rp[0], a3 = rp[104], a4 = rp[208];
-            const uint8_t *np = rp + 312;
-            for (int r = 0; r < 16; ++r) {
-                int a5 = *np; np += 104;
-                int s = (pr == 8) ? (2 * (tap0 + a5) - 14 * (a1 + a4) + 76 * (a2 + a3))
-                                  : (t1 * tap0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5);
-                int p = (s + 64) >> 7;
-                if (p < 0) p = 0; else if (p > 255) p = 255;
-                int d = (int)*sp - p; sp += 16;
-                sad += (uint32_t)(d < 0 ? -d : d);
-                tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+        return sad << 1;
+    }
+    if (fr == 4 && fc == 0) {
+        for (unsigned r = 0u; r < 16u; r += 2u) {
+            const uint8_t *rn = rp + 104u;
+            for (unsigned c = 0u; c < 16u; c += 4u) {
+                sad += av1enc_u8_adiff(sp[c + 0u], ((uint32_t)rp[c + 0u] + rn[c + 0u] + 1u) >> 1)
+                     + av1enc_u8_adiff(sp[c + 1u], ((uint32_t)rp[c + 1u] + rn[c + 1u] + 1u) >> 1)
+                     + av1enc_u8_adiff(sp[c + 2u], ((uint32_t)rp[c + 2u] + rn[c + 2u] + 1u) >> 1)
+                     + av1enc_u8_adiff(sp[c + 3u], ((uint32_t)rp[c + 3u] + rn[c + 3u] + 1u) >> 1);
             }
-            if (sad > max_sad) return sad;
+            if (sad > lim) return sad << 1;
+            sp += 32u; rp += 208u;
         }
-        return sad;
+        return sad << 1;
     }
-    if (pr == 0) {
-        for (int r = 0; r < 16; ++r) {
-            const uint8_t *sp = src_y16 + r * 16;
-            const int16_t *hp = hstrip + r * 16;
-            for (int c = 0; c < 16; ++c) {
-                int p = (hp[c] + 8) >> 4;
-                if (p < 0) p = 0; else if (p > 255) p = 255;
-                int d = (int)sp[c] - p;
-                sad += (uint32_t)(d < 0 ? -d : d);
+    if (fr == 4 && fc == 4) {
+        for (unsigned r = 0u; r < 16u; r += 2u) {
+            const uint8_t *rn = rp + 104u;
+            for (unsigned c = 0u; c < 16u; c += 4u) {
+                uint32_t qa0 = rp[c], a1 = rp[c + 1u], a2 = rp[c + 2u], a3 = rp[c + 3u], a4 = rp[c + 4u];
+                uint32_t b0 = rn[c], b1 = rn[c + 1u], b2 = rn[c + 2u], b3 = rn[c + 3u], b4 = rn[c + 4u];
+                sad += av1enc_u8_adiff(sp[c + 0u], (qa0 + a1 + b0 + b1 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 1u], (a1 + a2 + b1 + b2 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 2u], (a2 + a3 + b2 + b3 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 3u], (a3 + a4 + b3 + b4 + 2u) >> 2);
             }
-            if (sad > max_sad) return sad;
+            if (sad > lim) return sad << 1;
+            sp += 32u; rp += 208u;
         }
-        return sad;
+        return sad << 1;
     }
-    const int16_t *tv = av1enc_subpel_taps[pr];
-    const int v1 = tv[1], v2 = tv[2], v3 = tv[3], v4 = tv[4], v5 = tv[5], v6 = tv[6];
-    for (int c = 0; c < 16; ++c) {
-        const uint8_t *sp = src_y16 + c;
-        const int16_t *hp = hstrip + c;
-        int tap0 = hp[-32], a1 = hp[-16], a2 = hp[0], a3 = hp[16], a4 = hp[32];
-        const int16_t *np = hp + 48;
-        for (int r = 0; r < 16; ++r) {
-            int a5 = *np; np += 16;
-            int s = (pr == 8) ? (2 * (tap0 + a5) - 14 * (a1 + a4) + 76 * (a2 + a3))
-                              : (v1 * tap0 + v2 * a1 + v3 * a2 + v4 * a3 + v5 * a4 + v6 * a5);
-            int p = (s + 1024) >> 11;
-            if (p < 0) p = 0; else if (p > 255) p = 255;
-            int d = (int)*sp - p; sp += 16;
-            sad += (uint32_t)(d < 0 ? -d : d);
-            tap0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+    if (fr == 0 && fc == 2) {
+        for (unsigned r = 0u; r < 16u; r += 2u) {
+            for (unsigned c = 0u; c < 16u; c += 4u) {
+                uint32_t r0 = rp[c], r1 = rp[c + 1u], r2 = rp[c + 2u], r3 = rp[c + 3u], r4 = rp[c + 4u];
+                sad += av1enc_u8_adiff(sp[c + 0u], ((r0 << 1) + r0 + r1 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 1u], ((r1 << 1) + r1 + r2 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 2u], ((r2 << 1) + r2 + r3 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 3u], ((r3 << 1) + r3 + r4 + 2u) >> 2);
+            }
+            if (sad > lim) return sad << 1;
+            sp += 32u; rp += 208u;
         }
-        if (sad > max_sad) return sad;
+        return sad << 1;
     }
-    return sad;
+    if (fr == 0 && fc == 6) {
+        for (unsigned r = 0u; r < 16u; r += 2u) {
+            for (unsigned c = 0u; c < 16u; c += 4u) {
+                uint32_t r0 = rp[c], r1 = rp[c + 1u], r2 = rp[c + 2u], r3 = rp[c + 3u], r4 = rp[c + 4u];
+                sad += av1enc_u8_adiff(sp[c + 0u], (r0 + (r1 << 1) + r1 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 1u], (r1 + (r2 << 1) + r2 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 2u], (r2 + (r3 << 1) + r3 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 3u], (r3 + (r4 << 1) + r4 + 2u) >> 2);
+            }
+            if (sad > lim) return sad << 1;
+            sp += 32u; rp += 208u;
+        }
+        return sad << 1;
+    }
+    if (fc == 0 && fr == 2) {
+        for (unsigned r = 0u; r < 16u; r += 2u) {
+            const uint8_t *rn = rp + 104u;
+            for (unsigned c = 0u; c < 16u; c += 4u) {
+                uint32_t qa0 = rp[c], a1 = rp[c + 1u], a2 = rp[c + 2u], a3 = rp[c + 3u];
+                sad += av1enc_u8_adiff(sp[c + 0u], ((qa0 << 1) + qa0 + rn[c + 0u] + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 1u], ((a1 << 1) + a1 + rn[c + 1u] + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 2u], ((a2 << 1) + a2 + rn[c + 2u] + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 3u], ((a3 << 1) + a3 + rn[c + 3u] + 2u) >> 2);
+            }
+            if (sad > lim) return sad << 1;
+            sp += 32u; rp += 208u;
+        }
+        return sad << 1;
+    }
+    if (fc == 0 && fr == 6) {
+        for (unsigned r = 0u; r < 16u; r += 2u) {
+            const uint8_t *rn = rp + 104u;
+            for (unsigned c = 0u; c < 16u; c += 4u) {
+                uint32_t b0 = rn[c], b1 = rn[c + 1u], b2 = rn[c + 2u], b3 = rn[c + 3u];
+                sad += av1enc_u8_adiff(sp[c + 0u], ((uint32_t)rp[c + 0u] + (b0 << 1) + b0 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 1u], ((uint32_t)rp[c + 1u] + (b1 << 1) + b1 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 2u], ((uint32_t)rp[c + 2u] + (b2 << 1) + b2 + 2u) >> 2)
+                     + av1enc_u8_adiff(sp[c + 3u], ((uint32_t)rp[c + 3u] + (b3 << 1) + b3 + 2u) >> 2);
+            }
+            if (sad > lim) return sad << 1;
+            sp += 32u; rp += 208u;
+        }
+        return sad << 1;
+    }
+    uint32_t wy0 = (uint32_t)(8 - fr), wy1 = (uint32_t)fr;
+    uint32_t wx0 = (uint32_t)(8 - fc), wx1 = (uint32_t)fc;
+    uint32_t w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
+    for (unsigned r = 0u; r < 16u; r += 2u) {
+        const uint8_t *rn = rp + 104u;
+        for (unsigned c = 0u; c < 16u; c += 4u) {
+            uint32_t qa0 = rp[c], a1 = rp[c + 1u], a2 = rp[c + 2u], a3 = rp[c + 3u], a4 = rp[c + 4u];
+            uint32_t b0 = rn[c], b1 = rn[c + 1u], b2 = rn[c + 2u], b3 = rn[c + 3u], b4 = rn[c + 4u];
+            sad += av1enc_u8_adiff(sp[c + 0u], (w00 * qa0 + w01 * a1 + w10 * b0 + w11 * b1 + 32u) >> 6)
+                 + av1enc_u8_adiff(sp[c + 1u], (w00 * a1 + w01 * a2 + w10 * b1 + w11 * b2 + 32u) >> 6)
+                 + av1enc_u8_adiff(sp[c + 2u], (w00 * a2 + w01 * a3 + w10 * b2 + w11 * b3 + 32u) >> 6)
+                 + av1enc_u8_adiff(sp[c + 3u], (w00 * a3 + w01 * a4 + w10 * b3 + w11 * b4 + 32u) >> 6);
+        }
+        if (sad > lim) return sad << 1;
+        sp += 32u; rp += 208u;
+    }
+    return sad << 1;
 }
 
-/* Integer axial diamond [-16,+16] + half(8-nbr)/quarter(4-nbr)/eighth(4-nbr) subpel on 104x104 window. */
 static inline void av1enc_search_mv_win(
     const uint8_t src_y16[256], const uint8_t ref_y[104 * 104],
     unsigned lx0, unsigned ly0, int32_t pred_y_q3, int32_t pred_x_q3,
@@ -431,7 +460,7 @@ static inline void av1enc_search_mv_win(
         visited[r + 16] |= bit;
         uint32_t pen = mv_weight * av1enc_est_mv_diff_bits(r * 8 - pred_y_q3, c * 8 - pred_x_q3, allow_hp);
         uint32_t lim = (best_cost > pen) ? (best_cost - pen) : 0u;
-        uint32_t cost = av1enc_sad_int_16x16_win(src_y16, ref_y, lx0, ly0, r, c, lim) + pen;
+        uint32_t cost = av1enc_sad_int_16x16_win(src_y16, ref_y, lx0, ly0, r, c, lim, 1u) + pen;
         int dr = r * 8 - pred_y_q3, dc = c * 8 - pred_x_q3;
         int len = (dr < 0 ? -dr : dr) + (dc < 0 ? -dc : dc);
         if (cost < best_cost || (cost == best_cost && len < best_len)) {
@@ -440,7 +469,7 @@ static inline void av1enc_search_mv_win(
     }
 
     static const int8_t dirs[4][2] = { {-1, 0}, {1, 0}, {0, -1}, {0, 1} };
-    for (;;) {
+    for (int it = 0; it < 6; ++it) {
         int nr = best_r, nc = best_c;
         uint32_t ncost = best_cost;
         int nlen = best_len;
@@ -452,7 +481,7 @@ static inline void av1enc_search_mv_win(
             visited[tr + 16] |= bit;
             uint32_t pen = mv_weight * av1enc_est_mv_diff_bits(tr * 8 - pred_y_q3, tc * 8 - pred_x_q3, allow_hp);
             if (pen > ncost) continue;
-            uint32_t cost = av1enc_sad_int_16x16_win(src_y16, ref_y, lx0, ly0, tr, tc, ncost - pen) + pen;
+            uint32_t cost = av1enc_sad_int_16x16_win(src_y16, ref_y, lx0, ly0, tr, tc, ncost - pen, 1u) + pen;
             int dr = tr * 8 - pred_y_q3, dc = tc * 8 - pred_x_q3;
             int len = (dr < 0 ? -dr : dr) + (dc < 0 ? -dc : dc);
             if (cost < ncost || (cost == ncost && len < nlen)) {
@@ -469,11 +498,15 @@ static inline void av1enc_search_mv_win(
         return;
     }
 
+    /* Re-score integer winner on matched 8 even rows before subpel refinement. */
+    {
+        uint32_t pen0 = mv_weight * av1enc_est_mv_diff_bits(br - pred_y_q3, bc - pred_x_q3, allow_hp);
+        best_cost = av1enc_sad_int_16x16_win(src_y16, ref_y, lx0, ly0, best_r, best_c, ~0u, 2u) + pen0;
+    }
+
     static const int8_t ord[3] = { 0, -1, 1 };
     const int steps[3] = { 4, 2, 1 };
     int nsteps = allow_hp ? 3 : 2;
-    int16_t hstrip[23][16];
-
     for (int si = 0; si < nsteps; ++si) {
         int st = steps[si];
         int nr = br, nc = bc;
@@ -483,9 +516,6 @@ static inline void av1enc_search_mv_win(
             int dc = ord[dci];
             int tc = bc + dc * st;
             if (tc < -128 || tc > 128) continue;
-            int trs[3], ntrs = 0;
-            uint32_t pens[3];
-            int min_ir = 999, max_ir = -999, any_v = 0;
             for (int dri = 0; dri < 3; ++dri) {
                 int dr = ord[dri];
                 if ((dr == 0 && dc == 0) || (st <= 2 && dr != 0 && dc != 0)) continue;
@@ -493,31 +523,9 @@ static inline void av1enc_search_mv_win(
                 if (tr < -128 || tr > 128) continue;
                 uint32_t pen = mv_weight * av1enc_est_mv_diff_bits(tr - pred_y_q3, tc - pred_x_q3, allow_hp);
                 if (pen > ncost) continue;
-                trs[ntrs] = tr;
-                pens[ntrs++] = pen;
-                int ir = tr >> 3;
-                if (ir < min_ir) min_ir = ir;
-                if (ir > max_ir) max_ir = ir;
-                if (tr & 7) any_v = 1;
-            }
-            if (ntrs == 0) continue;
-            int ic = tc >> 3, pc = (tc & 7) << 1;
-            int pad_lo = any_v ? 2 : 0, pad_hi = any_v ? 3 : 0;
-            int base_ir = min_ir - pad_lo;
-            if (pc != 0) {
-                int nrows = (max_ir - min_ir) + 16 + pad_lo + pad_hi;
-                av1enc_fill_hstrip_16(ref_y, lx0, ly0, ic, pc, base_ir, nrows, hstrip);
-            }
-            for (int ti = 0; ti < ntrs; ++ti) {
-                uint32_t pen = pens[ti];
-                if (pen > ncost) continue;
-                int tr = trs[ti];
-                int ir = tr >> 3, pr = (tr & 7) << 1;
-                const uint8_t *ref_p = &ref_y[(unsigned)((int)ly0 + 19 + ir) * 104u + (unsigned)((int)lx0 + 19 + ic)];
-                const int16_t *hp = &hstrip[ir - base_ir][0];
-                uint32_t cost = av1enc_sad_subpel_16x16(src_y16, ref_p, hp, pr, pc, ncost - pen) + pen;
-                int dr = tr - pred_y_q3, dcc = tc - pred_x_q3;
-                int len = (dr < 0 ? -dr : dr) + (dcc < 0 ? -dcc : dcc);
+                uint32_t cost = av1enc_sad_bilin_16x16_win(src_y16, ref_y, lx0, ly0, tr, tc, ncost - pen) + pen;
+                int ddr = tr - pred_y_q3, ddc = tc - pred_x_q3;
+                int len = (ddr < 0 ? -ddr : ddr) + (ddc < 0 ? -ddc : ddc);
                 if (cost < ncost || (cost == ncost && len < nlen)) {
                     ncost = cost; nlen = len; nr = tr; nc = tc;
                 }
@@ -525,6 +533,7 @@ static inline void av1enc_search_mv_win(
         }
         best_cost = ncost; best_len = nlen; br = nr; bc = nc;
     }
+
     *out_y_q3 = br;
     *out_x_q3 = bc;
 }
@@ -534,13 +543,13 @@ static inline void av1enc_search_mv_win(
 /* 1D 8-point forward DCT (exact transpose/dual of AV1 Section 7.13.2.4 IDCT8). */
 static inline void av1enc_fdct8_1d(const int32_t in[8], int32_t out[8]) {
     /* Stage 1: outer butterflies */
-    int32_t tap0 = in[0] + in[7], a7 = in[0] - in[7];
+    int32_t qa0 = in[0] + in[7], a7 = in[0] - in[7];
     int32_t a1 = in[1] + in[6], a6 = in[1] - in[6];
     int32_t a2 = in[2] + in[5], a5 = in[2] - in[5];
     int32_t a3 = in[3] + in[4], a4 = in[3] - in[4];
 
-    /* Even part (tap0..a3 -> out[0, 2, 4, 6]) */
-    int32_t b0 = tap0 + a3, b3 = tap0 - a3;
+    /* Even part (qa0..a3 -> out[0, 2, 4, 6]) */
+    int32_t b0 = qa0 + a3, b3 = qa0 - a3;
     int32_t b1 = a1 + a2, b2 = a1 - a2;
     out[0] = av1enc_round12((b0 + b1) * 2896);
     out[4] = av1enc_round12((b0 - b1) * 2896);
@@ -646,8 +655,9 @@ static inline void av1enc_block_8x8(const uint8_t src[64], const uint8_t pred[64
 
 static inline uint32_t av1enc_est_bits_8x8(const int16_t levels[64]) {
     unsigned eob = 0;
-    for (unsigned c = 0; c < 64u; ++c)
-        if (levels[av1enc_scan_8x8[c]] != 0) eob = c + 1u;
+    for (int c = 63; c >= 0; --c) {
+        if (levels[av1enc_scan_8x8[c]] != 0) { eob = (unsigned)(c + 1); break; }
+    }
     if (!eob) return 1u;
     uint32_t bits = 6u; /* txb_skip=0 + eob */
     for (unsigned c = 0; c < eob; ++c) {

@@ -28,7 +28,7 @@ typedef struct {
     int16_t mv_y;      /* in 1/8-pel units (0 if intra) */
     int16_t mv_x;      /* in 1/8-pel units (0 if intra) */
     uint8_t is_inter;  /* 0=INTRA, 1=INTER (REF_LAST) */
-    uint8_t mode;      /* INTRA: 0=DC,1=V,2=H; INTER: 0=GLOBAL,1=NEAREST,2=NEW */
+    uint8_t mode;      /* INTRA: 0=DC,1=V,2=H; INTER: 0=GLOBAL,1=NEAREST,2=NEW,3=NEAR */
     uint8_t uv_mode;   /* 0=DC */
     uint8_t skip;      /* 0=coded, 1=skip */
     uint8_t pad[4];
@@ -79,10 +79,12 @@ typedef struct {
     Av1B16Info cur[4][4];       /* already-coded blocks inside current SB */
     uint32_t sby, sbx;
     uint32_t b16_rows, b16_cols;
+    uint32_t b16_r0, b16_r1;
+    uint32_t b16_c0, b16_c1;
 } Av1SbNbrs;
 
 static inline const Av1B16Info *av1enc_get_b16_nbr(const Av1SbNbrs *nb, int32_t r, int32_t c) {
-    if (r < 0 || c < 0 || r >= (int32_t)nb->b16_rows || c >= (int32_t)nb->b16_cols) return 0;
+    if (r < (int32_t)nb->b16_r0 || c < (int32_t)nb->b16_c0 || r >= (int32_t)nb->b16_r1 || c >= (int32_t)nb->b16_c1) return 0;
     int32_t lr = r - (int32_t)(nb->sby * 4u);
     int32_t lc = c - (int32_t)(nb->sbx * 4u);
     if (lr >= 0 && lr < 4 && lc >= 0 && lc < 4) return &nb->cur[lr][lc];
@@ -243,6 +245,9 @@ typedef struct {
     uint32_t mi_rows;
     uint32_t b16_cols;
     uint32_t b16_rows;
+    uint32_t mi_r0, mi_r1, mi_c0, mi_c1;
+    uint32_t b16_r0, b16_r1, b16_c0, b16_c1;
+    uint32_t sb_y0, sb_x0;
     uint32_t is_inter_frame;
     uint32_t allow_hp_mv;
     /* Two above rows of 16x16 blocks (idx 0 = sby*4-2, idx 1 = sby*4-1) + left 2 cols per SB row */
@@ -256,7 +261,7 @@ typedef struct {
     int8_t left_dc[3][16];
 } Av1TileCtx;
 
-static inline void av1enc_copy_u16(uint16_t *dst, const uint16_t *src, uint32_t n) {
+static __attribute__((noinline, optimize("Os"), unused)) void av1enc_copy_u16(uint16_t *dst, const uint16_t *src, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) dst[i] = src[i];
 }
 
@@ -264,13 +269,18 @@ static inline void av1enc_zero_b16(Av1B16Info *b) {
     b->mv_y = 0; b->mv_x = 0; b->is_inter = 0; b->mode = 0; b->uv_mode = 0; b->skip = 0;
 }
 
-static inline void av1enc_tile_init(Av1TileCtx *t, uint32_t width, uint32_t height,
-                                    uint32_t base_q_idx, uint32_t is_inter_frame,
-                                    uint32_t allow_hp_mv) {
+static __attribute__((noinline, optimize("Os"), unused)) void av1enc_tile_init(
+    Av1TileCtx *t, uint32_t width, uint32_t height,
+    uint32_t base_q_idx, uint32_t is_inter_frame, uint32_t allow_hp_mv) {
     t->mi_cols = 2u * ((width + 7u) >> 3);
     t->mi_rows = 2u * ((height + 7u) >> 3);
     t->b16_cols = t->mi_cols >> 2;
     t->b16_rows = t->mi_rows >> 2;
+    t->mi_r0 = 0u; t->mi_r1 = t->mi_rows;
+    t->mi_c0 = 0u; t->mi_c1 = t->mi_cols;
+    t->b16_r0 = 0u; t->b16_r1 = t->b16_rows;
+    t->b16_c0 = 0u; t->b16_c1 = t->b16_cols;
+    t->sb_y0 = 0u; t->sb_x0 = 0u;
     t->is_inter_frame = is_inter_frame;
     t->allow_hp_mv = allow_hp_mv;
     unsigned q = (base_q_idx > 20u) + (base_q_idx > 60u) + (base_q_idx > 120u);
@@ -334,15 +344,12 @@ static inline void av1enc_tile_init(Av1TileCtx *t, uint32_t width, uint32_t heig
 
 static inline unsigned av1enc_base_ctx_8x8(const uint8_t qmag[64], unsigned pos) {
     if (!pos) return 0u;
-    unsigned row = pos >> 3, col = pos & 7u, mag = 0;
-    for (unsigned i = 0; i < 5u; ++i) {
-        unsigned r = row + av1enc_sig_ref_diff[i][0];
-        unsigned c = col + av1enc_sig_ref_diff[i][1];
-        if (r < 8u && c < 8u) {
-            unsigned v = qmag[r * 8u + c];
-            mag += v < 3u ? v : 3u;
-        }
-    }
+    unsigned row = pos >> 3, col = pos & 7u, mag = 0u;
+    if (col + 1u < 8u) { unsigned v = qmag[pos + 1u]; mag += v < 3u ? v : 3u; }
+    if (row + 1u < 8u) { unsigned v = qmag[pos + 8u]; mag += v < 3u ? v : 3u; }
+    if (col + 1u < 8u && row + 1u < 8u) { unsigned v = qmag[pos + 9u]; mag += v < 3u ? v : 3u; }
+    if (col + 2u < 8u) { unsigned v = qmag[pos + 2u]; mag += v < 3u ? v : 3u; }
+    if (row + 2u < 8u) { unsigned v = qmag[pos + 16u]; mag += v < 3u ? v : 3u; }
     unsigned ctx = (mag + 1u) >> 1;
     if (ctx > 4u) ctx = 4u;
     unsigned rr = row < 4u ? row : 4u;
@@ -351,15 +358,10 @@ static inline unsigned av1enc_base_ctx_8x8(const uint8_t qmag[64], unsigned pos)
 }
 
 static inline unsigned av1enc_br_ctx_8x8(const uint8_t qmag[64], unsigned pos) {
-    unsigned row = pos >> 3, col = pos & 7u, mag = 0;
-    for (unsigned i = 0; i < 3u; ++i) {
-        unsigned r = row + av1enc_mag_ref_off[i][0];
-        unsigned c = col + av1enc_mag_ref_off[i][1];
-        if (r < 8u && c < 8u) {
-            unsigned v = qmag[r * 8u + c];
-            mag += v < 15u ? v : 15u;
-        }
-    }
+    unsigned row = pos >> 3, col = pos & 7u, mag = 0u;
+    if (col + 1u < 8u) { unsigned v = qmag[pos + 1u]; mag += v < 15u ? v : 15u; }
+    if (row + 1u < 8u) { unsigned v = qmag[pos + 8u]; mag += v < 15u ? v : 15u; }
+    if (col + 1u < 8u && row + 1u < 8u) { unsigned v = qmag[pos + 9u]; mag += v < 15u ? v : 15u; }
     unsigned ctx = (mag + 1u) >> 1;
     if (ctx > 6u) ctx = 6u;
     if (!pos) return ctx;
@@ -381,20 +383,20 @@ static inline void av1enc_write_mv_comp(Av1TileCtx *t, Av1RangeEnc *e, unsigned 
     uint32_t m = u >> 3;
     unsigned frac = (u >> 1) & 3u;
     unsigned hp = u & 1u;
-    av1_ec_symbol(e, t->cdf.mv_sign[axis], neg, 2u);
+    av1_ec_bool(e, t->cdf.mv_sign[axis], neg);
     if (m < 2u) {
         av1_ec_symbol(e, t->cdf.mv_class[axis], 0u, 11u);
-        av1_ec_symbol(e, t->cdf.mv_class0_bit[axis], m, 2u);
+        av1_ec_bool(e, t->cdf.mv_class0_bit[axis], m);
         av1_ec_symbol(e, t->cdf.mv_class0_fr[axis][m], frac, 4u);
-        if (t->allow_hp_mv) av1_ec_symbol(e, t->cdf.mv_class0_hp[axis], hp, 2u);
+        if (t->allow_hp_mv) av1_ec_bool(e, t->cdf.mv_class0_hp[axis], hp);
     } else {
         unsigned cls = av1enc_log2(m);
         uint32_t d = m - (1u << cls);
         av1_ec_symbol(e, t->cdf.mv_class[axis], cls, 11u);
         for (unsigned i = 0; i < cls; ++i)
-            av1_ec_symbol(e, t->cdf.mv_bit[axis][i], (d >> i) & 1u, 2u);
+            av1_ec_bool(e, t->cdf.mv_bit[axis][i], (d >> i) & 1u);
         av1_ec_symbol(e, t->cdf.mv_fr[axis], frac, 4u);
-        if (t->allow_hp_mv) av1_ec_symbol(e, t->cdf.mv_hp[axis], hp, 2u);
+        if (t->allow_hp_mv) av1_ec_bool(e, t->cdf.mv_hp[axis], hp);
     }
 }
 
@@ -431,17 +433,18 @@ static inline void av1enc_write_txb_8x8(Av1TileCtx *t, Av1RangeEnc *e, unsigned 
     }
 
     unsigned eob = 0;
-    for (unsigned c = 0; c < 64u; ++c)
-        if (levels[av1enc_scan_8x8[c]] != 0) eob = c + 1u;
+    for (int c = 63; c >= 0; --c) {
+        if (levels[av1enc_scan_8x8[c]] != 0) { eob = (unsigned)(c + 1); break; }
+    }
 
     unsigned empty = (eob == 0u);
-    av1_ec_symbol(e, t->cdf.txb_skip[skip_ctx], empty, 2u);
+    av1_ec_bool(e, t->cdf.txb_skip[skip_ctx], empty);
 
     unsigned total = 0;
     int8_t dc_sign_out = 0;
     if (!empty) {
         if (!uv) {
-            if (is_inter) av1_ec_symbol(e, t->cdf.inter_tx_type_set3, 1u, 2u);
+            if (is_inter) av1_ec_bool(e, t->cdf.inter_tx_type_set3, 1u);
             else av1_ec_symbol(e, t->cdf.intra_tx_type_set2[y_mode], 1u, 5u);
         }
         unsigned eob_pt;
@@ -456,12 +459,12 @@ static inline void av1enc_write_txb_8x8(Av1TileCtx *t, Av1RangeEnc *e, unsigned 
         if (eob_pt > 2u) {
             unsigned n = eob_pt - 3u;
             unsigned extra = eob - ((1u << (eob_pt - 2u)) + 1u);
-            av1_ec_symbol(e, t->cdf.eob_extra[uv][n], (extra >> n) & 1u, 2u);
+            av1_ec_bool(e, t->cdf.eob_extra[uv][n], (extra >> n) & 1u);
             if (n > 0u) av1_ec_literal(e, extra & ((1u << n) - 1u), n);
         }
 
-        uint8_t qmag[64];
-        for (unsigned i = 0; i < 64u; ++i) qmag[i] = 0;
+        uint32_t qmag_w[16] = { 0 };
+        uint8_t *qmag = (uint8_t *)qmag_w;
 
         for (unsigned i = eob; i > 0u; --i) {
             unsigned c = i - 1u;
@@ -498,7 +501,7 @@ static inline void av1enc_write_txb_8x8(Av1TileCtx *t, Av1RangeEnc *e, unsigned 
             unsigned sign = v < 0;
             if (c == 0u) {
                 unsigned dctx = dc_sum < 0 ? 1u : dc_sum > 0 ? 2u : 0u;
-                av1_ec_symbol(e, t->cdf.dc_sign[uv][dctx], sign, 2u);
+                av1_ec_bool(e, t->cdf.dc_sign[uv][dctx], sign);
             } else {
                 av1_ec_literal(e, sign, 1u);
             }
@@ -519,7 +522,7 @@ static inline void av1enc_write_b16(Av1TileCtx *t, Av1RangeEnc *e, Av1SbNbrs *nb
                                     const Av1SbRecord *sb, uint32_t br, uint32_t bc) {
     uint32_t gr = sb->sby * 4u + br;
     uint32_t gc = sb->sbx * 4u + bc;
-    if (gr >= t->b16_rows || gc >= t->b16_cols) return;
+    if (gr >= t->b16_r1 || gc >= t->b16_c1) return;
 
     const Av1B16Info *info = &sb->b16[br][bc];
     const Av1B16Info *up = av1enc_get_b16_nbr(nb, (int32_t)gr - 1, (int32_t)gc);
@@ -527,7 +530,7 @@ static inline void av1enc_write_b16(Av1TileCtx *t, Av1RangeEnc *e, Av1SbNbrs *nb
 
     /* 1. skip */
     unsigned skip_ctx = (up ? up->skip : 0u) + (left ? left->skip : 0u);
-    av1_ec_symbol(e, t->cdf.skip[skip_ctx], info->skip, 2u);
+    av1_ec_bool(e, t->cdf.skip[skip_ctx], info->skip);
 
     /* 2. is_inter (INTER_FRAME only) */
     if (t->is_inter_frame) {
@@ -535,48 +538,56 @@ static inline void av1enc_write_b16(Av1TileCtx *t, Av1RangeEnc *e, Av1SbNbrs *nb
         unsigned l_intra = (left && !left->is_inter);
         unsigned ictx = (up && left) ? (u_intra && l_intra ? 3u : (u_intra || l_intra))
                                      : ((u_intra || l_intra) ? 2u : 0u);
-        av1_ec_symbol(e, t->cdf.is_inter[ictx], info->is_inter, 2u);
+        av1_ec_bool(e, t->cdf.is_inter[ictx], info->is_inter);
     }
 
     if (info->is_inter) {
         /* 3a. Single_Ref = REF_LAST (1) */
         unsigned cnt_last = (up && up->is_inter ? 1u : 0u) + (left && left->is_inter ? 1u : 0u);
-        /* counts[REF_LAST] = cnt_last, all other refs = 0 -> dir/fwds/fw1 = compare(cnt_last, 0) = (cnt_last > 0) ? 2 : 1 */
         unsigned rctx = cnt_last > 0u ? 2u : 1u;
-        av1_ec_symbol(e, t->cdf.single_ref[rctx][0], 0u, 2u);
-        av1_ec_symbol(e, t->cdf.single_ref[rctx][2], 0u, 2u);
-        av1_ec_symbol(e, t->cdf.single_ref[rctx][3], 0u, 2u);
+        av1_ec_bool(e, t->cdf.single_ref[rctx][0], 0u);
+        av1_ec_bool(e, t->cdf.single_ref[rctx][2], 0u);
+        av1_ec_bool(e, t->cdf.single_ref[rctx][3], 0u);
 
         /* 3b. MV stack + mode + mv_diff */
         Av1MvStack st;
         av1enc_find_mv_stack(nb, br, bc, &st);
         if (info->mode == AV1ENC_INTER_NEW) {
-            av1_ec_symbol(e, t->cdf.new_mv[st.new_ctx], 0u, 2u);
+            av1_ec_bool(e, t->cdf.new_mv[st.new_ctx], 0u);
             if (st.n > 1u) {
                 unsigned dctx = st.weight[0] < AV1ENC_NEIGHBOR_WEIGHT ? 2u :
                                 (st.weight[1] < AV1ENC_NEIGHBOR_WEIGHT ? 1u : 0u);
-                av1_ec_symbol(e, t->cdf.drl_mode[dctx], 0u, 2u);
+                av1_ec_bool(e, t->cdf.drl_mode[dctx], 0u);
             }
             int32_t dy = (int32_t)info->mv_y - (int32_t)st.mv[0].y;
             int32_t dx = (int32_t)info->mv_x - (int32_t)st.mv[0].x;
             av1enc_write_mv_diff(t, e, dy, dx);
         } else if (info->mode == AV1ENC_INTER_GLOBAL) {
-            av1_ec_symbol(e, t->cdf.new_mv[st.new_ctx], 1u, 2u);
-            av1_ec_symbol(e, t->cdf.zero_mv[st.zero_ctx], 0u, 2u);
+            av1_ec_bool(e, t->cdf.new_mv[st.new_ctx], 1u);
+            av1_ec_bool(e, t->cdf.zero_mv[st.zero_ctx], 0u);
+        } else if (info->mode == AV1ENC_INTER_NEAR) {
+            av1_ec_bool(e, t->cdf.new_mv[st.new_ctx], 1u);
+            av1_ec_bool(e, t->cdf.zero_mv[st.zero_ctx], 1u);
+            av1_ec_bool(e, t->cdf.ref_mv[st.ref_ctx], 1u);
+            if (st.n > 2u) {
+                unsigned dctx = st.weight[1] < AV1ENC_NEIGHBOR_WEIGHT ? 2u :
+                                (st.weight[2] < AV1ENC_NEIGHBOR_WEIGHT ? 1u : 0u);
+                av1_ec_bool(e, t->cdf.drl_mode[dctx], 0u);
+            }
         } else {
             /* AV1ENC_INTER_NEAREST */
-            av1_ec_symbol(e, t->cdf.new_mv[st.new_ctx], 1u, 2u);
-            av1_ec_symbol(e, t->cdf.zero_mv[st.zero_ctx], 1u, 2u);
-            av1_ec_symbol(e, t->cdf.ref_mv[st.ref_ctx], 0u, 2u);
+            av1_ec_bool(e, t->cdf.new_mv[st.new_ctx], 1u);
+            av1_ec_bool(e, t->cdf.zero_mv[st.zero_ctx], 1u);
+            av1_ec_bool(e, t->cdf.ref_mv[st.ref_ctx], 0u);
         }
 
         /* 3c. var_tx for !skip: split 16x16 -> 4x 8x8, do not split 8x8 -> 4x4 */
         if (!info->skip) {
             unsigned a_lt = (up != 0) && !(up->is_inter && up->skip);
             unsigned l_lt = (left != 0) && !(left->is_inter && left->skip);
-            av1_ec_symbol(e, t->cdf.txfm_split[a_lt + l_lt], 1u, 2u); /* depth 0: split 16x16 -> 8x8 */
+            av1_ec_bool(e, t->cdf.txfm_split[a_lt + l_lt], 1u);
             for (unsigned q = 0; q < 4u; ++q)
-                av1_ec_symbol(e, t->cdf.txfm_split[3u], 0u, 2u);     /* depth 1: keep TX_8X8 */
+                av1_ec_bool(e, t->cdf.txfm_split[3u], 0u);
         }
     } else {
         /* 3d. Intra modes */
@@ -631,16 +642,13 @@ static inline void av1enc_write_b16(Av1TileCtx *t, Av1RangeEnc *e, Av1SbNbrs *nb
 static inline void av1enc_write_partition_a2(Av1TileCtx *t, Av1RangeEnc *e, Av1SbNbrs *nb,
                                              const Av1SbRecord *sb,
                                              uint32_t r_mi, uint32_t c_mi, uint32_t size_mi) {
-    if (r_mi >= t->mi_rows || c_mi >= t->mi_cols) return;
+    if (r_mi >= t->mi_r1 || c_mi >= t->mi_c1) return;
     uint32_t half = size_mi >> 1;
-    unsigned has_rows = (r_mi + half < t->mi_rows);
-    unsigned has_cols = (c_mi + half < t->mi_cols);
+    unsigned has_rows = (r_mi + half < t->mi_r1);
+    unsigned has_cols = (c_mi + half < t->mi_c1);
 
-    /* Every coded block in A2 is BLOCK_16X16 (size_mi=4 => Mi_Width_Log2=2):
-     * for size_mi=16 (64x64) and size_mi=8 (32x32), above/left block_size is always BLOCK_16X16 < size_mi!
-     * for size_mi=4 (16x16), above/left block_size is BLOCK_16X16 == size_mi, so top=0, left=0! */
-    unsigned top = (r_mi > 0u) && (size_mi > 4u);
-    unsigned left = (c_mi > 0u) && (size_mi > 4u);
+    unsigned top = (r_mi > t->mi_r0) && (size_mi > 4u);
+    unsigned left = (c_mi > t->mi_c0) && (size_mi > 4u);
     unsigned ctx = 2u * left + top;
     uint16_t *part_cdf = (size_mi == 16u) ? t->cdf.part_w64[ctx]
                        : (size_mi == 8u)  ? t->cdf.part_w32[ctx]
@@ -675,7 +683,7 @@ static inline void av1enc_write_partition_a2(Av1TileCtx *t, Av1RangeEnc *e, Av1S
 }
 
 static inline void av1enc_encode_sb(Av1TileCtx *t, Av1RangeEnc *e, const Av1SbRecord *sb) {
-    if (sb->sbx == 0u) {
+    if (sb->sbx == t->sb_x0) {
         for (uint32_t r = 0; r < 4u; ++r) {
             av1enc_zero_b16(&t->left_b16[r][0]);
             av1enc_zero_b16(&t->left_b16[r][1]);
@@ -692,6 +700,10 @@ static inline void av1enc_encode_sb(Av1TileCtx *t, Av1RangeEnc *e, const Av1SbRe
     nb.sbx = sb->sbx;
     nb.b16_rows = t->b16_rows;
     nb.b16_cols = t->b16_cols;
+    nb.b16_r0 = t->b16_r0;
+    nb.b16_r1 = t->b16_r1;
+    nb.b16_c0 = t->b16_c0;
+    nb.b16_c1 = t->b16_c1;
     for (uint32_t c = 0; c < 4u; ++c) {
         uint32_t gc = sb->sbx * 4u + c;
         if (gc < t->b16_cols) {
@@ -703,7 +715,7 @@ static inline void av1enc_encode_sb(Av1TileCtx *t, Av1RangeEnc *e, const Av1SbRe
         }
     }
     nb.above_left = t->prev_above_left;
-    if (sb->sbx * 4u + 4u < t->b16_cols) nb.above_right = t->above_b16[1][sb->sbx * 4u + 4u];
+    if (sb->sbx * 4u + 4u < t->b16_c1) nb.above_right = t->above_b16[1][sb->sbx * 4u + 4u];
     else av1enc_zero_b16(&nb.above_right);
     for (uint32_t r = 0; r < 4u; ++r) {
         nb.left[r][0] = t->left_b16[r][0];

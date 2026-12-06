@@ -151,13 +151,16 @@ static __attribute__((noinline)) H264Status rbsp_to_dram(ParserWork& w, uint32_t
 }
 
 static void wake_workers(ParserWork& w, unsigned active_count) {
+    mem_fence();
     uint32_t sync_base = reinterpret_cast<uint32_t>(w.sync);
-    uint32_t go_off = sync_base + uint32_t(offsetof(SyncPage, go));
+    uint32_t go_off = uint32_t(offsetof(SyncPage, go));
     for (unsigned wid = 0; wid < MAX_WORKERS; ++wid) {
+        uint64_t s = peer_noc_addr(wid, sync_base);
+        w.worker_sync_noc[wid] = s;
         uint32_t mode = wid < active_count ? 1u : 0u;
-        noc_inline_dw_write(peer_noc_addr(wid, go_off), (w.epoch << 16) | mode);
+        noc_inline_dw_write(s + go_off, (w.epoch << 16) | mode);
     }
-    noc_async_write_barrier();
+    drain_writes();
 }
 
 static inline unsigned emit_luma_raster(unsigned s) {
@@ -177,10 +180,9 @@ static inline void copy_u32_words(void* dst, const void* src, unsigned words) {
 
 static inline void flush_pending_mb(ParserWork& w) {
     if (!w.has_pending) return;
-    noc_async_write_barrier();
-    uint32_t sync_base = reinterpret_cast<uint32_t>(w.sync);
-    uint32_t flag_addr = sync_base + uint32_t(offsetof(SyncPage, row_parsed)) + 4u * w.pending_slot;
-    notify_word(w.pending_wid, flag_addr, (w.epoch << 16) | w.pending_col);
+    drain_writes();
+    uint64_t flag_noc = w.worker_sync_noc[w.pending_wid] + uint32_t(offsetof(SyncPage, row_parsed)) + 4u * w.pending_slot;
+    notify_word_posted(flag_noc, (w.epoch << 16) | w.pending_col);
     w.has_pending = false;
 }
 
@@ -426,6 +428,7 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
             status = h264_decode_slice(&w.slice, bits, &w.picture, w.picture.capacity, &w.lists,
                                        &w.state, emit, &w, &stats);
             flush_pending_mb(w);
+            drain_writes();
             out.ticks.slice_parse += wall_ticks() - start;
             if (status) break;
             expected += stats.macroblocks;

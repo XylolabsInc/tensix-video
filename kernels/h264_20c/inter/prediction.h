@@ -9,29 +9,23 @@ struct Edges {
     bool above, beside, diagonal;
 };
 
-enum : int { Unavailable = -2, PreviousMb = -1 };
+struct MbAvail {
+    bool left, top, tl, tr;
+};
 
-static int owner(const Work& w, const Block& b, int x, int y) {
-    int n = b.plane ? 8 : 16;
-    int width = w.picture.width;
-    x += int(w.address % width) * n;
-    y += int(w.address / width) * n;
-    if (x < 0 || y < 0 || x >= width * n || y >= w.picture.height * n) {
-        return Unavailable;
-    }
-    unsigned addr = unsigned(y / n * width + x / n);
-    if (addr < w.slice.first_mb || addr > w.address) return Unavailable;
-    if (addr != w.address) {
-        if (w.slice.constrained_intra && pic_mb(w, addr)->kind > H264_PCM) {
-            return Unavailable;
-        }
-        return PreviousMb;
-    }
-    if (b.plane || b.size == 16) return Unavailable;
-    unsigned bx = (x % n) / b.size, by = (y % n) / b.size;
-    unsigned scan = b.size == 8 ? 2 * by + bx :
-        8 * (by / 2) + 4 * (bx / 2) + 2 * (by % 2) + bx % 2;
-    return scan < b.scan ? int(scan) : Unavailable;
+static inline MbAvail compute_mb_avail(const Work& w) {
+    unsigned width = w.picture.width, mx = w.mx, my = w.my;
+    unsigned addr = w.address, first = w.slice.first_mb;
+    bool ci = w.slice.constrained_intra != 0;
+    bool left = (mx > 0 && addr > first) &&
+                (!ci || w.mb_rows[my & 1u][mx - 1u].kind <= H264_PCM);
+    bool top = (my > 0 && addr >= first + width) &&
+               (!ci || w.mb_rows[(my - 1u) & 1u][mx].kind <= H264_PCM);
+    bool tl = (mx > 0 && my > 0 && addr > first + width) &&
+              (!ci || w.mb_rows[(my - 1u) & 1u][mx - 1u].kind <= H264_PCM);
+    bool tr = (mx + 1u < width && my > 0 && addr + 1u >= first + width) &&
+              (!ci || w.mb_rows[(my - 1u) & 1u][mx + 1u].kind <= H264_PCM);
+    return {left, top, tl, tr};
 }
 
 struct PlaneView {
@@ -40,30 +34,51 @@ struct PlaneView {
     unsigned stride, row;
 
     PlaneView(Work& w, const Block& block) {
-        row = block.plane ? 8 : 16;
+        row = block.plane ? 8u : 16u;
         stride = w.picture.width * row;
-        unsigned x = (w.address % w.picture.width) * row;
-        mb = w.plane[block.plane] + 4 * stride + x;
+        unsigned x = w.mx * row;
+        mb = w.plane[block.plane] + 4u * stride + x;
         residual = w.residue + plane_offset(block.plane) + block.y * row + block.x;
     }
 };
 
-static Edges gather(const Work& w, const Block& b, const PlaneView& plane) {
+static Edges gather(const MbAvail& av, const Block& b, const PlaneView& plane) {
     int x = int(b.x), y = int(b.y), n = int(b.size), stride = int(plane.stride);
     const auto* src = plane.mb + y * stride + x;
     Edges edge;
-    edge.above = owner(w, b, x, y - 1) != Unavailable;
-    edge.beside = owner(w, b, x - 1, y) != Unavailable;
-    edge.diagonal = owner(w, b, x - 1, y - 1) != Unavailable;
+    edge.above = y > 0 ? true : av.top;
+    edge.beside = x > 0 ? true : av.left;
+    edge.diagonal = (x > 0 && y > 0) ? true :
+                    (x == 0 && y == 0) ? av.tl :
+                    (y == 0) ? av.top : av.left;
     edge.corner = edge.diagonal ? src[-stride - 1] : 128;
-    for (int k = 0; k < n; ++k) {
-        edge.top[k] = edge.above ? src[k - stride] : 128;
-        edge.left[k] = edge.beside ? src[k * stride - 1] : 128;
+    if (edge.above) {
+        const uint8_t* tr = src - stride;
+        for (int k = 0; k < n; ++k) edge.top[k] = tr[k];
+    } else {
+        for (int k = 0; k < n; ++k) edge.top[k] = 128;
+    }
+    if (edge.beside) {
+        const uint8_t* lc = src - 1;
+        for (int k = 0; k < n; ++k) edge.left[k] = lc[k * stride];
+    } else {
+        for (int k = 0; k < n; ++k) edge.left[k] = 128;
     }
     if (!b.plane && n < 16) {
-        bool above_right = owner(w, b, x + n, y - 1) != Unavailable;
-        for (int k = n; k < 2 * n; ++k) {
-            edge.top[k] = above_right ? src[k - stride] : edge.top[n - 1];
+        bool above_right;
+        if (y == 0) {
+            above_right = (x + n < 16) ? av.top : av.tr;
+        } else if (x + n >= 16) {
+            above_right = false;
+        } else {
+            above_right = (n == 8) || (x != 4 || (y & 4) == 0);
+        }
+        if (above_right) {
+            const uint8_t* tr = src - stride;
+            for (int k = n; k < 2 * n; ++k) edge.top[k] = tr[k];
+        } else {
+            int last = edge.top[n - 1];
+            for (int k = n; k < 2 * n; ++k) edge.top[k] = last;
         }
     }
     return edge;
@@ -73,61 +88,63 @@ struct Taps {
     int a, b, c;
 };
 
-static Taps same(int a) { return {a, a, a}; }
-static Taps half(int a, int b) { return {a, b, a}; }
-
-static void put_taps(Tiles& tiles, unsigned vector, unsigned lane, Taps taps) {
-    tiles.at(0, vector, lane) = taps.a;
-    tiles.at(1, vector, lane) = taps.b;
-    tiles.at(2, vector, lane) = taps.c;
-}
-
-static unsigned edge_index(unsigned k, unsigned n) { return k < n ? k : n - 1; }
+static inline Taps same(int a) { return {a, a, a}; }
+static inline Taps half(int a, int b) { return {a, b, a}; }
+static inline unsigned edge_index(unsigned k, unsigned n) { return k < n ? k : n - 1u; }
 
 static void filter_edges(Work& w, Edges* edges, unsigned count) {
-    Tiles tiles(7);
+    Tiles tiles(7u);
+    int32_t* in0 = tiles.input[0];
+    int32_t* in1 = tiles.input[1];
+    int32_t* in2 = tiles.input[2];
     for (unsigned b = 0; b < count; ++b) {
         const auto& e = edges[b];
-        unsigned vector = b / 2, lane = (b % 2) * 16;
-        // A block needs 25 filtered references. Use separate vector/lane
-        // partitions for the 16 top and nine corner/left values.
-        for (unsigned k = 0; k < 16; ++k) {
-            put_taps(tiles, 2 * vector, lane + k,
-                     {k ? e.top[k - 1] : e.diagonal ? e.corner : e.top[0],
-                      e.top[k], e.top[edge_index(k + 1, 16)]});
+        unsigned vector = b >> 1, lane = (b & 1u) << 4;
+        unsigned v0 = tile_vec_off(vector << 1);
+        unsigned v1 = tile_vec_off((vector << 1) + 1u);
+        for (unsigned k = 0; k < 16u; ++k) {
+            unsigned off = v0 + ((lane + k) << 1);
+            in0[off] = k ? e.top[k - 1u] : (e.diagonal ? e.corner : e.top[0]);
+            in1[off] = e.top[k];
+            in2[off] = e.top[edge_index(k + 1u, 16u)];
         }
-        put_taps(tiles, 2 * vector + 1, lane, {e.above ? e.top[0] : e.corner, e.corner,
-                                              e.beside ? e.left[0] : e.corner});
-        for (unsigned k = 0; k < 8; ++k) {
-            put_taps(tiles, 2 * vector + 1, lane + k + 1,
-                     {k ? e.left[k - 1] : e.diagonal ? e.corner : e.left[0],
-                      e.left[k], e.left[edge_index(k + 1, 8)]});
+        unsigned off_c = v1 + (lane << 1);
+        in0[off_c] = e.above ? e.top[0] : e.corner;
+        in1[off_c] = e.corner;
+        in2[off_c] = e.beside ? e.left[0] : e.corner;
+        for (unsigned k = 0; k < 8u; ++k) {
+            unsigned off = v1 + ((lane + k + 1u) << 1);
+            in0[off] = k ? e.left[k - 1u] : (e.diagonal ? e.corner : e.left[0]);
+            in1[off] = e.left[k];
+            in2[off] = e.left[edge_index(k + 1u, 8u)];
         }
     }
-    const auto* out = tiles.run(w, Filter8);
+    const int32_t* out = tiles.run(w, Filter8);
     for (unsigned b = 0; b < count; ++b) {
         auto& e = edges[b];
-        unsigned vector = b / 2, lane = (b % 2) * 16;
-        for (unsigned k = 0; k < 16; ++k) e.top[k] = out[tile_word(2 * vector, lane + k)];
-        e.corner = out[tile_word(2 * vector + 1, lane)];
-        for (unsigned k = 0; k < 8; ++k) e.left[k] = out[tile_word(2 * vector + 1, lane + k + 1)];
+        unsigned vector = b >> 1, lane = (b & 1u) << 4;
+        const int32_t* p0 = out + tile_vec_off(vector << 1) + (lane << 1);
+        const int32_t* p1 = out + tile_vec_off((vector << 1) + 1u) + (lane << 1);
+        for (unsigned k = 0; k < 16u; ++k) e.top[k] = p0[k << 1];
+        e.corner = p1[0];
+        for (unsigned k = 0; k < 8u; ++k) e.left[k] = p1[(k + 1u) << 1];
     }
     Tiles::release();
 }
 
-static int diagonal(const Edges& e, int k) {
+static inline int diagonal(const Edges& e, int k) {
     return k == 0 ? e.corner : k > 0 ? e.top[k - 1] : e.left[-k - 1];
 }
 
-static Taps angular_taps(const Edges& e, unsigned mode, int x, int y, unsigned n) {
+static inline Taps angular_taps(const Edges& e, unsigned mode, int x, int y, unsigned n) {
     switch (mode) {
     case 0:
         return same(e.top[x]);
     case 1:
         return same(e.left[y]);
     case 3: {
-        unsigned i = x + y;
-        return {e.top[i], e.top[i + 1], e.top[edge_index(i + 2, 2 * n)]};
+        unsigned i = unsigned(x + y);
+        return {e.top[i], e.top[i + 1u], e.top[edge_index(i + 2u, 2u * n)]};
     }
     case 4: {
         int i = x - y;
@@ -138,17 +155,18 @@ static Taps angular_taps(const Edges& e, unsigned mode, int x, int y, unsigned n
         bool transpose = mode == 6;
         int z = transpose ? 2 * y - x : 2 * x - y;
         auto ref = [&](int i) { return diagonal(e, transpose ? -i : i); };
-        if (z >= 0 && z % 2 == 0) return half(ref(z / 2), ref(z / 2 + 1));
-        int center = z < 0 ? z + 1 : (z + 1) / 2;
+        if (z >= 0 && (z & 1) == 0) return half(ref(z >> 1), ref((z >> 1) + 1));
+        int center = z < 0 ? z + 1 : ((z + 1) >> 1);
         return {ref(center - 1), ref(center), ref(center + 1)};
     }
     default: {
         bool horizontal = mode == 8;
-        unsigned step = horizontal ? x : y, i = (horizontal ? y : x) + step / 2;
-        unsigned edge_len = horizontal ? n : 2 * n;
+        unsigned step = unsigned(horizontal ? x : y);
+        unsigned i = unsigned(horizontal ? y : x) + (step >> 1);
+        unsigned edge_len = horizontal ? n : 2u * n;
         const int* edge = horizontal ? e.left : e.top;
-        int a = edge[edge_index(i, edge_len)], b = edge[edge_index(i + 1, edge_len)];
-        return step & 1 ? Taps{a, b, edge[edge_index(i + 2, edge_len)]} : half(a, b);
+        int a = edge[edge_index(i, edge_len)], b = edge[edge_index(i + 1u, edge_len)];
+        return (step & 1u) ? Taps{a, b, edge[edge_index(i + 2u, edge_len)]} : half(a, b);
     }
     }
 }
@@ -156,141 +174,171 @@ static Taps angular_taps(const Edges& e, unsigned mode, int x, int y, unsigned n
 static void inverse_dpcm(Work& w, const Block* blocks, unsigned count) {
     unsigned n = blocks[0].size;
     bool any = false;
-    for (unsigned b = 0; b < count; ++b) any |= blocks[b].mode <= 1;
+    for (unsigned b = 0; b < count; ++b) any |= blocks[b].mode <= 1u;
     if (!any) return;
-    Tiles tiles(1);
+    Tiles tiles(1u);
+    int32_t* in0 = tiles.input[0];
     for (unsigned b = 0; b < count; ++b) {
-        if (blocks[b].mode > 1) continue;
+        if (blocks[b].mode > 1u) continue;
         PlaneView plane(w, blocks[b]);
-        unsigned di = blocks[b].mode == 1 ? 1 : plane.row;
-        unsigned dk = blocks[b].mode == 1 ? plane.row : 1;
+        unsigned di = blocks[b].mode == 1u ? 1u : plane.row;
+        unsigned dk = blocks[b].mode == 1u ? plane.row : 1u;
+        unsigned bn = b * n;
         for (unsigned i = 0; i < n; ++i) {
-            for (unsigned k = 0; k < n; ++k) {
-                tiles.at(0, i, b * n + k) = plane.residual[i * di + k * dk];
-            }
+            int32_t* d = in0 + tile_vec_off(i) + (bn << 1);
+            const int32_t* sr = plane.residual + i * di;
+            for (unsigned k = 0; k < n; ++k) d[k << 1] = sr[k * dk];
         }
     }
-    const auto* out = tiles.run(w, Bypass4 + size_op(n));
+    const int32_t* out = tiles.run(w, Bypass4 + size_op(n));
     for (unsigned b = 0; b < count; ++b) {
-        if (blocks[b].mode > 1) continue;
+        if (blocks[b].mode > 1u) continue;
         PlaneView plane(w, blocks[b]);
-        unsigned di = blocks[b].mode == 1 ? 1 : plane.row;
-        unsigned dk = blocks[b].mode == 1 ? plane.row : 1;
-        for (unsigned i = 1; i < n; ++i) {
-            for (unsigned k = 0; k < n; ++k) {
-                plane.residual[i * di + k * dk] = out[tile_word(i, b * n + k)];
-            }
+        unsigned di = blocks[b].mode == 1u ? 1u : plane.row;
+        unsigned dk = blocks[b].mode == 1u ? plane.row : 1u;
+        unsigned bn = b * n;
+        for (unsigned i = 1u; i < n; ++i) {
+            const int32_t* s = out + tile_vec_off(i) + (bn << 1);
+            int32_t* dr = plane.residual + i * di;
+            for (unsigned k = 0; k < n; ++k) dr[k * dk] = s[k << 1];
         }
     }
     Tiles::release();
 }
 
-static void load_dc_edges(Tiles& tiles, const Edges& edges, unsigned n, unsigned lane, bool chroma) {
-    unsigned span = chroma ? 4 : n;
+static void load_dc_edges(int32_t* in0, int32_t* in1, const Edges& edges, unsigned n, unsigned lane, bool chroma) {
+    unsigned span = chroma ? 4u : n;
     for (unsigned y = 0; y < n; ++y) {
+        unsigned vo = tile_vec_off(y) + (lane << 1);
+        int32_t *d0 = in0 + vo, *d1 = in1 + vo;
+        int left = edges.left[y];
+        unsigned y_mod = y & (span - 1u);
         for (unsigned x = 0; x < n; ++x) {
             bool above = edges.above, beside = edges.beside;
             if (chroma && above && beside) {
-                above = x >= 4 || y < 4;
-                beside = y >= 4 || x < 4;
+                above = x >= 4u || y < 4u;
+                beside = y >= 4u || x < 4u;
             }
-            int top = edges.top[(x / span) * span + y % span];
-            int left = edges.left[y];
-            tiles.at(0, y, lane + x) = above ? top : beside ? left : 128;
-            tiles.at(1, y, lane + x) = beside ? left : above ? top : 128;
+            int top = edges.top[(x & ~(span - 1u)) + y_mod];
+            d0[x << 1] = above ? top : beside ? left : 128;
+            d1[x << 1] = beside ? left : above ? top : 128;
         }
     }
 }
 
-static void load_plane_edges(Tiles& tiles, const Edges& edges, unsigned n, unsigned lane) {
-    unsigned half = n / 2;
-    for (unsigned x = 0; x < n; ++x) {
-        tiles.at(2, 0, lane + x) = x;
-        for (unsigned k = 1; k <= half; ++k) {
-            tiles.at(0, k - 1, lane + x) = edges.top[half + k - 1];
-            tiles.at(0, 8 + k - 1, lane + x) = edges.left[half + k - 1];
-            tiles.at(1, k - 1, lane + x) = k == half ? edges.corner : edges.top[half - 1 - k];
-            tiles.at(1, 8 + k - 1, lane + x) = k == half ? edges.corner : edges.left[half - 1 - k];
+static void load_plane_edges(int32_t* in0, int32_t* in1, int32_t* in2, const Edges& edges, unsigned n, unsigned lane) {
+    unsigned half = n >> 1;
+    int32_t* d2 = in2 + tile_vec_off(0u) + (lane << 1);
+    for (unsigned x = 0; x < n; ++x) d2[x << 1] = int32_t(x);
+    for (unsigned k = 1u; k <= half; ++k) {
+        int32_t t0 = edges.top[half + k - 1u];
+        int32_t l0 = edges.left[half + k - 1u];
+        int32_t t1 = k == half ? edges.corner : edges.top[half - 1u - k];
+        int32_t l1 = k == half ? edges.corner : edges.left[half - 1u - k];
+        int32_t* p0 = in0 + tile_vec_off(k - 1u) + (lane << 1);
+        int32_t* p8 = in0 + tile_vec_off(8u + k - 1u) + (lane << 1);
+        int32_t* q0 = in1 + tile_vec_off(k - 1u) + (lane << 1);
+        int32_t* q8 = in1 + tile_vec_off(8u + k - 1u) + (lane << 1);
+        for (unsigned x = 0; x < n; ++x) {
+            unsigned x2 = x << 1;
+            p0[x2] = t0; p8[x2] = l0;
+            q0[x2] = t1; q8[x2] = l1;
         }
     }
 }
 
-static void predict(Work& w, const Block* blocks, unsigned count, bool bypass) {
+static void predict(Work& w, const MbAvail& av, const Block* blocks, unsigned count, bool bypass, bool has_res) {
     if (!count) return;
     unsigned n = blocks[0].size;
-    if (bypass) inverse_dpcm(w, blocks, count);
+    if (bypass && has_res) inverse_dpcm(w, blocks, count);
     Edges edges[8];
-    for (unsigned b = 0; b < count; ++b) {
-        edges[b] = gather(w, blocks[b], PlaneView(w, blocks[b]));
-    }
+    for (unsigned b = 0; b < count; ++b)
+        edges[b] = gather(av, blocks[b], PlaneView(w, blocks[b]));
     bool chroma = blocks[0].plane != 0;
-    if (n == 8 && !chroma) filter_edges(w, edges, count);
-    bool dc = blocks[0].mode == 2, plane = blocks[0].mode == 3 && (chroma || n == 16);
+    if (n == 8u && !chroma) filter_edges(w, edges, count);
+    bool dc = blocks[0].mode == 2u;
+    bool plane = blocks[0].mode == 3u && (chroma || n == 16u);
     unsigned op = dc ? (chroma ? ChromaDc : PredictDc4 + size_op(n)) :
-                  plane ? (n == 8 ? Plane8 : Plane16) : Angular4 + size_op(n);
-    Tiles tiles(dc ? 11 : 15);
+                  plane ? (n == 8u ? Plane8 : Plane16) : Angular4 + size_op(n);
+    Tiles tiles(dc ? 11u : 15u);
+    int32_t* in0 = tiles.input[0];
+    int32_t* in1 = tiles.input[1];
+    int32_t* in2 = dc ? nullptr : tiles.input[2];
+    int32_t* in3 = tiles.input[3];
     for (unsigned b = 0; b < count; ++b) {
         const auto& block = blocks[b];
         PlaneView picture(w, block);
         unsigned lane = n * b;
-        if (dc) load_dc_edges(tiles, edges[b], n, lane, chroma);
-        if (plane) load_plane_edges(tiles, edges[b], n, lane);
+        if (dc) load_dc_edges(in0, in1, edges[b], n, lane, chroma);
+        if (plane) load_plane_edges(in0, in1, in2, edges[b], n, lane);
         for (unsigned y = 0; y < n; ++y) {
-            for (unsigned x = 0; x < n; ++x) {
-                tiles.at(3, y, lane + x) = picture.residual[y * picture.row + x];
-                if (!dc && !plane) {
-                    put_taps(tiles, y, lane + x, angular_taps(edges[b], block.mode, x, y, n));
+            unsigned vo = tile_vec_off(y) + (lane << 1);
+            int32_t* d3 = in3 + vo;
+            const int32_t* res_r = picture.residual + y * picture.row;
+            if (dc || plane) {
+                if (has_res) {
+                    for (unsigned x = 0; x < n; ++x) d3[x << 1] = res_r[x];
+                } else {
+                    for (unsigned x = 0; x < n; ++x) d3[x << 1] = 0;
+                }
+            } else {
+                int32_t *d0 = in0 + vo, *d1 = in1 + vo, *d2 = in2 + vo;
+                const auto& eb = edges[b];
+                unsigned mode = block.mode;
+                for (unsigned x = 0; x < n; ++x) {
+                    unsigned x2 = x << 1;
+                    d3[x2] = has_res ? res_r[x] : 0;
+                    Taps t = angular_taps(eb, mode, int(x), int(y), n);
+                    d0[x2] = t.a; d1[x2] = t.b; d2[x2] = t.c;
                 }
             }
         }
     }
-    const auto* out = tiles.run(w, op);
+    const int32_t* out = tiles.run(w, op);
     for (unsigned b = 0; b < count; ++b) {
         const auto& block = blocks[b];
         PlaneView picture(w, block);
-        auto* dst = picture.mb + block.y * picture.stride + block.x;
+        uint8_t* dst = picture.mb + block.y * picture.stride + block.x;
+        unsigned lane2 = (n * b) << 1;
         for (unsigned y = 0; y < n; ++y) {
-            for (unsigned x = 0; x < n; ++x) {
-                dst[y * picture.stride + x] = uint8_t(out[tile_word(y, n * b + x)]);
-            }
+            const int32_t* sr = out + tile_vec_off(y) + lane2;
+            uint8_t* dr = dst + y * picture.stride;
+            for (unsigned x = 0; x < n; ++x) dr[x] = uint8_t(sr[x << 1]);
         }
     }
     Tiles::release();
 }
 
-static __attribute__((noinline)) void predict_luma(Work& w, const H264Mb& mb, bool bypass) {
+static __attribute__((noinline)) void predict_luma(Work& w, const MbAvail& av, const H264Mb& mb,
+                                                   bool bypass, bool has_res) {
     if (mb.kind == H264_I16) {
         const Block block{0, 0, 0, 16, 0, unsigned(mb.intra16)};
         w.result->modes16 |= 1u << block.mode;
-        predict(w, &block, 1, bypass);
+        predict(w, av, &block, 1u, bypass, has_res);
         return;
     }
-    unsigned n = mb.transform8 ? 8 : 4, count = mb.transform8 ? 4 : 16;
+    constexpr uint8_t LEVELS4[16] = {0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7, 8, 9};
+    constexpr uint8_t LEVELS8[4] = {0, 1, 2, 3};
+    unsigned n = mb.transform8 ? 8u : 4u;
+    unsigned count = mb.transform8 ? 4u : 16u;
+    unsigned total = mb.transform8 ? 4u : 10u;
+    const uint8_t* levels = mb.transform8 ? LEVELS8 : LEVELS4;
     Block blocks[16];
-    unsigned levels[16], total = 0;
     for (unsigned i = 0; i < count; ++i) {
-        unsigned r = luma_raster(i * (mb.transform8 ? 4 : 1));
-        auto& b = blocks[i];
-        b = {0, (r % 4) * 4, (r / 4) * 4, n, i, unsigned(mb.intra_mode[r])};
-        (mb.transform8 ? w.result->modes8 : w.result->modes4) |= 1u << b.mode;
-        int x = int(b.x), y = int(b.y);
-        int providers[] = {owner(w, b, x - 1, y), owner(w, b, x, y - 1),
-                           owner(w, b, x - 1, y - 1), owner(w, b, x + int(n), y - 1)};
-        levels[i] = 0;
-        for (int p : providers) {
-            if (p >= 0 && levels[i] <= levels[p]) levels[i] = levels[p] + 1;
-        }
-        if (total <= levels[i]) total = levels[i] + 1;
+        unsigned r = luma_raster(mb.transform8 ? (i << 2) : i);
+        unsigned mode = unsigned(mb.intra_mode[r]);
+        blocks[i] = {0, (r & 3u) << 2, r & ~3u, n, i, mode};
+        (mb.transform8 ? w.result->modes8 : w.result->modes4) |= 1u << mode;
     }
     for (unsigned level = 0; level < total; ++level) {
         Block angular[8], dc[8];
         unsigned na = 0, nd = 0;
         for (unsigned i = 0; i < count; ++i) {
             if (levels[i] != level) continue;
-            if (blocks[i].mode == 2) dc[nd++] = blocks[i];
+            if (blocks[i].mode == 2u) dc[nd++] = blocks[i];
             else angular[na++] = blocks[i];
         }
-        predict(w, angular, na, bypass);
-        predict(w, dc, nd, bypass);
+        if (na) predict(w, av, angular, na, bypass, has_res);
+        if (nd) predict(w, av, dc, nd, bypass, has_res);
     }
 }

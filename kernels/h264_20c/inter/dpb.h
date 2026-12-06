@@ -4,16 +4,17 @@ static __attribute__((noinline)) void parser_dram_read(uint32_t base_addr, unsig
     auto acc = TensorAccessor(TensorAccessorArgs<0>(), base_addr, PAGE);
     for (unsigned i = 0; i < count; ++i)
         noc_async_read_page(page + i, acc, dst + i * PAGE);
-    noc_async_read_barrier();
-    invalidate_l1_cache();
+    drain_reads();
 }
 static __attribute__((noinline)) void parser_dram_write(uint32_t base_addr, unsigned page, unsigned count, uint32_t src) {
+    mem_fence();
     auto acc = TensorAccessor(TensorAccessorArgs<0>(), base_addr, PAGE);
     for (unsigned i = 0; i < count; ++i)
         noc_async_write_page(page + i, acc, src + i * PAGE);
-    noc_async_write_barrier();
+    drain_writes();
 }
 static inline void parser_dram_write_async(uint32_t base_addr, unsigned page, unsigned count, uint32_t src) {
+    mem_fence();
     auto acc = TensorAccessor(TensorAccessorArgs<0>(), base_addr, PAGE);
     for (unsigned i = 0; i < count; ++i)
         noc_async_write_page(page + i, acc, src + i * PAGE);
@@ -145,15 +146,37 @@ static void output_picture(ParserWork& w, unsigned i) {
 
     auto emit_bytes = [&](const uint8_t* src, unsigned len) {
         while (len) {
+            if (out_pos == 0u && len >= PAGE && (reinterpret_cast<uintptr_t>(src) & 63u) == 0u) {
+                unsigned full_pages = len >> 10;
+                parser_dram_write(out_dram, out_page_idx, full_pages,
+                                  static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src)));
+                out_page_idx += full_pages;
+                unsigned bytes = full_pages << 10;
+                src += bytes;
+                len -= bytes;
+                continue;
+            }
             unsigned avail = PAGE - out_pos;
             unsigned take = len < avail ? len : avail;
-            for (unsigned k = 0; k < take; ++k) w.out_page[out_pos + k] = src[k];
+            uint8_t* dst = w.out_page + out_pos;
+            unsigned rem = take;
+            if ((((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 3u) == 0u) && rem >= 4u) {
+                auto* dw = reinterpret_cast<uint32_t*>(dst);
+                const auto* sw = reinterpret_cast<const uint32_t*>(src);
+                while (rem >= 16u) {
+                    dw[0] = sw[0]; dw[1] = sw[1]; dw[2] = sw[2]; dw[3] = sw[3];
+                    dw += 4; sw += 4; rem -= 16u;
+                }
+                while (rem >= 4u) { *dw++ = *sw++; rem -= 4u; }
+                dst = reinterpret_cast<uint8_t*>(dw);
+                src = reinterpret_cast<const uint8_t*>(sw);
+            }
+            while (rem--) *dst++ = *src++;
             out_pos += take;
-            src += take;
             len -= take;
             if (out_pos == PAGE) {
-                parser_dram_write(out_dram, out_page_idx++, 1, out_addr);
-                out_pos = 0;
+                parser_dram_write(out_dram, out_page_idx++, 1u, out_addr);
+                out_pos = 0u;
             }
         }
     };
@@ -172,12 +195,17 @@ static void output_picture(ParserWork& w, unsigned i) {
         unsigned rows = height >> sub;
         unsigned first_row = y0 / mb_h_px;
         unsigned last_row = (y0 + rows - 1) / mb_h_px;
+        bool full_width = (x0 == 0u && cols == stride);
         for (unsigned my = first_row; my <= last_row; ++my) {
             parser_dram_read(pix_dram, plane_base + my * rp, rp, stage);
             unsigned r_start = (my == first_row) ? (y0 % mb_h_px) : 0;
             unsigned r_end = (my == last_row) ? ((y0 + rows - 1) % mb_h_px + 1) : mb_h_px;
-            for (unsigned ry = r_start; ry < r_end; ++ry)
-                emit_bytes(w.row_stage + ry * stride + x0, cols);
+            if (full_width) {
+                emit_bytes(w.row_stage + r_start * stride, (r_end - r_start) * stride);
+            } else {
+                for (unsigned ry = r_start; ry < r_end; ++ry)
+                    emit_bytes(w.row_stage + ry * stride + x0, cols);
+            }
         }
     }
     if (out_pos) {

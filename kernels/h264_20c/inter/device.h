@@ -24,7 +24,7 @@ constexpr unsigned REF_CACHE_PAGES = 32;
 constexpr unsigned IN_WIN_PAGES = 32;
 constexpr unsigned RBSP_WIN_PAGES = 64;
 constexpr uint32_t H264_TIMEOUT = 100;
-constexpr uint32_t WAIT_TIMEOUT_TICKS = 2000000000u; // bounded cross-core wait limit
+constexpr uint32_t WAIT_TIMEOUT_UNITS = 38085937u; // bounded wrap-safe cross-core wait limit
 
 enum Op : unsigned {
     DcTransform, Residual4, Residual8Rows, Residual8Cols, Filter8,
@@ -176,6 +176,7 @@ struct ParserWork {
     bool picture_started, aborted, has_pending;
     unsigned pending_wid, pending_slot, pending_col, mb_job_idx;
     unsigned emit_mx, emit_my, emit_wid, emit_slot;
+    uint64_t worker_sync_noc[MAX_WORKERS];
     unsigned reference_slot[2][H264_LIST_REFS];
     alignas(64) PicHeader pic_hdr;
     alignas(64) SliceJob slice_job;
@@ -188,7 +189,8 @@ struct WorkerWork {
     unsigned rank, wid, epoch;
     unsigned max_width, pixel_pages, motion_pages;
     unsigned y_row_pages, c_row_pages, row_motion_pages;
-    unsigned dst_slot, active_workers, address;
+    unsigned dst_slot, active_workers, address, mx, my;
+    uint64_t next_comm_noc, next_sync_noc, prev_comm_noc, prev_sync_noc;
     unsigned top_recon_off, top_deblock_off, bot3_off;
     unsigned top_recon_slot_bytes, top_deblock_slot_bytes, bot3_bytes;
     uint32_t cur_slice_idx;

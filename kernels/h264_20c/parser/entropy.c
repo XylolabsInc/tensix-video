@@ -230,7 +230,7 @@ static unsigned cabac_renorm_n(H264Cabac *c, unsigned range, unsigned offset, un
     return bin;
 }
 
-/* Leaf fast path for single-bin syntax calls (no stack frame on MPS non-renorm!). */
+/* Leaf fast path for single-bin syntax calls (inlines 1-bit MPS renorm!). */
 unsigned h264_cabac_decision(H264Cabac *c, unsigned idx)
 {
     unsigned st = c->context[idx];
@@ -244,6 +244,13 @@ unsigned h264_cabac_decision(H264Cabac *c, unsigned idx)
         c->context[idx] = next_mps[st];
         if (__builtin_expect(range >= 256u, 1)) {
             c->range = range;
+            return bin;
+        }
+        if (__builtin_expect(c->bits.bits_left != 0u, 1)) {
+            c->range = range << 1;
+            c->offset = (offset << 1) | (c->bits.bit_buf >> 31);
+            c->bits.bit_buf <<= 1;
+            --c->bits.bits_left;
             return bin;
         }
         return cabac_renorm_n(c, range, offset, bin);
@@ -407,13 +414,21 @@ int h264_cabac_residual(H264Cabac *c, unsigned cat, unsigned cbf_context,
     {
         unsigned sb = sig_base[cat];
         unsigned lb = last_base[cat];
-        for (i = 0; i + 1u < count; ++i) {
-            unsigned sig = cat == 5u ? sig8[i][0] : i;
-            unsigned last = cat == 5u ? sig8[i][1] : i;
-            if (res_dec(c, ctx, sb + sig, &range, &offset, &bit_buf, &bits_left, &bins)) {
-                if (res_dec(c, ctx, lb + last, &range, &offset, &bit_buf, &bits_left, &bins))
-                    break;
-                pos[num++] = (uint8_t)i;
+        if (cat == 5u) {
+            for (i = 0; i + 1u < count; ++i) {
+                if (res_dec(c, ctx, sb + sig8[i][0], &range, &offset, &bit_buf, &bits_left, &bins)) {
+                    if (res_dec(c, ctx, lb + sig8[i][1], &range, &offset, &bit_buf, &bits_left, &bins))
+                        break;
+                    pos[num++] = (uint8_t)i;
+                }
+            }
+        } else {
+            for (i = 0; i + 1u < count; ++i) {
+                if (res_dec(c, ctx, sb + i, &range, &offset, &bit_buf, &bits_left, &bins)) {
+                    if (res_dec(c, ctx, lb + i, &range, &offset, &bit_buf, &bits_left, &bins))
+                        break;
+                    pos[num++] = (uint8_t)i;
+                }
             }
         }
     }

@@ -21,34 +21,43 @@ constexpr uint8_t NORM8[6][6] = {
 constexpr uint8_t CLASS8[4][4] = {
     {0,3,4,3}, {3,1,5,1}, {4,5,2,5}, {3,1,5,1}
 };
+constexpr uint8_t QP_MOD6[52] = {
+    0,1,2,3,4,5, 0,1,2,3,4,5, 0,1,2,3,4,5, 0,1,2,3,4,5,
+    0,1,2,3,4,5, 0,1,2,3,4,5, 0,1,2,3,4,5, 0,1,2,3,4,5, 0,1,2,3
+};
+constexpr uint8_t QP_DIV6[52] = {
+    0,0,0,0,0,0, 1,1,1,1,1,1, 2,2,2,2,2,2, 3,3,3,3,3,3,
+    4,4,4,4,4,4, 5,5,5,5,5,5, 6,6,6,6,6,6, 7,7,7,7,7,7, 8,8,8,8
+};
 constexpr int16_t ZERO_COEFF16[16] = {};
 
-static unsigned chroma_qp(int value) {
+static inline unsigned chroma_qp(int value) {
     constexpr uint8_t high[] = {
         29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39
     };
     if (value < 0) return 0;
-    if (value < 30) return value;
+    if (value < 30) return unsigned(value);
     return high[value > 51 ? 21 : value - 30];
 }
 
-static unsigned factor4(unsigned pos, unsigned weight, unsigned qp) {
-    unsigned x = pos & 1, y = (pos >> 2) & 1;
-    return (unsigned(NORM4[qp % 6][x == y ? x : 2]) << (8 + qp / 6)) | weight;
+static inline unsigned factor4_fast(unsigned pos, unsigned weight, unsigned qmod, unsigned qshift) {
+    unsigned x = pos & 1u, y = (pos >> 2) & 1u;
+    return (unsigned(NORM4[qmod][x == y ? x : 2u]) << qshift) | weight;
 }
 
-static unsigned factor8(unsigned pos, unsigned weight, unsigned qp) {
-    unsigned x = pos % 4, y = (pos / 8) % 4;
-    return (unsigned(NORM8[qp % 6][CLASS8[y][x]]) << (8 + qp / 6)) | weight;
+static inline unsigned factor8_fast(unsigned pos, unsigned weight, unsigned qmod, unsigned qshift) {
+    unsigned x = pos & 3u, y = (pos >> 3) & 3u;
+    return (unsigned(NORM8[qmod][CLASS8[y][x]]) << qshift) | weight;
 }
 
-static unsigned block_origin4(unsigned plane, unsigned raster) {
-    unsigned width = plane ? 2 : 4, stride = width * 4;
-    return plane_offset(plane) + 4 * (raster % width + stride * (raster / width));
+static inline unsigned block_origin4(unsigned plane, unsigned raster) {
+    if (plane == 0) return ((raster & ~3u) << 4) | ((raster & 3u) << 2);
+    return plane_offset(plane) + (((raster & 2u) << 4) | ((raster & 1u) << 2));
 }
 
 static void restore_dc(Work& w, const H264Mb& mb, const int16_t*& cur,
-                       const H264Scaling& scaling, const unsigned* qp, int32_t* dc, bool bypass) {
+                       const H264Scaling& scaling, const unsigned* qmod, const unsigned* qshift,
+                       int32_t* dc, bool bypass) {
     if (!mb.dc_mask) return;
     const int16_t* y_dc = nullptr;
     const int16_t* c_dc[2] = {nullptr, nullptr};
@@ -56,30 +65,31 @@ static void restore_dc(Work& w, const H264Mb& mb, const int16_t*& cur,
     if (mb.dc_mask & 2u) { c_dc[0] = cur; cur += 4; }
     if (mb.dc_mask & 4u) { c_dc[1] = cur; cur += 4; }
     if (bypass) {
-        if (y_dc) for (unsigned i = 0; i < 16; ++i) dc[SCAN4[i]] = y_dc[i];
-        if (c_dc[0]) for (unsigned i = 0; i < 4; ++i) dc[16 + i] = c_dc[0][i];
-        if (c_dc[1]) for (unsigned i = 0; i < 4; ++i) dc[20 + i] = c_dc[1][i];
+        if (y_dc) for (unsigned i = 0; i < 16u; ++i) dc[SCAN4[i]] = y_dc[i];
+        if (c_dc[0]) for (unsigned i = 0; i < 4u; ++i) dc[16u + i] = c_dc[0][i];
+        if (c_dc[1]) for (unsigned i = 0; i < 4u; ++i) dc[20u + i] = c_dc[1][i];
         return;
     }
-    unsigned base = is_intra(mb) ? 0 : 3;
-    Tiles tiles(3);
-    for (unsigned i = 0; i < 16; ++i) {
-        tiles.at(0, SCAN4[i], 0) = y_dc ? y_dc[i] : 0;
+    unsigned base = is_intra(mb) ? 0u : 3u;
+    Tiles tiles(3u);
+    int32_t* in0 = tiles.input[0];
+    int32_t* in1 = tiles.input[1];
+    for (unsigned i = 0; i < 16u; ++i)
+        in0[tile_vec_off(SCAN4[i])] = y_dc ? y_dc[i] : 0;
+    in1[tile_vec_off(0u)] = int32_t(factor4_fast(0u, scaling.scale4[base][0], qmod[0], qshift[0]));
+    for (unsigned p = 1u; p < 3u; ++p) {
+        const int16_t* cp = c_dc[p - 1u];
+        unsigned p2 = p << 1;
+        for (unsigned i = 0; i < 4u; ++i)
+            in0[tile_vec_off(16u + i) + p2] = cp ? cp[i] : 0;
+        in1[tile_vec_off(16u) + p2] = int32_t(factor4_fast(0u, scaling.scale4[base + p][0], qmod[p], qshift[p]));
     }
-    tiles.at(1, 0, 0) = factor4(0, scaling.scale4[base][0], qp[0]);
-    for (unsigned p = 1; p < 3; ++p) {
-        const int16_t* cp = c_dc[p - 1];
-        for (unsigned i = 0; i < 4; ++i) {
-            tiles.at(0, 16 + i, p) = cp ? cp[i] : 0;
-        }
-        tiles.at(1, 16, p) = factor4(0, scaling.scale4[base + p][0], qp[p]);
-    }
-    const auto* out = tiles.run(w, DcTransform);
-    for (unsigned i = 0; i < 16; ++i) dc[i] = out[tile_word(i, 0)];
-    for (unsigned p = 1; p < 3; ++p) {
-        for (unsigned i = 0; i < 4; ++i) {
-            dc[12 + 4 * p + i] = out[tile_word(16 + i, p)];
-        }
+    const int32_t* out = tiles.run(w, DcTransform);
+    for (unsigned i = 0; i < 16u; ++i) dc[i] = out[tile_vec_off(i)];
+    for (unsigned p = 1u; p < 3u; ++p) {
+        unsigned p2 = p << 1;
+        for (unsigned i = 0; i < 4u; ++i)
+            dc[12u + 4u * p + i] = out[tile_vec_off(16u + i) + p2];
     }
     Tiles::release();
 }
@@ -92,67 +102,86 @@ struct Block4 {
 };
 
 static void inverse4(Work& w, const H264Mb& mb, const int16_t*& cur,
-                     const H264Scaling& scaling, const unsigned* qp, const int32_t* dc,
-                     bool bypass) {
+                     const H264Scaling& scaling, const unsigned* qmod, const unsigned* qshift,
+                     const int32_t* dc, bool bypass) {
     Block4 blocks[24];
     unsigned count = 0;
-    for (unsigned i = mb.transform8 ? 16 : 0; i < 24; ++i) {
-        unsigned plane = i < 16 ? 0 : 1 + (i - 16) / 4;
-        unsigned raster = plane ? i % 4 : luma_raster(i);
+    for (unsigned i = mb.transform8 ? 16u : 0u; i < 24u; ++i) {
+        unsigned plane = i < 16u ? 0u : 1u + ((i - 16u) >> 2);
+        unsigned raster = plane ? (i & 3u) : luma_raster(i);
         bool replace_dc = plane || mb.kind == H264_I16;
         unsigned nz = plane ? i : raster;
-        bool has_ac = plane == 0 ? ((mb.cbp & 15u) && mb.nz[nz]) : ((mb.cbp & 32u) && mb.nz[nz]);
+        bool has_ac = plane == 0u ? ((mb.cbp & 15u) && mb.nz[nz]) : ((mb.cbp & 32u) && mb.nz[nz]);
         const int16_t* cptr = ZERO_COEFF16;
         if (has_ac) {
             cptr = cur;
             cur += 16;
         }
-        if (mb.nz[nz] || (replace_dc && dc[plane ? i : raster])) {
-            blocks[count++] = {cptr, plane, block_origin4(plane, raster),
-                               dc[plane ? i : raster], replace_dc};
+        if (mb.nz[nz] || (replace_dc && dc[nz])) {
+            blocks[count++] = {cptr, plane, block_origin4(plane, raster), dc[nz], replace_dc};
         }
     }
     if (!count) return;
     if (bypass) {
         for (unsigned b = 0; b < count; ++b) {
             const auto& block = blocks[b];
-            unsigned stride = block.plane ? 8 : 16;
-            for (unsigned i = 0; i < 16; ++i) {
+            unsigned stride = block.plane ? 8u : 16u;
+            for (unsigned i = 0; i < 16u; ++i) {
                 unsigned pos = SCAN4[i];
-                w.residue[block.origin + (pos / 4) * stride + pos % 4] =
+                w.residue[block.origin + (pos >> 2) * stride + (pos & 3u)] =
                     i == 0 && block.replace_dc ? block.dc : block.coefficients[i];
             }
         }
         return;
     }
-    unsigned base = is_intra(mb) ? 0 : 3;
-    Tiles tiles(3);
+    unsigned base = is_intra(mb) ? 0u : 3u;
+    Tiles tiles(3u);
+    int32_t* in0 = tiles.input[0];
+    int32_t* in1 = tiles.input[1];
     for (unsigned b = 0; b < count; ++b) {
         const auto& block = blocks[b];
-        for (unsigned i = 0; i < 16; ++i) {
+        unsigned b2 = b << 1;
+        unsigned pl = block.plane;
+        const uint8_t* sc = scaling.scale4[base + pl];
+        unsigned qm = qmod[pl], qs = qshift[pl];
+        const int16_t* cf = block.coefficients;
+        if (block.replace_dc) {
+            in0[tile_vec_off(0u) + b2] = block.dc;
+            in1[tile_vec_off(0u) + b2] = (16 << 8) | 1;
+        } else {
+            in0[tile_vec_off(0u) + b2] = cf[0];
+            in1[tile_vec_off(0u) + b2] = int32_t(factor4_fast(0u, sc[0], qm, qs));
+        }
+        for (unsigned i = 1u; i < 16u; ++i) {
             unsigned pos = SCAN4[i];
-            bool dc_only = i == 0 && block.replace_dc;
-            tiles.at(0, pos, b) = dc_only ? block.dc : block.coefficients[i];
-            tiles.at(1, pos, b) = dc_only ? (16 << 8) | 1 :
-                factor4(pos, scaling.scale4[base + block.plane][i], qp[block.plane]);
+            unsigned off = tile_vec_off(pos) + b2;
+            in0[off] = cf[i];
+            in1[off] = int32_t(factor4_fast(pos, sc[i], qm, qs));
         }
     }
-    const auto* out = tiles.run(w, Residual4);
+    const int32_t* out = tiles.run(w, Residual4);
     for (unsigned b = 0; b < count; ++b) {
         const auto& block = blocks[b];
-        unsigned stride = block.plane ? 8 : 16;
-        for (unsigned pos = 0; pos < 16; ++pos) {
-            w.residue[block.origin + (pos / 4) * stride + pos % 4] = out[tile_word(pos, b)];
+        unsigned stride = block.plane ? 8u : 16u;
+        unsigned b2 = b << 1;
+        int32_t* dst = w.residue + block.origin;
+        for (unsigned r = 0; r < 4u; ++r) {
+            int32_t* dr = dst + r * stride;
+            unsigned base_p = r << 2;
+            dr[0] = out[tile_vec_off(base_p) + b2];
+            dr[1] = out[tile_vec_off(base_p + 1u) + b2];
+            dr[2] = out[tile_vec_off(base_p + 2u) + b2];
+            dr[3] = out[tile_vec_off(base_p + 3u) + b2];
         }
     }
     Tiles::release();
 }
 
 static void inverse8(Work& w, const H264Mb& mb, const int16_t*& cur,
-                     const H264Scaling& scaling, bool bypass) {
+                     const H264Scaling& scaling, unsigned qm, unsigned qs, bool bypass) {
     unsigned blocks[4], count = 0;
     const int16_t* ptrs[4];
-    for (unsigned b = 0; b < 4; ++b) {
+    for (unsigned b = 0; b < 4u; ++b) {
         if (mb.cbp & (1u << b)) {
             blocks[count] = b;
             ptrs[count] = cur;
@@ -164,49 +193,62 @@ static void inverse8(Work& w, const H264Mb& mb, const int16_t*& cur,
     w.result->nonzero8 += count;
     if (bypass) {
         for (unsigned i = 0; i < count; ++i) {
-            unsigned b = blocks[i], origin = (b / 2) * 128 + (b % 2) * 8;
+            unsigned b = blocks[i], origin = (b >> 1) * 128u + (b & 1u) * 8u;
             const int16_t* lv = ptrs[i];
-            for (unsigned k = 0; k < 64; ++k) {
+            for (unsigned k = 0; k < 64u; ++k) {
                 unsigned pos = SCAN8[k];
-                w.residue[origin + (pos / 8) * 16 + pos % 8] = lv[k];
+                w.residue[origin + (pos >> 3) * 16u + (pos & 7u)] = lv[k];
             }
         }
         return;
     }
-    Tiles rows(3);
+    const uint8_t* sc8 = scaling.scale8[!is_intra(mb)];
+    Tiles rows(3u);
+    int32_t* r0 = rows.input[0];
+    int32_t* r1 = rows.input[1];
     for (unsigned b = 0; b < count; ++b) {
         const int16_t* lv = ptrs[b];
-        for (unsigned i = 0; i < 64; ++i) {
-            unsigned pos = SCAN8[i], lane = 8 * b + pos / 8;
-            rows.at(0, pos % 8, lane) = lv[i];
-            rows.at(1, pos % 8, lane) = factor8(pos, scaling.scale8[!is_intra(mb)][i], mb.qp);
+        unsigned b8 = b << 3;
+        for (unsigned i = 0; i < 64u; ++i) {
+            unsigned pos = SCAN8[i];
+            unsigned off = tile_word(pos & 7u, b8 + (pos >> 3));
+            r0[off] = lv[i];
+            r1[off] = int32_t(factor8_fast(pos, sc8[i], qm, qs));
         }
     }
-    const auto* row_out = rows.run(w, Residual8Rows);
-    for (unsigned b = 0; b < count; ++b) {
-        for (unsigned y = 0; y < 8; ++y) {
-            for (unsigned x = 0; x < 8; ++x) {
-                w.residue[64 * b + 8 * y + x] = row_out[tile_word(x, 8 * b + y)];
-            }
+    const int32_t* row_out = rows.run(w, Residual8Rows);
+    int32_t tmp[256];
+    for (unsigned x = 0; x < 8u; ++x) {
+        const int32_t* src = row_out + tile_vec_off(x);
+        for (unsigned b = 0; b < count; ++b) {
+            unsigned b8 = b << 3;
+            int32_t* dst = tmp + (b << 6) + x;
+            for (unsigned y = 0; y < 8u; ++y)
+                dst[y << 3] = src[(b8 + y) << 1];
         }
     }
     Tiles::release();
-    Tiles cols(1);
-    for (unsigned b = 0; b < count; ++b) {
-        for (unsigned y = 0; y < 8; ++y) {
-            for (unsigned x = 0; x < 8; ++x) {
-                cols.at(0, y, 8 * b + x) = w.residue[64 * b + 8 * y + x];
-            }
+    Tiles cols(1u);
+    int32_t* c0 = cols.input[0];
+    for (unsigned y = 0; y < 8u; ++y) {
+        int32_t* dst = c0 + tile_vec_off(y);
+        for (unsigned b = 0; b < count; ++b) {
+            unsigned b8 = b << 3;
+            const int32_t* src = tmp + (b << 6) + (y << 3);
+            for (unsigned x = 0; x < 8u; ++x)
+                dst[(b8 + x) << 1] = src[x];
         }
     }
-    for (unsigned i = 0; i < 256; ++i) w.residue[i] = 0;
-    const auto* col_out = cols.run(w, Residual8Cols);
-    for (unsigned b = 0; b < count; ++b) {
-        unsigned block = blocks[b], origin = (block / 2) * 128 + (block % 2) * 8;
-        for (unsigned y = 0; y < 8; ++y) {
-            for (unsigned x = 0; x < 8; ++x) {
-                w.residue[origin + 16 * y + x] = col_out[tile_word(y, 8 * b + x)];
-            }
+    const int32_t* col_out = cols.run(w, Residual8Cols);
+    for (unsigned y = 0; y < 8u; ++y) {
+        const int32_t* src = col_out + tile_vec_off(y);
+        for (unsigned b = 0; b < count; ++b) {
+            unsigned block = blocks[b];
+            unsigned origin = (block >> 1) * 128u + (block & 1u) * 8u;
+            unsigned b8 = b << 3;
+            int32_t* dr = w.residue + origin + (y << 4);
+            for (unsigned x = 0; x < 8u; ++x)
+                dr[x] = src[(b8 + x) << 1];
         }
     }
     Tiles::release();
@@ -214,13 +256,21 @@ static void inverse8(Work& w, const H264Mb& mb, const int16_t*& cur,
 
 static __attribute__((noinline)) void residual(Work& w, const H264Mb& mb, const int16_t* levels, bool bypass) {
     const auto& pps = w.slice;
-    const unsigned qp[] = {mb.qp, chroma_qp(mb.qp + pps.chroma_qp[0]),
-                           chroma_qp(mb.qp + pps.chroma_qp[1])};
+    const unsigned qp0 = mb.qp;
+    const unsigned qp1 = chroma_qp(int(qp0) + pps.chroma_qp[0]);
+    const unsigned qp2 = chroma_qp(int(qp0) + pps.chroma_qp[1]);
+    const unsigned qmod[3] = {QP_MOD6[qp0], QP_MOD6[qp1], QP_MOD6[qp2]};
+    const unsigned qshift[3] = {8u + QP_DIV6[qp0], 8u + QP_DIV6[qp1], 8u + QP_DIV6[qp2]};
     const H264Scaling& scaling = w.slice.scaling;
-    for (auto& sample : w.residue) sample = 0;
+    // Fast 8-way unrolled zero of w.residue (384 int32s)
+    int32_t* rz = w.residue;
+    for (unsigned i = 0; i < PCM_BYTES; i += 8u) {
+        rz[i] = 0; rz[i + 1] = 0; rz[i + 2] = 0; rz[i + 3] = 0;
+        rz[i + 4] = 0; rz[i + 5] = 0; rz[i + 6] = 0; rz[i + 7] = 0;
+    }
     int32_t dc[24] = {};
     const int16_t* cur = levels;
-    restore_dc(w, mb, cur, scaling, qp, dc, bypass);
-    if (mb.transform8) inverse8(w, mb, cur, scaling, bypass);
-    inverse4(w, mb, cur, scaling, qp, dc, bypass);
+    restore_dc(w, mb, cur, scaling, qmod, qshift, dc, bypass);
+    if (mb.transform8) inverse8(w, mb, cur, scaling, qmod[0], qshift[0], bypass);
+    inverse4(w, mb, cur, scaling, qmod, qshift, dc, bypass);
 }

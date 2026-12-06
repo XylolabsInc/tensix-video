@@ -21,12 +21,12 @@ Video decoders and encoders running on Tenstorrent Tensix cores via TT-Metalium 
 | --- | --- | --- | --- |
 | VP9 | Dec | Included | Yes |
 | H.264 | Dec | Included | Yes |
-| HEVC | Dec | Pending merge | Yes |
-| AV1 | Dec | Pending merge | Not yet |
-| H.264 | Enc | Included (E1-E2) | Not yet |
-| VP9 | Enc | Pending merge | Not yet |
-| HEVC | Enc | Pending merge | Not yet |
-| AV1 | Enc | Pending merge | Not yet |
+| HEVC | Dec | Included | Yes |
+| AV1 | Dec | Included | Not yet |
+| H.264 | Enc | Included (Main CABAC RC) | Not yet |
+| VP9 | Enc | Included (Profile 0 RC) | Not yet |
+| HEVC | Enc | Included (Main RC) | Not yet |
+| AV1 | Enc | Included (Main RC) | Not yet |
 
 FFmpeg 9.1 integration is included via `libtensixvideo` and the `third_party/ffmpeg` submodule (`XylolabsInc/ffmpeg`).
 
@@ -60,7 +60,7 @@ python -m tensix_video decode "$TENSIX_VIDEO_STREAMS/vp90-2-02-size-08x08.webm" 
 python -m tensix_video encode input.y4m --qp 26 --gop 32 --out output.264
 ```
 
-Python entry points: `VP9Decoder`, `H264Decoder`, and `H264Encoder` from `tensix_video`. Parser interface details live in [parsers/README.md](parsers/README.md).
+Python entry points: `VP9Decoder`, `VP9DecoderStreamed`, `H264Decoder`, `H264MultiCoreDecoder`, `HEVCDecoder`, `AV1Decoder`, `H264Encoder`, `H264MainEncoder`, `VP9Encoder`, `HEVCEncoder`, and `AV1Encoder` from `tensix_video`. Parser details live in [parsers/README.md](parsers/README.md).
 
 ## FFmpeg 9.1 (`libtensixvideo`)
 

@@ -13,7 +13,7 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | File | Class | Source | Lines compared | Lines in tt-metal | Notes |
 |---|---|---|---:|---:|---|
 | `ORIGINS.md` | ours |  | 73 | 0 | file classes and line counts |
-| `README.md` | ours |  | 72 | 3 | documentation |
+| `README.md` | ours |  | 48 | 2 | documentation |
 | `assets/xylolabs-lockup-dark.svg` | copied | [Xylolabs tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq/blob/main/assets/xylolabs-lockup-dark.svg) | 1 | 0 | Dark-mode lockup |
 | `assets/xylolabs-lockup.svg` | copied | [Xylolabs tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq/blob/main/assets/xylolabs-lockup.svg) | 1 | 0 | Light-mode lockup |
 | `kernels/__init__.py` | ours |  | 2 | 1 | reconstruction and encoding kernel package |

@@ -17,18 +17,18 @@ Video decoders and encoders running on Tenstorrent Tensix cores via TT-Metalium 
 
 ## Performance - Tensix Neo
 
-| Codec | Dir | Repo status | Hardware status | FPS | ms/f | W | J/f | Host CPU % |
-| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| VP9 | Dec | Included | Pass | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
-| H.264 | Dec | Included | Pass | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
-| HEVC | Dec | Pending merge | Pass | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
-| AV1 | Dec | Pending merge | Pending run | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
-| H.264 | Enc | Included (E1-E2) | Pending run | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
-| VP9 | Enc | Pending merge | Pending run | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
-| HEVC | Enc | Pending merge | Pending run | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
-| AV1 | Enc | Pending merge | Pending run | pending timed run | pending timed run | pending timed run | pending timed run | pending timed run |
+| Codec | Dir | Repo status | Works on hardware |
+| --- | --- | --- | --- |
+| VP9 | Dec | Included | Yes |
+| H.264 | Dec | Included | Yes |
+| HEVC | Dec | Pending merge | Yes |
+| AV1 | Dec | Pending merge | Not yet |
+| H.264 | Enc | Included (E1-E2) | Not yet |
+| VP9 | Enc | Pending merge | Not yet |
+| HEVC | Enc | Pending merge | Not yet |
+| AV1 | Enc | Pending merge | Not yet |
 
-Throughput, board power, energy per frame, and host CPU % are filled only from timed hardware runs on Tensix Neo. FFmpeg 9.1 integration is included via `libtensixvideo` and the `third_party/ffmpeg` submodule (`XylolabsInc/ffmpeg`).
+FFmpeg 9.1 integration is included via `libtensixvideo` and the `third_party/ffmpeg` submodule (`XylolabsInc/ffmpeg`).
 
 ## Quick Start
 

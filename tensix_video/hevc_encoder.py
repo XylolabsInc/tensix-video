@@ -101,8 +101,10 @@ class HEVCEncoder:
     """HEVC Main 8-bit multi-core inter encoder for generic Tensix grids."""
 
     def __init__(self, width: int, height: int, *, qp: int = 26, target_bps: int = 0,
-                 fps_num: int = 30000, fps_den: int = 1001, gop: int = 32,
-                 device=None, reconstruction: bool = False):
+                 fps: tuple[int, int] | None = None, fps_num: int = 30000, fps_den: int = 1001,
+                 gop: int = 32, device=None, reconstruction: bool = False):
+        if fps is not None:
+            fps_num, fps_den = fps
         if width <= 0 or height <= 0 or width % 2 or height % 2 or width > 1920 or height > 1088:
             raise ValueError("HEVC encoder requires even dimensions up to 1920x1088")
         if not 0 <= qp <= 51:

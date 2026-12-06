@@ -1,5 +1,6 @@
 #include "internal.h"
 
+__attribute__((optimize("O2")))
 void hevc_clear(void *out, size_t n)
 {
     uint8_t *p = out;
@@ -14,6 +15,7 @@ void hevc_clear(void *out, size_t n)
         *p++ = 0;
 }
 
+__attribute__((optimize("O2")))
 void hevc_copy(void *out, const void *in, size_t n)
 {
     uint8_t *p = out;

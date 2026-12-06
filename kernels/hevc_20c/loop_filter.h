@@ -7,11 +7,26 @@ static unsigned cell_index(unsigned n, unsigned x, unsigned y) {
 
 static void mark_edges(ParserWork& w, unsigned x, unsigned y, unsigned width, unsigned height,
                        unsigned left, unsigned top, unsigned area) {
-    unsigned n = w.result->ctb;
-    for (unsigned j = 0; j < height; j += 4)
-        for (unsigned i = 0; i < width; i += 4)
-            w.meta.cell[cell_index(n, x + i, y + j)].flags |=
-                area | (i ? 0 : left) | (j ? 0 : top);
+    unsigned n = w.result->ctb, mask = n - 1, nx = n >> 2;
+    unsigned cx0 = (x & mask) >> 2, cy0 = (y & mask) >> 2;
+    unsigned cw = width >> 2, ch = height >> 2;
+    if (!area) {
+        if (left) {
+            for (unsigned j = 0; j < ch; ++j)
+                w.meta.cell[(cy0 + j) * nx + cx0].flags |= left;
+        }
+        if (top) {
+            auto* row = w.meta.cell + cy0 * nx + cx0;
+            for (unsigned i = 0; i < cw; ++i) row[i].flags |= top;
+        }
+        return;
+    }
+    for (unsigned j = 0; j < ch; ++j) {
+        auto* row = w.meta.cell + (cy0 + j) * nx + cx0;
+        unsigned row_flag = area | (j ? 0 : top);
+        row[0].flags |= row_flag | left;
+        for (unsigned i = 1; i < cw; ++i) row[i].flags |= row_flag;
+    }
 }
 
 static void write_metadata(ParserWork& w, unsigned rs) {
@@ -32,22 +47,39 @@ static void write_metadata(ParserWork& w, unsigned rs) {
     m.across_slices = s.filter_slices;
     m.across_tiles = s.pps->filter_tiles;
     unsigned row_mask = (n >> 1) - 1;
-    for (unsigned y = 0; y < nx; ++y) {
-        unsigned row = ((y0 >> 2) + y) & row_mask;
-        const auto* cells = w.picture.cell + row * w.cell_stride + (x0 >> 2);
-        for (unsigned x = 0; x < nx && x0 + 4 * x < s.sps->width; ++x) {
-            auto& d = m.cell[y * nx + x];
-            const auto& c = cells[x];
-            d.intra = c.intra;
-            d.qp = c.qp;
-            d.motion = c.motion;
+    unsigned valid_x = x0 < s.sps->width ? smaller(nx, (s.sps->width - x0 + 3) >> 2) : 0;
+    if (s.type == HEVC_I) {
+        for (unsigned y = 0; y < nx; ++y) {
+            unsigned row = ((y0 >> 2) + y) & row_mask;
+            const auto* cells = w.picture.cell + row * w.cell_stride + (x0 >> 2);
+            auto* dst = m.cell + y * nx;
+            for (unsigned x = 0; x < valid_x; ++x) {
+                dst[x].intra = 1;
+                dst[x].qp = cells[x].qp;
+            }
+        }
+        auto* mw32 = reinterpret_cast<uint32_t*>(&w.motion_write);
+        for (unsigned i = 0; i < (ny * ny * sizeof(HevcMotion)) / 4; ++i) mw32[i] = 0;
+    } else {
+        for (unsigned y = 0; y < nx; ++y) {
+            unsigned row = ((y0 >> 2) + y) & row_mask;
+            const auto* cells = w.picture.cell + row * w.cell_stride + (x0 >> 2);
+            auto* dst = m.cell + y * nx;
+            for (unsigned x = 0; x < valid_x; ++x) {
+                dst[x].intra = cells[x].intra;
+                dst[x].qp = cells[x].qp;
+                if (!cells[x].intra) dst[x].motion = cells[x].motion;
+                else dst[x].motion.used = 0;
+            }
+        }
+        for (unsigned y = 0; y < ny; ++y) {
+            bool y_ok = y0 + (y << 4) < s.sps->height;
+            for (unsigned x = 0; x < ny; ++x)
+                w.motion_write.records[y * ny + x] =
+                    (y_ok && x0 + (x << 4) < s.sps->width)
+                        ? m.cell[4 * (y * nx + x)].motion : HevcMotion{};
         }
     }
-    for (unsigned y = 0; y < ny; ++y)
-        for (unsigned x = 0; x < ny; ++x)
-            w.motion_write.records[y * ny + x] =
-                x0 + 16 * x < s.sps->width && y0 + 16 * y < s.sps->height
-                    ? m.cell[4 * (y * nx + x)].motion : HevcMotion{};
     write_pages<Scratch>(w.scratch_address, meta_base(w) + rs * w.meta_ctu_pages,
                          w.meta_ctu_pages, &m);
     write_pages<Motion>(w.motion_address, w.slot * w.max_ctus + rs, 1, &w.motion_write);
@@ -133,11 +165,15 @@ static unsigned find_edges(FilterWindow& window, unsigned dir, Edge* edges) {
         window.load(pi, true, false, true);
         const auto& pmeta = window.bank(pi).meta;
         if (pi != qi && !across(pmeta, qmeta)) continue;
+        unsigned tu = dir ? TuTop : TuLeft, pu = dir ? PuTop : PuLeft;
+        unsigned edge_mask = tu | pu;
+        unsigned nx = n >> 2, cmask = n - 1;
+        unsigned pa = ((a - 1) & cmask) >> 2, qa = (a & cmask) >> 2;
         for (unsigned b = 0; b + 3 < along_end; b += 4) {
-            unsigned px = dir ? b : a - 1, py = dir ? a - 1 : b;
-            unsigned qx = dir ? b : a, qy = dir ? a : b;
-            const auto& p = pmeta.cell[cell_index(n, px, py)];
-            const auto& q = qmeta.cell[cell_index(n, qx, qy)];
+            unsigned cb = (b & cmask) >> 2;
+            const auto& q = qmeta.cell[dir ? (qa * nx + cb) : (cb * nx + qa)];
+            if (!(q.flags & edge_mask)) continue;
+            const auto& p = pmeta.cell[dir ? (pa * nx + cb) : (cb * nx + pa)];
             unsigned bs = strength(p, q, dir);
             if (!bs || ((p.flags & q.flags) & KeepSample)) continue;
             unsigned qp = (p.qp + q.qp + 1) >> 1;
@@ -183,6 +219,11 @@ static void edge_output(Work& w, unsigned dir, unsigned p, unsigned a, unsigned 
 
 static void deblock_luma(FilterWindow& window, unsigned dir, const Edge* edges, unsigned count) {
     auto& w = window.work;
+    const unsigned n = w.result->ctb;
+    const uint8_t* src4 = window.bank(4).pixels;
+    uint8_t* dst4 = w.reconstructed.pixels;
+    const int s_across = dir ? int(n) : 1;
+    const int s_along = dir ? 1 : int(n);
     for (unsigned i = 0; i < count;) {
         const Edge* batch[32];
         unsigned used = 0;
@@ -190,28 +231,62 @@ static void deblock_luma(FilterWindow& window, unsigned dir, const Edge* edges, 
             if (edges[i].beta && edges[i].tc[0]) batch[used++] = &edges[i];
         if (!used) continue;
         Tiles packet(3);
+        int32_t* in0 = packet.input[0];
+        int32_t* in1 = packet.input[1];
         for (unsigned lane = 0; lane < used; ++lane) {
             const auto& e = *batch[lane];
-            packet.at(1, 0, lane) = e.beta;
-            packet.at(1, 1, lane) = e.tc[0];
-            packet.at(1, 2, lane) = -int(!e.keep_p);
-            packet.at(1, 3, lane) = -int(!e.keep_q);
-            for (unsigned k = 0; k < 4; ++k) {
-                for (int t = 0; t < 4; ++t) {
-                    packet.at(0, 4 * t + k, lane) =
-                        edge_input(window, dir, 0, int(e.across) - 1 - t, e.along + k);
-                    packet.at(0, 16 + 4 * t + k, lane) =
-                        edge_input(window, dir, 0, e.across + t, e.along + k);
+            const unsigned l2 = lane << 1;
+            in1[0 + l2] = e.beta;
+            in1[1 + l2] = e.tc[0];
+            in1[64 + l2] = -int(!e.keep_p);
+            in1[65 + l2] = -int(!e.keep_q);
+            if (e.across > 0 && e.across < n) {
+                const uint8_t* base = src4 + int(e.across) * s_across + int(e.along) * s_along;
+                for (unsigned k = 0; k < 4; ++k) {
+                    const uint8_t* ptr = base + int(k) * s_along;
+                    unsigned ko = ((k & ~1u) << 5) + (k & 1u) + l2;
+                    in0[ko] = ptr[-s_across];
+                    in0[ko + 128] = ptr[-2 * s_across];
+                    in0[ko + 256] = ptr[-3 * s_across];
+                    in0[ko + 384] = ptr[-4 * s_across];
+                    in0[ko + 512] = ptr[0];
+                    in0[ko + 640] = ptr[s_across];
+                    in0[ko + 768] = ptr[2 * s_across];
+                    in0[ko + 896] = ptr[3 * s_across];
+                }
+            } else {
+                for (unsigned k = 0; k < 4; ++k) {
+                    for (int t = 0; t < 4; ++t) {
+                        in0[tile_word(4 * t + k, lane)] =
+                            edge_input(window, dir, 0, int(e.across) - 1 - t, e.along + k);
+                        in0[tile_word(16 + 4 * t + k, lane)] =
+                            edge_input(window, dir, 0, e.across + t, e.along + k);
+                    }
                 }
             }
         }
-        const auto* out = packet.run(w, DeblockY);
+        const int32_t* out = packet.run(w, DeblockY);
         for (unsigned lane = 0; lane < used; ++lane) {
             const auto& e = *batch[lane];
-            for (unsigned k = 0; k < 4; ++k) {
-                for (unsigned t = 0; t < 3; ++t) {
-                    edge_output(w, dir, 0, e.across - 1u - t, e.along + k, out[tile_word(4 * t + k, lane)]);
-                    edge_output(w, dir, 0, e.across + t, e.along + k, out[tile_word(12 + 4 * t + k, lane)]);
+            const unsigned l2 = lane << 1;
+            if (e.across > 0 && e.across < n) {
+                uint8_t* base = dst4 + int(e.across) * s_across + int(e.along) * s_along;
+                for (unsigned k = 0; k < 4; ++k) {
+                    uint8_t* ptr = base + int(k) * s_along;
+                    unsigned ko = ((k & ~1u) << 5) + (k & 1u) + l2;
+                    ptr[-s_across] = out[ko];
+                    ptr[-2 * s_across] = out[ko + 128];
+                    ptr[-3 * s_across] = out[ko + 256];
+                    ptr[0] = out[ko + 384];
+                    ptr[s_across] = out[ko + 512];
+                    ptr[2 * s_across] = out[ko + 640];
+                }
+            } else {
+                for (unsigned k = 0; k < 4; ++k) {
+                    for (unsigned t = 0; t < 3; ++t) {
+                        edge_output(w, dir, 0, e.across - 1u - t, e.along + k, out[tile_word(4 * t + k, lane)]);
+                        edge_output(w, dir, 0, e.across + t, e.along + k, out[tile_word(12 + 4 * t + k, lane)]);
+                    }
                 }
             }
         }
@@ -338,21 +413,69 @@ static void sao_plane(FilterWindow& window, unsigned plane) {
         }
         if (!used) continue;
         Tiles packet(type == 2 ? 15 : 3);
-        for (unsigned lane = 0; lane < 32; ++lane) {
-            if (type == 1) packet.at(1, 0, lane) = sao.band[plane];
-            for (unsigned j = 0; j < 4; ++j)
-                packet.at(type == 2 ? 3 : 1, j + (type == 1), lane) = sao.offset[plane][j];
-        }
-        for (unsigned j = 0; j < used; ++j) {
-            unsigned word = tile_word(j >> 5, j & 31);
-            packet.input[0][word] = src[positions[j]];
-            if (type == 2) {
-                packet.input[1][word] = first_neighbor[j];
-                packet.input[2][word] = second_neighbor[j];
+        int32_t* in0 = packet.input[0];
+        if (type == 2) {
+            int32_t* in1 = packet.input[1];
+            int32_t* in2 = packet.input[2];
+            int32_t* in3 = packet.input[3];
+            int32_t o0 = sao.offset[plane][0], o1 = sao.offset[plane][1];
+            int32_t o2 = sao.offset[plane][2], o3 = sao.offset[plane][3];
+            for (unsigned lane = 0; lane < 32; ++lane) {
+                unsigned l2 = lane << 1;
+                in3[0 + l2] = o0;
+                in3[1 + l2] = o1;
+                in3[64 + l2] = o2;
+                in3[65 + l2] = o3;
+            }
+            unsigned vecs = (used + 31) >> 5;
+            for (unsigned v = 0; v < vecs; ++v) {
+                unsigned rem = used - (v << 5);
+                unsigned lanes = rem < 32 ? rem : 32;
+                unsigned off = ((v & ~1u) << 5) + (v & 1u);
+                int32_t* d0 = in0 + off;
+                int32_t* d1 = in1 + off;
+                int32_t* d2 = in2 + off;
+                const uint16_t* ps = positions + (v << 5);
+                const uint8_t* fn = first_neighbor + (v << 5);
+                const uint8_t* sn = second_neighbor + (v << 5);
+                for (unsigned lane = 0; lane < lanes; ++lane) {
+                    unsigned l2 = lane << 1;
+                    d0[l2] = src[ps[lane]];
+                    d1[l2] = fn[lane];
+                    d2[l2] = sn[lane];
+                }
+            }
+        } else {
+            int32_t* in1 = packet.input[1];
+            int32_t band = sao.band[plane];
+            int32_t o0 = sao.offset[plane][0], o1 = sao.offset[plane][1];
+            int32_t o2 = sao.offset[plane][2], o3 = sao.offset[plane][3];
+            for (unsigned lane = 0; lane < 32; ++lane) {
+                unsigned l2 = lane << 1;
+                in1[0 + l2] = band;
+                in1[1 + l2] = o0;
+                in1[64 + l2] = o1;
+                in1[65 + l2] = o2;
+                in1[128 + l2] = o3;
+            }
+            unsigned vecs = (used + 31) >> 5;
+            for (unsigned v = 0; v < vecs; ++v) {
+                unsigned rem = used - (v << 5);
+                unsigned lanes = rem < 32 ? rem : 32;
+                int32_t* d0 = in0 + ((v & ~1u) << 5) + (v & 1u);
+                const uint16_t* ps = positions + (v << 5);
+                for (unsigned lane = 0; lane < lanes; ++lane) d0[lane << 1] = src[ps[lane]];
             }
         }
-        const auto* out = packet.run(w, (type == 1 ? SaoBand : SaoEdge) + bucket(used));
-        for (unsigned j = 0; j < used; ++j) dst[positions[j]] = take(out, j);
+        const int32_t* out = packet.run(w, (type == 1 ? SaoBand : SaoEdge) + bucket(used));
+        unsigned vecs = (used + 31) >> 5;
+        for (unsigned v = 0; v < vecs; ++v) {
+            unsigned rem = used - (v << 5);
+            unsigned lanes = rem < 32 ? rem : 32;
+            const int32_t* optr = out + ((v & ~1u) << 5) + (v & 1u);
+            const uint16_t* ps = positions + (v << 5);
+            for (unsigned lane = 0; lane < lanes; ++lane) dst[ps[lane]] = optr[lane << 1];
+        }
         if (type == 1) w.result->sao_band += used;
         else w.result->sao_edge += used;
         Tiles::release();
@@ -365,9 +488,12 @@ static void finish_ctu(Work& w, unsigned rs) {
     window.load(4, use_sao, true, true);
     const uint8_t* pixels = window.bank(4).pixels;
     if (use_sao) {
-        copy_pixels(w.reconstructed.pixels, pixels, w.ctu_bytes);
-        for (unsigned p = 0; p < 3; ++p) sao_plane(window, p);
-        pixels = w.reconstructed.pixels;
+        const auto& st = window.bank(4).meta.sao.type;
+        if (st[0] || st[1] || st[2]) {
+            copy_pixels(w.reconstructed.pixels, pixels, w.ctu_bytes);
+            for (unsigned p = 0; p < 3; ++p) sao_plane(window, p);
+            pixels = w.reconstructed.pixels;
+        }
     }
     write_pages<Slot>(w.slots[w.slot], ctu_page(w, rs), w.ctu_bytes / PAGE, pixels);
     finish_writes(w);

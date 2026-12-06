@@ -2,25 +2,24 @@
 
 // Four 16x16 faces carry the 32-lane SFPU vectors.
 static inline unsigned tile_word(unsigned v, unsigned lane) {
-    return 256 * (v / 8) + 64 * ((v % 8) / 2) + v % 2 +
-           16 * (lane / 8) + 2 * (lane % 8);
+    return ((v & ~1u) << 5) | (v & 1u) | (lane << 1);
 }
 
 struct Tiles {
     unsigned mask;
-    volatile int32_t* input[4];
+    int32_t* input[4];
 
     explicit Tiles(unsigned used) : mask(used) {
         for (unsigned i = 0; i < 4; ++i) {
             if (mask & (1u << i)) {
                 unsigned cb = buffer(i);
                 cb_reserve_back(cb, 1);
-                input[i] = reinterpret_cast<volatile int32_t*>(get_write_ptr(cb));
+                input[i] = reinterpret_cast<int32_t*>(get_write_ptr(cb));
             }
         }
     }
 
-    volatile int32_t& at(unsigned cb, unsigned vector, unsigned lane) {
+    int32_t& at(unsigned cb, unsigned vector, unsigned lane) {
         return input[cb][tile_word(vector, lane)];
     }
 
@@ -39,7 +38,7 @@ struct Tiles {
         input[3][word] = d;
     }
 
-    const volatile int32_t* run(Work& w, unsigned op) const {
+    const int32_t* run(Work& w, unsigned op) const {
         asm volatile("fence" ::: "memory");
         for (unsigned i = 0; i < 4; ++i) {
             if (mask & (1u << i)) cb_push_back(buffer(i), 1);
@@ -48,7 +47,8 @@ struct Tiles {
         ++w.result->batches;
         cb_wait_front(16, 1);
         invalidate_l1_cache();
-        return reinterpret_cast<const volatile int32_t*>(get_read_ptr(16));
+        asm volatile("fence" ::: "memory");
+        return reinterpret_cast<const int32_t*>(get_read_ptr(16));
     }
 
     static void release() { cb_pop_front(16, 1); }
@@ -64,6 +64,6 @@ inline unsigned bucket(unsigned count) {
     return code;
 }
 
-inline int32_t take(const volatile int32_t* result, unsigned i) {
+inline int32_t take(const int32_t* result, unsigned i) {
     return result[tile_word(i >> 5, i & 31)];
 }

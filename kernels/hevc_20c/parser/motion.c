@@ -278,6 +278,7 @@ static Vector difference(HevcCabac *c)
     return (Vector){mv[0], mv[1]};
 }
 
+__attribute__((optimize("O2")))
 void hevc_motion(HevcJob *j, HevcCu *cu, unsigned index, unsigned x, unsigned y,
                  unsigned w, unsigned h, unsigned depth)
 {
@@ -334,12 +335,16 @@ void hevc_motion(HevcJob *j, HevcCu *cu, unsigned index, unsigned x, unsigned y,
         p->motion.x[l] = candidate.vec[l].x;
         p->motion.y[l] = candidate.vec[l].y;
     }
-    for (unsigned by = y; by < y + h; by += 4)
-        for (unsigned bx = x; bx < x + w; bx += 4) {
-            HevcCell *cell = hevc_cell(j, bx, by);
-            cell->motion = p->motion;
-            cell->ref[0] = p->ref[0];
-            cell->ref[1] = p->ref[1];
-            cell->ready = 1;
+    unsigned nx = w >> 2;
+    const HevcMotion pm = p->motion;
+    int8_t r0 = p->ref[0], r1 = p->ref[1];
+    for (unsigned by = y; by < y + h; by += 4) {
+        HevcCell *row = hevc_cell(j, x, by);
+        for (unsigned kx = 0; kx < nx; ++kx) {
+            row[kx].motion = pm;
+            row[kx].ref[0] = r0;
+            row[kx].ref[1] = r1;
+            row[kx].ready = 1;
         }
+    }
 }

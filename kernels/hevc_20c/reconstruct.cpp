@@ -1,17 +1,30 @@
 #include "api/dataflow/dataflow_api.h"
 // HEVC_WORKER_SOURCE
 
-static void reconstruct_ctu(Work& w, unsigned rs) {
+static bool reconstruct_ctu(Work& w, unsigned rs, unsigned y, unsigned x,
+                            unsigned prev_rows_above, unsigned cols) {
     w.rs = rs;
     read_ctu_record(w, rs);
     residual(w);
     inter(w);
-    predict(w);
+    if (w.record.has_intra) {
+        if (y > 0 && w.record.needs_above) {
+            unsigned need = prev_rows_above + (x + 2 < cols ? x + 2 : cols);
+            int ready = wait_or_abort(RowProgress, need, WAVE_WAIT_TICKS);
+            if (ready < 0) return false;
+            if (ready == 0) {
+                w.result->status = HEVC_TIMEOUT;
+                return false;
+            }
+        }
+        predict(w);
+    }
     write_pages<Scratch>(w.scratch_address, RAW + ctu_page(w, rs), w.ctu_bytes / PAGE, w.current);
     copy_pixels(w.loop[0].pixels, w.current, w.ctu_bytes);
     w.intra_key[0] = rs;
     finish_writes(w);
     ++w.result->ctus_done;
+    return true;
 }
 
 extern "C" __attribute__((used, noinline)) void reconstruct_picture(Work* work, unsigned rank) {
@@ -36,16 +49,7 @@ extern "C" __attribute__((used, noinline)) void reconstruct_picture(Work* work, 
                     return;
                 }
             }
-            if (y > 0) {
-                unsigned need = prev_rows_above + (x + 2 < r.cols ? x + 2 : r.cols);
-                int ready = wait_or_abort(RowProgress, need, WAVE_WAIT_TICKS);
-                if (ready < 0) return;
-                if (ready == 0) {
-                    r.status = HEVC_TIMEOUT;
-                    return;
-                }
-            }
-            reconstruct_ctu(w, y * r.cols + x);
+            if (!reconstruct_ctu(w, y * r.cols + x, y, x, prev_rows_above, r.cols)) return;
             ++my_ctus;
             if (y + 1 < r.rows) notify(1 + ((y + 1) % workers), RowProgress);
         }
@@ -66,16 +70,18 @@ extern "C" __attribute__((used, noinline)) void reconstruct_picture(Work* work, 
         return;
     }
     unsigned count = r.cols * r.rows;
+    unsigned rs_begin = (index * count) / workers;
+    unsigned rs_end = ((index + 1) * count) / workers;
     if (r.filters & 1) {
         for (unsigned dir = 0; dir < 2; ++dir) {
-            for (unsigned rs = index; rs < count; rs += workers) deblock_ctu(w, rs, dir);
+            for (unsigned rs = rs_begin; rs < rs_end; ++rs) deblock_ctu(w, rs, dir);
             if (!rendezvous(rank, phase++)) {
                 r.status = HEVC_TIMEOUT;
                 return;
             }
         }
     }
-    for (unsigned rs = index; rs < count; rs += workers) {
+    for (unsigned rs = rs_begin; rs < rs_end; ++rs) {
         finish_ctu(w, rs);
         ++r.ctus_done;
     }

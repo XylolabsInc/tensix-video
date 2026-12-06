@@ -21,7 +21,7 @@ enum Op {
     RefWeak = 30, RefStrong = 36, Pcm = 42, DcAverage = 48, SmoothTest = 52,
     Dct4 = 53, Dst4 = 54, Dct8 = 55, Planar = 61,
     Fir = 65, Average = 73, Weight = 79, AddResidual = 85,
-    DeblockY = 91, DeblockC = 92, SaoBand = 97, SaoEdge = 103,
+    DeblockY = 91, DeblockC = 92, SaoBand = 97, SaoEdge = 103, Fir4 = 109,
 };
 
 enum BlockFlag { Coded = 1, Skip = 2, Bypass = 4, Raw = 8, Inter = 16 };
@@ -96,6 +96,7 @@ struct alignas(PAGE) ReconConfig {
 
 struct alignas(PAGE) CtuRecord {
     unsigned block_count, pu_count, sample_count, ref_count, last_level, weighted;
+    uint8_t has_intra, needs_above;
     uint8_t ref_slot[2][HEVC_REFS], denom[2];
     HevcWeight weight[2][HEVC_REFS];
     alignas(PAGE) Block blocks[MAX_BLOCKS];

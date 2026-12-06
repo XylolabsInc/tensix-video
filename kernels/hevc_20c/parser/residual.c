@@ -5,12 +5,32 @@ static const uint8_t sig4[16] = {
     0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8
 };
 
-static unsigned scan_pos(unsigned side, unsigned scan, unsigned i)
+/* Precomputed up-right diagonal scan orders for 2x2, 4x4, and 8x8 grids. */
+static const uint8_t diag2[4] = {0, 2, 1, 3};
+static const uint8_t diag4[16] = {
+    0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15
+};
+static const uint8_t diag8[64] = {
+    0, 8, 1, 16, 9, 2, 24, 17, 10, 3, 32, 25, 18, 11, 4, 40,
+    33, 26, 19, 12, 5, 48, 41, 34, 27, 20, 13, 6, 56, 49, 42, 35,
+    28, 21, 14, 7, 57, 50, 43, 36, 29, 22, 15, 58, 51, 44, 37, 30,
+    23, 59, 52, 45, 38, 31, 60, 53, 46, 39, 61, 54, 47, 62, 55, 63
+};
+
+static inline unsigned scan_pos_fast(unsigned side, unsigned scan, unsigned i)
 {
-    if (scan == 0)
+    if (scan == 0) {
+        if (side == 1) return 0;
+        if (side == 2) return diag2[i];
+        if (side == 4) return diag4[i];
+        if (side == 8) return diag8[i];
         return hevc_diagonal(side, i);
-    if (scan == 2)
-        return (i % side) * side + i / side;
+    }
+    if (scan == 2) {
+        unsigned mask = side - 1;
+        unsigned sh = side == 1 ? 0 : side == 2 ? 1 : side == 4 ? 2 : 3;
+        return ((i & mask) << sh) + (i >> sh);
+    }
     return i;
 }
 
@@ -65,12 +85,13 @@ static uint32_t level_remainder(HevcCabac *c, unsigned rice)
     return (prefix << rice) + hevc_bypass_bits(c, rice);
 }
 
-static unsigned coefficient_pos(unsigned side, unsigned group_side, unsigned g,
-                                unsigned n)
+static inline unsigned coefficient_pos(unsigned log2, unsigned g_log2, unsigned g,
+                                       unsigned n)
 {
-    unsigned x = (g % group_side) * 4 + (n & 3);
-    unsigned y = (g / group_side) * 4 + (n >> 2);
-    return y * side + x;
+    unsigned g_mask = (1u << g_log2) - 1;
+    unsigned x = ((g & g_mask) << 2) + (n & 3);
+    unsigned y = ((g >> g_log2) << 2) + (n >> 2);
+    return (y << log2) + x;
 }
 
 static void group_levels(HevcJob *j, unsigned set, unsigned chroma, unsigned hide,
@@ -113,12 +134,14 @@ static void group_levels(HevcJob *j, unsigned set, unsigned chroma, unsigned hid
     }
 }
 
+__attribute__((optimize("O2")))
 void hevc_residual(HevcJob *j, const HevcCu *cu, HevcTb *tb, unsigned intra_mode)
 {
     HevcCabac *c = &j->cabac;
     unsigned log2 = tb->log2_size, side = 1u << log2;
     unsigned chroma = tb->component != 0;
-    unsigned group_side = side / 4;
+    unsigned g_log2 = log2 - 2, group_side = 1u << g_log2;
+    unsigned g_mask = group_side - 1, s_mask = side - 1;
     unsigned scan = 0;
     if (cu->pred == HEVC_INTRA && (log2 == 2 || (log2 == 3 && !chroma))) {
         if (intra_mode >= 6 && intra_mode <= 14)
@@ -142,14 +165,15 @@ void hevc_residual(HevcJob *j, const HevcCu *cu, HevcTb *tb, unsigned intra_mode
         return;
     }
     uint8_t groups[64], inner[16], coded[64];
-    hevc_clear(coded, sizeof(coded));
+    unsigned g_count = group_side * group_side;
+    hevc_clear(coded, g_count);
     hevc_clear(j->levels, side * side * sizeof(j->levels[0]));
-    for (unsigned i = 0; i < group_side * group_side; ++i)
-        groups[i] = scan_pos(group_side, scan, i);
+    for (unsigned i = 0; i < g_count; ++i)
+        groups[i] = scan_pos_fast(group_side, scan, i);
     for (unsigned i = 0; i < 16; ++i)
-        inner[i] = scan_pos(4, scan, i);
+        inner[i] = scan_pos_fast(4, scan, i);
     unsigned last_group = 0, last = 0;
-    unsigned xy_group = (y >> 2) * group_side + (x >> 2);
+    unsigned xy_group = ((y >> 2) << g_log2) + (x >> 2);
     unsigned xy_inner = ((y & 3) << 2) + (x & 3);
     while (groups[last_group] != xy_group)
         ++last_group;
@@ -158,7 +182,7 @@ void hevc_residual(HevcJob *j, const HevcCu *cu, HevcTb *tb, unsigned intra_mode
 
     unsigned previous = 1;
     for (int g = (int)last_group; g >= 0 && !c->bits.error; --g) {
-        unsigned group = groups[g], gx = group % group_side, gy = group / group_side;
+        unsigned group = groups[g], gx = group & g_mask, gy = group >> g_log2;
         unsigned nearby = (gx + 1 < group_side ? coded[group + 1] : 0) |
                           (gy + 1 < group_side ? coded[group + group_side] << 1 : 0);
         unsigned infer_dc = g != 0 && (unsigned)g != last_group;
@@ -167,7 +191,7 @@ void hevc_residual(HevcJob *j, const HevcCu *cu, HevcTb *tb, unsigned intra_mode
             continue;
         uint16_t raster[16];
         for (unsigned i = 0; i < 16; ++i)
-            raster[i] = coefficient_pos(side, group_side, group, inner[i]);
+            raster[i] = coefficient_pos(log2, g_log2, group, inner[i]);
         uint8_t positions[16];
         unsigned count = 0;
         int n = 15;
@@ -178,7 +202,7 @@ void hevc_residual(HevcJob *j, const HevcCu *cu, HevcTb *tb, unsigned intra_mode
         for (; n >= 0; --n) {
             unsigned p = raster[n];
             if ((n == 0 && infer_dc && count == 0) ||
-                hevc_cabac_decision(c, sig_context(log2, scan, chroma, p % side, p / side, nearby)))
+                hevc_cabac_decision(c, sig_context(log2, scan, chroma, p & s_mask, p >> log2, nearby)))
                 positions[count++] = n;
         }
         if (count) {

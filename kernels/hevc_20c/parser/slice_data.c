@@ -195,13 +195,15 @@ static void intra_predict(HevcJob *j, HevcCu *cu)
         unsigned code = prev[i] ? hevc_unary(c, 2) : hevc_bypass_bits(c, 5);
         unsigned mode = intra_mode(j, x, y, prev[i], code);
         cu->pu[i].luma_mode = mode;
-        for (unsigned by = y; by < y + n; by += 4)
-            for (unsigned bx = x; bx < x + n; bx += 4) {
-                HevcCell *cell = hevc_cell(j, bx, by);
-                cell->intra = 1;
-                cell->mode = mode;
-                cell->ready = 1;
+        unsigned nx = n >> 2;
+        for (unsigned by = y; by < y + n; by += 4) {
+            HevcCell *row = hevc_cell(j, x, by);
+            for (unsigned kx = 0; kx < nx; ++kx) {
+                row[kx].intra = 1;
+                row[kx].mode = mode;
+                row[kx].ready = 1;
             }
+        }
     }
     static const uint8_t fixed[4] = {0, 26, 10, 1};
     unsigned chroma = cu->pu[0].luma_mode;
@@ -363,6 +365,7 @@ static void pcm(HevcJob *j, const HevcCu *cu)
     hevc_cabac_restart(&j->cabac);
 }
 
+__attribute__((optimize("O2")))
 static void coding_unit(HevcJob *j, unsigned x, unsigned y, unsigned log2, unsigned depth,
                         const HevcCell *left, const HevcCell *above)
 {
@@ -413,19 +416,22 @@ static void coding_unit(HevcJob *j, unsigned x, unsigned y, unsigned log2, unsig
     if (c->bits.error)
         return;
     cu.qp = j->qp;
-    unsigned n = 1u << log2;
-    for (unsigned by = y; by < y + n; by += 4)
-        for (unsigned bx = x; bx < x + n; bx += 4) {
-            HevcCell *cell = hevc_cell(j, bx, by);
-            cell->qp = cu.qp;
-            cell->skip = cu.pred == HEVC_SKIP;
-            if (cu.pcm) {
-                cell->intra = 1;
-                cell->mode = 1;
+    unsigned n = 1u << log2, nx = n >> 2;
+    uint8_t is_skip = cu.pred == HEVC_SKIP;
+    uint8_t is_pcm = cu.pcm;
+    for (unsigned by = y; by < y + n; by += 4) {
+        HevcCell *row = hevc_cell(j, x, by);
+        for (unsigned kx = 0; kx < nx; ++kx) {
+            row[kx].qp = cu.qp;
+            row[kx].skip = is_skip;
+            if (is_pcm) {
+                row[kx].intra = 1;
+                row[kx].mode = 1;
             }
-            cell->depth = depth;
-            cell->ready = 1;
+            row[kx].depth = depth;
+            row[kx].ready = 1;
         }
+    }
     if (j->sink.cu)
         j->sink.cu(j->sink.opaque, &cu);
 }
@@ -532,6 +538,7 @@ static HevcStatus end_substream(const HevcCabac *c, unsigned last)
     return HEVC_END;
 }
 
+__attribute__((optimize("O2")))
 HevcStatus hevc_job_ctu(HevcJob *j, HevcSync *wpp_save)
 {
     if (j->done)

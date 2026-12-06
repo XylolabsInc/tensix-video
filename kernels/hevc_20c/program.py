@@ -307,11 +307,11 @@ def planar(n):
     return p
 
 
-def fir(vectors, second):
+def fir(vectors, second, taps=8):
     p = SFPU()
     for v in range(vectors):
         p.immediate(0, 0)
-        for t in range(8):
+        for t in range(taps):
             p.load(1, (A if t < 4 else B) + (t % 4) * vectors + v)
             p.load(2, C + t)
             p.mul24(1, 1, 2)
@@ -400,6 +400,7 @@ def program_image():
         deblock_luma(),
         *(deblock_chroma(n) for n in BUCKETS[:5]),
         *(sao(n, edge) for edge in (False, True) for n in BUCKETS),
+        *(fir(n, second, taps=4) for second in (False, True) for n in BUCKETS[:4]),
     ]
     image = [0] * (2 * len(programs))
     for i, p in enumerate(programs):

@@ -164,28 +164,47 @@ static void planar_blocks(Work& w, unsigned level, unsigned log2) {
     for (unsigned i = 0; i < count; i += capacity) {
         unsigned blocks = count - i < capacity ? count - i : capacity;
         Tiles packet(15);
+        int32_t* in0 = packet.input[0];
+        int32_t* in1 = packet.input[1];
+        int32_t* in2 = packet.input[2];
+        int32_t* in3 = packet.input[3];
         for (unsigned j = 0; j < blocks; ++j) {
             const auto& b = w.record.blocks[w.batch[i + j]];
             const auto* center = reference_center(w, b);
+            const bool coded = (b.flags & Coded) != 0;
+            const int16_t* smp = w.record.samples + b.sample;
+            const int32_t tr = center[n + 1], bl = center[-int(n) - 1];
             for (unsigned x = 0; x < n; ++x) {
-                unsigned lane = j * n + x;
-                packet.at(0, 0, lane) = center[x + 1];
-                packet.at(2, 0, lane) = center[n + 1];
-                packet.at(2, 1, lane) = center[-int(n) - 1];
-                packet.at(2, 2, lane) = x + 1;
-                for (unsigned y = 0; y < n; ++y) {
-                    packet.at(1, y, lane) = center[-int(y) - 1];
-                    packet.at(3, y, lane) = b.flags & Coded ? w.record.samples[b.sample + y * n + x] : 0;
+                unsigned l2 = (j * n + x) << 1;
+                in0[l2] = center[x + 1];
+                in2[0 + l2] = tr;
+                in2[1 + l2] = bl;
+                in2[64 + l2] = int32_t(x + 1);
+                if (coded) {
+                    for (unsigned y = 0; y < n; ++y) {
+                        unsigned word = ((y & ~1u) << 5) | (y & 1u) | l2;
+                        in1[word] = center[-int(y) - 1];
+                        in3[word] = smp[y * n + x];
+                    }
+                } else {
+                    for (unsigned y = 0; y < n; ++y) {
+                        unsigned word = ((y & ~1u) << 5) | (y & 1u) | l2;
+                        in1[word] = center[-int(y) - 1];
+                        in3[word] = 0;
+                    }
                 }
             }
         }
-        const auto* out = packet.run(w, Planar + log2 - 2);
+        const int32_t* out = packet.run(w, Planar + log2 - 2);
         for (unsigned j = 0; j < blocks; ++j) {
             const auto& b = w.record.blocks[w.batch[i + j]];
             auto* pixels = block_pixels(w, b);
             unsigned stride = w.result->ctb >> (b.plane != 0);
+            unsigned base_l2 = (j * n) << 1;
             for (unsigned y = 0; y < n; ++y) {
-                for (unsigned x = 0; x < n; ++x) pixels[y * stride + x] = out[tile_word(y, j * n + x)];
+                const int32_t* s = out + ((y & ~1u) << 5) + (y & 1u) + base_l2;
+                uint8_t* d = pixels + y * stride;
+                for (unsigned x = 0; x < n; ++x) d[x] = s[x << 1];
             }
         }
         Tiles::release();
@@ -234,8 +253,14 @@ static void stage_prediction(Work& w, const Block& b, Tiles& packet, unsigned st
             for (int i = -1; i > low; --i) main[i] = center[-direction * ((i * inv + 128) >> 8)];
         }
     }
+    int32_t* in0 = packet.input[0];
+    int32_t* in1 = packet.input[1];
+    int32_t* in2 = packet.input[2];
+    int32_t* in3 = packet.input[3];
+    const bool coded = (b.flags & Coded) != 0;
+    unsigned idx = start;
     for (unsigned y = 0; y < n; ++y) {
-        for (unsigned x = 0; x < n; ++x) {
+        for (unsigned x = 0; x < n; ++x, ++idx) {
             unsigned k = y * n + x;
             int a, b_sample, c;
             if constexpr (op == Angular) {
@@ -254,7 +279,11 @@ static void stage_prediction(Work& w, const Block& b, Tiles& packet, unsigned st
                 b_sample = boundary && x == 0 ? center[-int(y) - 1] : a;
                 c = boundary && y == 0 ? center[x + 1] : a;
             }
-            packet.put(start + k, a, b_sample, c, b.flags & Coded ? values[k] : 0);
+            unsigned word = tile_word(idx >> 5, idx & 31);
+            in0[word] = a;
+            in1[word] = b_sample;
+            in2[word] = c;
+            in3[word] = coded ? values[k] : 0;
         }
     }
 }
@@ -275,14 +304,16 @@ static void flat_prediction(Work& w, unsigned level) {
             stage_prediction<op>(w, b, packet, used);
             used += area;
         }
-        const auto* out = packet.run(w, op + bucket(used));
+        const int32_t* out = packet.run(w, op + bucket(used));
         used = 0;
         for (unsigned j = first; j < i; ++j) {
             const auto& b = w.record.blocks[w.batch[j]];
             auto* pixels = block_pixels(w, b);
-            unsigned stride = w.result->ctb >> (b.plane != 0);
-            for (unsigned y = 0; y < b.side(); ++y) {
-                for (unsigned x = 0; x < b.side(); ++x) pixels[y * stride + x] = take(out, used++);
+            unsigned n = b.side(), stride = w.result->ctb >> (b.plane != 0);
+            for (unsigned y = 0; y < n; ++y) {
+                uint8_t* d = pixels + y * stride;
+                for (unsigned x = 0; x < n; ++x, ++used)
+                    d[x] = out[tile_word(used >> 5, used & 31)];
             }
         }
         Tiles::release();
@@ -290,29 +321,39 @@ static void flat_prediction(Work& w, unsigned level) {
 }
 
 static void predict(Work& w) {
-    bool has_intra = false;
-    for (unsigned i = 0; i < w.record.block_count; ++i) {
-        if (!(w.record.blocks[i].flags & Inter)) {
-            has_intra = true;
-            break;
-        }
-    }
-    if (!has_intra) return;
     for (unsigned level = 0; level <= w.record.last_level; ++level) {
+        unsigned lmask = 0;
         for (unsigned i = 0; i < w.record.block_count; ++i) {
             auto& b = w.record.blocks[i];
-            if (b.level == level && !(b.flags & (Raw | Inter))) gather(w, b);
+            if (b.level != level || (b.flags & Inter)) continue;
+            if (b.flags & Raw) {
+                lmask |= 1u << 15;
+                continue;
+            }
+            gather(w, b);
+            if (b.filter == Weak) {
+                lmask |= 2u;
+                if (b.log2 == 5) lmask |= 1u;
+            }
+            Op op = prediction_op(b);
+            if (op == Planar) lmask |= 1u << (8 + b.log2 - 2);
+            else if (op == DcRecon) lmask |= (1u << (4 + b.log2 - 2)) | (1u << 14);
+            else if (op == Axis) lmask |= 1u << 13;
+            else lmask |= 1u << 12;
         }
-        choose_strong(w, level);
-        filter_refs(w, level, Weak);
-        filter_refs(w, level, Strong);
+        if (!lmask) continue;
+        if (lmask & 1u) choose_strong(w, level);
+        if (lmask & 2u) {
+            filter_refs(w, level, Weak);
+            if (lmask & 1u) filter_refs(w, level, Strong);
+        }
         for (unsigned log2 = 2; log2 <= 5; ++log2) {
-            dc_averages(w, level, log2);
-            planar_blocks(w, level, log2);
+            if (lmask & (1u << (4 + log2 - 2))) dc_averages(w, level, log2);
+            if (lmask & (1u << (8 + log2 - 2))) planar_blocks(w, level, log2);
         }
-        flat_prediction<Angular>(w, level);
-        flat_prediction<Axis>(w, level);
-        flat_prediction<DcRecon>(w, level);
-        flat_prediction<Pcm>(w, level);
+        if (lmask & (1u << 12)) flat_prediction<Angular>(w, level);
+        if (lmask & (1u << 13)) flat_prediction<Axis>(w, level);
+        if (lmask & (1u << 14)) flat_prediction<DcRecon>(w, level);
+        if (lmask & (1u << 15)) flat_prediction<Pcm>(w, level);
     }
 }

@@ -1,10 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-"""Container framing. Coded payloads, including hidden pictures, go to the device."""
+"""Container framing for VP9, H.264, HEVC, and AV1 bitstreams."""
 
 import re
 import struct
+
+_IVF_FOURCC_TO_CODEC = {
+    b"VP90": "vp9",
+    b"AV01": "av1",
+}
+
+_WEBM_CODEC_ID_TO_CODEC = {
+    b"V_VP9": "vp9",
+    b"V_AV1": "av1",
+}
 
 
 def split_superframe(packet):
@@ -31,12 +41,36 @@ def split_superframe(packet):
         raise ValueError("VP9 superframe sizes do not cover the packet")
 
 
-def ivf_packets(data):
-    if len(data) < 32:
-        raise ValueError("truncated IVF header")
-    magic, version, offset, fourcc = struct.unpack_from("<4sHH4s", data)
-    if (magic, version, fourcc) != (b"DKIF", 0, b"VP90") or not 32 <= offset <= len(data):
-        raise ValueError("expected a VP9 IVF stream")
+def write_ivf_header(fourcc, width, height, fps_num=30, fps_den=1, frames=0):
+    """Build a 32-byte IVF stream header for VP9 ('VP90') or AV1 ('AV01')."""
+    if isinstance(fourcc, str):
+        fourcc = fourcc.encode("ascii")
+    if len(fourcc) != 4:
+        raise ValueError("IVF FourCC must be 4 ASCII bytes")
+    if not (1 <= width <= 0xFFFF and 1 <= height <= 0xFFFF):
+        raise ValueError("IVF dimensions must be in 1..65535")
+    if fps_num <= 0 or fps_den <= 0:
+        raise ValueError("IVF frame rate numerator and denominator must be positive")
+    return struct.pack(
+        "<4sHH4sHHIII4x",
+        b"DKIF",
+        0,
+        32,
+        fourcc,
+        width,
+        height,
+        fps_num,
+        fps_den,
+        frames,
+    )
+
+
+def write_ivf_frame(payload, pts=0):
+    """Build an IVF frame packet (12-byte header followed by coded payload)."""
+    return struct.pack("<IQ", len(payload), pts) + payload
+
+
+def _iter_ivf_packets(data, offset):
     while offset < len(data):
         if offset + 12 > len(data):
             raise ValueError("truncated IVF packet header")
@@ -46,6 +80,23 @@ def ivf_packets(data):
             raise ValueError("invalid IVF packet size")
         yield data[offset:offset + size]
         offset += size
+
+
+def ivf_codec_packets(data):
+    """Parse an IVF stream carrying VP90 or AV01 and return (codec, packet_iter)."""
+    if len(data) < 32:
+        raise ValueError("truncated IVF header")
+    magic, version, offset, fourcc = struct.unpack_from("<4sHH4s", data)
+    codec = _IVF_FOURCC_TO_CODEC.get(fourcc)
+    if (magic, version) != (b"DKIF", 0) or codec is None or not 32 <= offset <= len(data):
+        raise ValueError("expected a VP9 or AV1 IVF stream")
+    return codec, _iter_ivf_packets(data, offset)
+
+
+def ivf_packets(data):
+    """Yield coded frame payloads from a VP9 or AV1 IVF stream."""
+    _, packets = ivf_codec_packets(data)
+    yield from packets
 
 
 def _vint(data, at, end, *, identifier=False):
@@ -121,8 +172,9 @@ def _block_packets(data, start, stop, track):
         at += size
 
 
-def webm_packets(data):
+def _scan_ebml_video_track(data, allowed_codec_ids):
     track = None
+    codec = None
     children = [_elements(data, 0, len(data))]
     while children:
         item = next(children[-1], None)
@@ -130,23 +182,54 @@ def webm_packets(data):
             children.pop()
             continue
         kind, start, stop = item
-        if kind in (0x18538067, 0x1654AE6B, 0x1F43B675, 0xA0):
+        if kind in (0x18538067, 0x1654AE6B):
             children.append(_elements(data, start, stop))
         elif kind == 0xAE:
             fields = {k: data[a:b] for k, a, b in _elements(data, start, stop)}
-            if fields.get(0x86) == b"V_VP9" and track is None:
+            codec_id = fields.get(0x86)
+            if codec_id in allowed_codec_ids and 0xD7 in fields and track is None:
                 track = int.from_bytes(fields[0xD7], "big")
+                codec = allowed_codec_ids[codec_id]
+                break
+    return codec, track
+
+
+def _iter_ebml_packets(data, track):
+    children = [_elements(data, 0, len(data))]
+    while children:
+        item = next(children[-1], None)
+        if item is None:
+            children.pop()
+            continue
+        kind, start, stop = item
+        if kind in (0x18538067, 0x1F43B675, 0xA0):
+            children.append(_elements(data, start, stop))
         elif kind in (0xA1, 0xA3):
             yield from _block_packets(data, start, stop, track)
-    if track is None:
-        raise ValueError("WebM has no VP9 video track")
+
+
+def webm_codec_packets(data, *, allowed_codecs=None):
+    """Parse a WebM/Matroska stream with a V_VP9 or V_AV1 track."""
+    allowed = _WEBM_CODEC_ID_TO_CODEC
+    if allowed_codecs is not None:
+        allowed = {k: v for k, v in _WEBM_CODEC_ID_TO_CODEC.items() if v in allowed_codecs}
+    codec, track = _scan_ebml_video_track(data, allowed)
+    if track is None or codec is None:
+        raise ValueError("WebM/Matroska has no supported VP9 or AV1 video track")
+    return codec, _iter_ebml_packets(data, track)
+
+
+def webm_packets(data):
+    """Yield coded packets from a WebM/Matroska V_VP9 or V_AV1 track."""
+    _, packets = webm_codec_packets(data)
+    yield from packets
 
 
 _PREFIX = re.compile(rb"\x00{2,}\x01")
 
 
 def annex_b_units(data):
-    """Group consecutive slices in the supported raster-ordered Annex B subset."""
+    """Group consecutive H.264 slices in raster-ordered Annex B access units."""
     starts = iter(_PREFIX.finditer(data))
     nal = next(starts, None)
     if not nal or any(data[:nal.start()]):
@@ -173,11 +256,176 @@ def annex_b_units(data):
         yield data[begin:]
 
 
-def stream_units(data):
-    if data.startswith(b"DKIF"):
-        packets = ivf_packets(data)
-    elif data.startswith(b"\x1a\x45\xdf\xa3"):
-        packets = webm_packets(data)
-    else:
+def hevc_annex_b_units(data):
+    """Group HEVC Annex B NAL units into picture access units."""
+    starts = iter(_PREFIX.finditer(data))
+    nal = next(starts, None)
+    if not nal or any(data[:nal.start()]):
+        raise ValueError("missing HEVC Annex B start code")
+    begin, have_vcl = 0, False
+    while nal:
+        following = next(starts, None)
+        end = following.start() if following else len(data)
+        head = nal.end()
+        if head + 2 > end or (data[head] & 0x80):
+            raise ValueError("invalid HEVC Annex B NAL header")
+        nal_type = (data[head] >> 1) & 0x3F
+        vcl = nal_type <= 21
+        if vcl and head + 2 >= end:
+            raise ValueError("missing HEVC slice segment header")
+        first_slice = vcl and bool(data[head + 2] & 0x80)
+        au_prefix = nal_type in (32, 33, 34, 35, 39) or (41 <= nal_type <= 44) or (48 <= nal_type <= 55)
+        if have_vcl and (au_prefix or first_slice):
+            yield data[begin:nal.start()]
+            begin, have_vcl = nal.start(), False
+        have_vcl |= vcl
+        nal = following
+    if begin < len(data):
+        yield data[begin:]
+
+
+def _read_leb128(data, pos):
+    value = 0
+    for i in range(8):
+        if pos + i >= len(data):
+            raise ValueError("truncated AV1 OBU LEB128 size")
+        byte = data[pos + i]
+        value |= (byte & 0x7F) << (7 * i)
+        if not (byte & 0x80):
+            return value, pos + i + 1
+    raise ValueError("invalid AV1 OBU LEB128 size")
+
+
+def av1_obu_units(data):
+    """Split a low-overhead AV1 OBU bitstream into temporal units."""
+    if not data:
+        raise ValueError("empty AV1 OBU stream")
+    pos = 0
+    end = len(data)
+    begin = 0
+    have_frame = False
+    seen_td = False
+    while pos < end:
+        obu_start = pos
+        hdr = data[pos]
+        pos += 1
+        if hdr & 0x80:
+            raise ValueError("invalid AV1 OBU forbidden bit")
+        obu_type = (hdr >> 3) & 0x0F
+        has_ext = bool(hdr & 0x04)
+        has_size = bool(hdr & 0x02)
+        if has_ext:
+            if pos >= end:
+                raise ValueError("truncated AV1 OBU extension header")
+            pos += 1
+        if not has_size:
+            raise ValueError("AV1 raw OBU framing requires obu_has_size_field=1")
+        obu_size, pos = _read_leb128(data, pos)
+        if pos + obu_size > end:
+            raise ValueError("truncated AV1 OBU payload")
+        pos += obu_size
+
+        is_td = obu_type == 2
+        is_seq = obu_type == 1
+        is_frame = obu_type in (3, 6)
+
+        if is_td:
+            seen_td = True
+            if obu_start > begin:
+                yield data[begin:obu_start]
+                begin = obu_start
+                have_frame = False
+        elif have_frame and (is_seq or (is_frame and not seen_td)):
+            yield data[begin:obu_start]
+            begin = obu_start
+            have_frame = False
+
+        have_frame |= is_frame
+
+    if begin < end:
+        yield data[begin:end]
+
+
+def _looks_like_hevc_annex_b(data):
+    """Return True if leading Annex B NAL units match HEVC VPS/SPS/PPS headers."""
+    for idx, match in enumerate(_PREFIX.finditer(data)):
+        if idx >= 4:
+            break
+        head = match.end()
+        if head + 2 > len(data):
+            return False
+        b0, b1 = data[head], data[head + 1]
+        if b0 & 0x80:
+            return False
+        nal_type = (b0 >> 1) & 0x3F
+        layer_id = ((b0 & 0x01) << 5) | (b1 >> 3)
+        tid_plus1 = b1 & 0x07
+        if nal_type in (32, 33, 34) and layer_id == 0 and tid_plus1 >= 1:
+            return True
+        if (b0 & 0x1F) in (5, 7, 8):
+            return False
+    return False
+
+
+def _looks_like_av1_obu(data):
+    if len(data) < 2:
+        return False
+    hdr = data[0]
+    if hdr & 0x80:
+        return False
+    obu_type = (hdr >> 3) & 0x0F
+    has_size = bool(hdr & 0x02)
+    return has_size and obu_type in (1, 2)
+
+
+def stream_units(data, codec=None):
+    """Auto-detect or parse coded picture units for vp9, h264, hevc, or av1."""
+    req = None if codec in (None, "", "auto") else str(codec).lower()
+    if req not in (None, "vp9", "h264", "hevc", "av1"):
+        raise ValueError(f"unsupported codec {codec!r}")
+
+    if req is None:
+        if data.startswith(b"DKIF"):
+            detected, packets = ivf_codec_packets(data)
+            if detected == "vp9":
+                return "vp9", (frame for packet in packets for frame in split_superframe(packet))
+            return "av1", packets
+        if data.startswith(b"\x1a\x45\xdf\xa3"):
+            detected, packets = webm_codec_packets(data)
+            if detected == "vp9":
+                return "vp9", (frame for packet in packets for frame in split_superframe(packet))
+            return "av1", packets
+        if _PREFIX.match(data):
+            if _looks_like_hevc_annex_b(data):
+                return "hevc", hevc_annex_b_units(data)
+            return "h264", annex_b_units(data)
+        if _looks_like_av1_obu(data):
+            return "av1", av1_obu_units(data)
         return "h264", annex_b_units(data)
-    return "vp9", (frame for packet in packets for frame in split_superframe(packet))
+
+    if req == "vp9":
+        if data.startswith(b"DKIF"):
+            detected, packets = ivf_codec_packets(data)
+            if detected != "vp9":
+                raise ValueError(f"expected a VP9 IVF stream, got {detected}")
+        elif data.startswith(b"\x1a\x45\xdf\xa3"):
+            _, packets = webm_codec_packets(data, allowed_codecs={"vp9"})
+        else:
+            raise ValueError("VP9 input must be an IVF or WebM/Matroska stream")
+        return "vp9", (frame for packet in packets for frame in split_superframe(packet))
+
+    if req == "av1":
+        if data.startswith(b"DKIF"):
+            detected, packets = ivf_codec_packets(data)
+            if detected != "av1":
+                raise ValueError(f"expected an AV1 IVF stream, got {detected}")
+            return "av1", packets
+        if data.startswith(b"\x1a\x45\xdf\xa3"):
+            _, packets = webm_codec_packets(data, allowed_codecs={"av1"})
+            return "av1", packets
+        return "av1", av1_obu_units(data)
+
+    if req == "hevc":
+        return "hevc", hevc_annex_b_units(data)
+
+    return "h264", annex_b_units(data)

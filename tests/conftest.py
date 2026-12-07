@@ -6,7 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from scripts.streams import DEFAULT, H264, STAGES, VP9
+from scripts.streams import AV1, DEFAULT, H264, HEVC, STAGES, VP9
+
+ALL_STREAMS = sorted(VP9.keys() | H264.keys() | HEVC.keys() | AV1.keys())
+
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "first_idr: compare the first IDR and drain the decoder")
@@ -16,7 +19,8 @@ def pytest_addoption(parser):
     parser.addoption("--streams-dir", type=Path, default=os.environ.get("TENSIX_VIDEO_STREAMS"))
     parser.addoption("--full", action="store_true")
     parser.addoption("--h264-max-mbs", type=int, help="exercise a fixed H.264 macroblock capacity")
-    parser.addoption("--stream", action="append", choices=sorted(VP9.keys() | H264.keys()))
+    parser.addoption("--max-frames", type=int, default=None, help="cap compared displayed frames per stream")
+    parser.addoption("--stream", action="append", choices=ALL_STREAMS)
     parser.addoption("--stage", choices=list(STAGES))
 
 
@@ -27,7 +31,7 @@ def pytest_generate_tests(metafunc):
             raise pytest.UsageError("select one of --stream, --stage and --full")
         streams = option("--stream") or STAGES.get(option("--stage"))
         if streams is None:
-            streams = [*VP9, *H264] if option("--full") else [
+            streams = [*VP9, *H264, *HEVC, *AV1] if option("--full") else [
                 pytest.param(name, id=name + "-first-idr", marks=pytest.mark.first_idr)
                 if name == "ba1-d" else name for name in DEFAULT
             ]

@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tensix-video"
 version = "0.1.0"
-description = "VP9 and H.264 decoding and H.264 encoding on Tenstorrent Tensix"
+description = "VP9, H.264, HEVC, and AV1 decoding and encoding on Tenstorrent Tensix"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = ["ttnn==0.81.1"]

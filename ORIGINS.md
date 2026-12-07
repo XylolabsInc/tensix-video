@@ -14,8 +14,8 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 
 | File | Class | Source | Lines compared | Lines in tt-metal | Notes |
 |---|---|---|---:|---:|---|
-| `ORIGINS.md` | ours |  | 291 | 1 | file classes and line counts |
-| `README.md` | ours |  | 50 | 3 | documentation |
+| `ORIGINS.md` | ours |  | 292 | 1 | file classes and line counts |
+| `README.md` | ours |  | 56 | 3 | documentation |
 | `.gitignore` | ours |  | 1 | 1 |  |
 | `.gitmodules` | ours |  | 3 | 1 | submodule pointer to the FFmpeg fork |
 | `COPYING.LGPLv2.1` | copied from FFmpeg | FFmpeg COPYING.LGPLv2.1 (license text) | 393 | 4 |  |
@@ -257,7 +257,7 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `libtensixvideo/tests/mock_plugin.py` | ours |  | 18 | 3 | test worker |
 | `libtensixvideo/tests/test_api.c` | ours |  | 135 | 1 | C API test |
 | `libtensixvideo/worker/tensix_video_worker.py` | ours |  | 549 | 12 | Python worker behind the C API |
-| `parsers/README.md` | ours |  | 28 | 1 | entry points, record format, validation |
+| `parsers/README.md` | ours |  | 47 | 2 | entry points, record format, validation |
 | `parsers/h264/cabac_tables.inc` | ours, tables from the specification | ITU-T H.264 (06/2026), Tables 9-12 to 9-24 and 9-43 to 9-45 | 488 | 1 | CABAC context initialization, range and state tables, transcribed |
 | `parsers/h264/cavlc_tables.inc` | ours, tables from the specification | ITU-T H.264 (06/2026), Tables 9-4, 9-5 and 9-7 to 9-10 | 37 | 1 | coded block pattern and CAVLC code tables, transcribed |
 | `parsers/h264/h264.c` | ours |  | 700 | 6 | H.264 parser |
@@ -266,13 +266,13 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `parsers/vp9/vp9.c` | ours |  | 596 | 1 | VP9 parser |
 | `parsers/vp9/vp9.h` | ours |  | 28 | 1 | VP9 parser interface |
 | `pyproject.toml` | ours |  | 21 | 2 | package metadata, kernel sources, and test configuration |
-| `scripts/fetch_streams.py` | ours |  | 51 | 4 | conformance stream and reference retrieval |
-| `scripts/streams.py` | ours |  | 92 | 1 | stream sets and reference digests |
-| `tensix_video/__init__.py` | ours |  | 11 | 1 | Python decoder and encoder exports |
-| `tensix_video/__main__.py` | ours |  | 60 | 3 | decode and encode command line |
+| `scripts/fetch_streams.py` | ours |  | 90 | 4 | conformance stream and reference retrieval |
+| `scripts/streams.py` | ours |  | 1554 | 1 | stream sets and reference digests |
+| `tensix_video/__init__.py` | ours |  | 21 | 4 | Python decoder and encoder exports |
+| `tensix_video/__main__.py` | ours |  | 263 | 5 | decode and encode command line |
 | `tensix_video/av1_decoder.py` | ours |  | 222 | 13 | AV1 multi-core decoder host wrapper |
 | `tensix_video/av1_encoder.py` | ours |  | 220 | 20 | AV1 multi-core encoder host wrapper |
-| `tensix_video/containers.py` | ours |  | 74 | 1 | IVF, WebM, VP9 superframes, and Annex B access units |
+| `tensix_video/containers.py` | ours |  | 166 | 1 | IVF, WebM, VP9 superframes, and Annex B access units |
 | `tensix_video/decoder.py` | ours |  | 120 | 2 | buffer allocation, kernel dispatch, and display output |
 | `tensix_video/encoder.py` | ours |  | 130 | 5 | encoder buffer allocation, reference swap, kernel dispatch, and Annex B output |
 | `tensix_video/h264_decoder_grid.py` | ours |  | 221 | 6 | H.264 multi-core decoder host wrapper |
@@ -284,14 +284,15 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `tensix_video/vp9_decoder_streamed.py` | ours |  | 169 | 13 | VP9 streamed multi-core decoder host wrapper |
 | `tensix_video/vp9_encoder.py` | ours |  | 236 | 20 | VP9 multi-core encoder host wrapper |
 | `tensix_video/y4m.py` | ours |  | 23 | 2 | progressive 8-bit 4:2:0 YUV4MPEG2 reader |
-| `tests/conftest.py` | ours |  | 22 | 3 | simulator fixture and conformance suite selection |
+| `tests/conftest.py` | ours |  | 24 | 3 | simulator fixture and conformance suite selection |
 | `tests/fixtures.cpp` | ours |  | 97 | 1 | host checks for intra/inter prediction, search, deblocking, and Annex B escaping |
 | `tests/inspect_stream.cpp` | ours |  | 55 | 2 | Baseline I and P syntax inspection using the repository H.264 parser |
 | `tests/native_model.cpp` | ours |  | 147 | 3 | host reference encoder driver for I and P GOPs |
 | `tests/proof.py` | ours |  | 137 | 3 | Foreman CIF host, x264 comparison, and simulator checks |
 | `tests/repository_decoder.cpp` | ours |  | 46 | 3 | host harness for the repository H.264 decoder |
 | `tests/repository_decoder_inputs.py` | ours |  | 23 | 1 | lane code and access unit preparation for the host decoder |
-| `tests/test_conformance.py` | ours |  | 36 | 1 | display dimensions and I420 frame comparisons |
+| `tests/test_cli_and_containers.py` | ours |  | 162 | 12 | pure-Python unit tests for container framing, CLI arguments, and wheel packaging |
+| `tests/test_conformance.py` | ours |  | 112 | 1 | display dimensions and I420 frame comparisons |
 | `tests/test_e1.py` | ours |  | 38 | 3 | H.264 encoder host and simulator tests |
 | `tests/test_e2.py` | ours |  | 126 | 3 | H.264 Baseline P picture host and simulator tests |
 | `tests/test_hevc_decoder_grid.py` | ours |  | 28 | 3 | HEVC multi-core decoder end-to-end tests |

@@ -2,14 +2,18 @@
 <!-- Copyright 2026 Xylolabs -->
 # Bitstream trace parsers
 
-Each parser consumes complete coded units and emits syntax values through a synchronous callback. Both use freestanding C99, caller-owned storage, and integer arithmetic. Reconstructing pixels, applying prediction weights and scaling matrices, and presenting pictures are responsibilities of the caller.
+Each parser consumes complete coded units and emits syntax values through a synchronous callback. All four parsers use freestanding C99, caller-owned storage, and integer arithmetic. Reconstructing pixels, applying prediction weights and scaling matrices, and presenting pictures are responsibilities of the caller.
+
+The standalone trace parsers for VP9 and H.264 live under `parsers/vp9/` and `parsers/h264/`. The freestanding C99 HEVC and AV1 parsers live alongside their multi-core Tensix decoder kernels under `kernels/hevc_grid/parser/` and `kernels/av1_grid/src/`.
 
 ## Entry points
 
-| Parser | Initialize | Parse | Input unit |
-| --- | --- | --- | --- |
-| VP9 | `vp9_init` | `vp9_parse` | One coded frame or superframe |
-| H.264 | `h264_init` | `h264_parse` | One or more whole Annex B NAL units, including start codes |
+| Parser | Location | Initialize | Parse | Input unit |
+| --- | --- | --- | --- | --- |
+| VP9 | `parsers/vp9/` | `vp9_init` | `vp9_parse` | One coded frame or superframe |
+| H.264 | `parsers/h264/` | `h264_init` | `h264_parse` | One or more whole Annex B NAL units, including start codes |
+| HEVC | `kernels/hevc_grid/parser/` | `hevc_parameter_set`, `hevc_slice_header`, `hevc_job_start` | `hevc_annex_b`, `hevc_entries_init`, `hevc_job_ctu` | Annex B NAL units and slice substreams |
+| AV1 | `kernels/av1_grid/src/` | `av1_parser_init` | `av1_parse`, `av1_parse_annex_b` | Low-overhead OBU temporal units or Annex B units |
 
 Allocate a `Vp9State` or `H264State` with the alignment required by its C type. Use one state per elementary stream. Call `h264_finish` at end of input to check that the final picture has all its slices. Zero return indicates success. The codec headers define codes for invalid input, unsupported syntax, configured limits, missing references, and callback termination. Initialize a fresh state before starting another sequence or recovering from a frame or slice error. Records delivered before a return error can describe an incomplete frame.
 
@@ -17,7 +21,7 @@ The default VP9 limits are 8192 × 4608 coded pixels. Override `VP9_MAX_WIDTH` a
 
 ## Callback encoding
 
-Both callbacks receive `(opaque, type, fields, count)`. The type is one ASCII character and every field is a signed 32-bit integer in host representation. The pointer is valid until the callback returns. Returning a nonzero value stops parsing. A null callback parses and maintains state without emitting records. The hosted drivers print the record type followed by its fields as space-separated decimal integers, one record per line.
+Both standalone trace callbacks (`parsers/vp9/` and `parsers/h264/`) receive `(opaque, type, fields, count)`. The type is one ASCII character and every field is a signed 32-bit integer in host representation. The pointer is valid until the callback returns. Returning a nonzero value stops parsing. A null callback parses and maintains state without emitting records. The hosted drivers print the record type followed by its fields as space-separated decimal integers, one record per line.
 
 Picture numbers start at zero and follow coded order. Coordinates and indices start at zero. A block's records are contiguous. Frames begin with `F`. Coefficients `C` are emitted before the corresponding base block `B`, followed by prediction records `P`. A position with no emitted coefficient has value zero.
 
@@ -50,6 +54,29 @@ Block origins are macroblock row and column numbers. The primary slice's type an
 Slice types 0, 1, and 2 mean P, B, and I. The macroblock type is the syntax value, with −1 indicating skip. An inactive mode or reference is −1 and its inactive motion vector is zero. I_PCM records have transform size and QP zero, coded block pattern 47, and no residual coefficient records. Coefficient planes 0, 1, and 2 mean Y, Cb, and Cr. Transform coordinates are in plane pixels relative to the macroblock. Transform kind 2 means 4×4 and 3 means 8×8. Kind 0 at origin (0, 0) identifies a separate luma intra-16×16 DC transform or chroma 2×2 DC transform. Their coefficient indices are raster positions in a 4×4 or 2×2 array, respectively. Four-by-four AC-only blocks retain coefficient position zero for DC.
 
 Normative source. [ITU-T H.264 (06/2026)](https://www.itu.int/rec/T-REC-H.264-202606-I/en)
+
+### HEVC Main 8-bit (`kernels/hevc_grid/parser/`)
+
+`kernels/hevc_grid/parser/hevc.h` provides a freestanding C99 HEVC Main 8-bit 4:2:0 parser with caller-owned storage (`HevcParams`, `HevcSlice`, `HevcPoc`, `HevcDpb`, `HevcEntries`, `HevcJob`, and `HevcSync`).
+
+- `hevc_annex_b` and `hevc_rbsp_paged` scan Annex B NAL units and remove emulation-prevention bytes through a caller-supplied paged `HevcSource`.
+- `hevc_parameter_set` parses VPS, SPS, and PPS structures into `HevcParams`.
+- `hevc_slice_header`, `hevc_poc`, and `hevc_lists` parse slice segment headers, derive picture order count, and construct L0/L1 reference lists against `HevcDpb`.
+- `hevc_entries_init`, `hevc_entry_next`, and `hevc_wpp_source` enumerate tile and wavefront substream entry points.
+- `hevc_job_start`, `hevc_job_ctu`, and `hevc_job_save` decode CABAC CTU syntax (CU/PU/TU trees, motion vectors, and quantized residual levels) and deliver syntax records through `HevcSink` callbacks.
+
+Normative source. [ITU-T H.265 / ISO/IEC 23008-2](https://www.itu.int/rec/T-REC-H.265)
+
+### AV1 Main 8-bit (`kernels/av1_grid/src/`)
+
+`kernels/av1_grid/src/av1.h` provides a freestanding C99 AV1 Main 8-bit 4:2:0 OBU and tile syntax parser with caller-owned `Av1Parser` state.
+
+- `av1_parser_init` resets sequence, frame, and 8-slot reference tracking state.
+- `av1_parse` consumes low-overhead OBU temporal units; `av1_parse_annex_b` consumes LEB128-framed Annex B units.
+- Sequence and frame headers populate `Av1Sequence` and `Av1Frame`, while each tile payload is dispatched to the caller's `Av1TileFn` callback and frame completion invokes `finish_frame` before reference-slot updates are committed.
+- `av1_entropy_init`, `av1_literal`, and `av1_entropy_finish` expose the multi-symbol arithmetic entropy decoder used by `tile.c`, `modes.c`, and `coefficients.c`.
+
+Normative source. [AV1 Bitstream & Decoding Process Specification v1.0.0 with Errata 1](https://aomediacodec.github.io/av1-spec/)
 
 ## Validation
 

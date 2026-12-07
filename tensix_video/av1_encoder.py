@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-"""Multi-core AV1 Main 8-bit A5-v2 encoder (2D multi-tile + parallel EC + deblock + 64-bit RC)."""
+"""Multi-core AV1 Main 8-bit encoder (2D multi-tile, parallel entropy coding, deblocking, and 64-bit rate control)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -23,10 +23,8 @@ EC_BODY_BYTES = 131072
 TILE_STAGE_BYTES = 131072
 MAX_TILES = 8
 WORKER_SCRATCH_BYTES = 49152
-L1_BYTES = 1_461_760
 L1_MARGIN = 16 * 1024
-MAX_WORKERS = 16
-MAX_EC_CORES = 4
+MAX_HANDSHAKE_WORKERS = SB_SLOT_BYTES // DMA_ALIGN
 
 STATUS_OK = 0
 STATUS_NEED_CAPACITY = 1
@@ -150,7 +148,7 @@ class AV1EncodedFrame:
 
 
 class AV1Encoder:
-    """Multi-core AV1 Main 8-bit A5-v2 encoder on public ttnn (up to 1920x1088)."""
+    """Multi-core AV1 Main 8-bit encoder on public ttnn (up to 1920x1088)."""
 
     def __init__(
         self,
@@ -210,19 +208,39 @@ class AV1Encoder:
         self.sb_rows = ((height // 16) + 3) // 4
         self.total_sbs = self.sb_cols * self.sb_rows
 
+        t_cols_log2 = 2 if self.sb_cols >= 12 else 0
+        tw = (self.sb_cols + (1 << t_cols_log2) - 1) >> t_cols_log2
+        t_cols = (self.sb_cols + tw - 1) // tw
+        t_rows_log2 = 1 if self.sb_rows >= 4 else 0
+        th = (self.sb_rows + (1 << t_rows_log2) - 1) >> t_rows_log2
+        t_rows = (self.sb_rows + th - 1) // th
+        num_tiles = t_cols * t_rows
+        if num_tiles > MAX_TILES:
+            raise ValueError(
+                f"AV1 encoder tile count {num_tiles} exceeds staging capacity {MAX_TILES}"
+            )
+
         grid = device.compute_with_storage_grid_size()
         gx, gy = int(grid.x), int(grid.y)
-        if gx * gy < 2:
+        total_cores = gx * gy
+        if total_cores < 2:
             raise RuntimeError(f"Device grid {gx}x{gy} needs at least 2 cores")
-        if gx >= 2 and gy >= MAX_EC_CORES and gx * gy >= 8:
-            self.ec_coords = [(gx - 1, y) for y in range(MAX_EC_CORES)]
-        else:
+        all_coords = [(x, y) for y in range(gy) for x in range(gx)]
+        target_ec = min(num_tiles, max(1, total_cores // 5))
+        if target_ec == 1:
             self.ec_coords = [(gx - 1, gy - 1)]
+        elif gx >= 2 and gy >= target_ec:
+            self.ec_coords = [(gx - 1, y) for y in range(target_ec)]
+        else:
+            self.ec_coords = all_coords[-target_ec:]
         ec_set = set(self.ec_coords)
-        avail_workers = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in ec_set]
-        self.worker_coords = avail_workers[: min(len(avail_workers), MAX_WORKERS)]
+        self.worker_coords = [c for c in all_coords if c not in ec_set]
         self.num_workers = len(self.worker_coords)
         self.num_ec = len(self.ec_coords)
+        if self.num_workers > MAX_HANDSHAKE_WORKERS:
+            raise ValueError(
+                f"AV1 encoder worker count {self.num_workers} exceeds handshake slot capacity {MAX_HANDSHAKE_WORKERS}"
+            )
         self.worker_cores = _coords_to_range_set(self.worker_coords)
         self.ec_core = _coords_to_range_set(self.ec_coords)
         self.all_cores = _coords_to_range_set([*self.worker_coords, *self.ec_coords])
@@ -261,8 +279,9 @@ class AV1Encoder:
             + 2 * SB_SLOT_BYTES + WORKER_SCRATCH_BYTES + 16384
         )
         ec_cb_bytes = 2 * SB_SLOT_BYTES + WORKER_SCRATCH_BYTES + 16384 + EC_BODY_BYTES
-        if max(worker_cb_bytes, ec_cb_bytes) > L1_BYTES - L1_MARGIN:
-            raise ValueError(f"CBs {max(worker_cb_bytes, ec_cb_bytes)} exceed static L1 limit")
+        l1_limit = int(ttnn.get_max_worker_l1_unreserved_size()) - L1_MARGIN
+        if max(worker_cb_bytes, ec_cb_bytes) > l1_limit:
+            raise ValueError(f"CBs {max(worker_cb_bytes, ec_cb_bytes)} exceed device L1 limit {l1_limit}")
 
         self.output_pages = _ceil_pages(output_capacity or max(self.visible_bytes, 65536))
         self.record_pages = (self.total_sbs + 4) * (SB_SLOT_BYTES // PAGE_BYTES)

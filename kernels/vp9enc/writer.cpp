@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #include "api/dataflow/dataflow_api.h"
 #pragma GCC optimize("O2")
 
@@ -148,7 +151,7 @@ static void run_worker_writer() {
             }
             noc_async_write_barrier();
 
-            /* Publish ready tag after full records + cur_mi + unfilt barrier (S3). */
+            /* Publish ready tag after records, cur_mi, and unfilt writes complete. */
             rec->ready = tag;
             fence_memory();
             write_dram_bytes(rec_acc, sb_idx * SB_SLOT_BYTES, rec, DMA_ALIGN);

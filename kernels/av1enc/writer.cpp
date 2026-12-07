@@ -1,4 +1,7 @@
-/* AV1 Main 8-bit A5-v2 TURBO writer kernel (16 workers + 4 parallel EC cores, 2D tiles, S1-S5). */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
+/* AV1 Main 8-bit writer kernel (multi-worker and parallel entropy coding, 2D tiles). */
 #include <cstdint>
 #include <cstddef>
 #include "api/dataflow/dataflow_api.h"
@@ -329,24 +332,29 @@ static void run_ec_writer() {
 
     if (ec_rank != 0u) return;
 
+    constexpr uint32_t MAX_TILES = 16u;
     uint32_t status = STATUS_OK;
     uint32_t timeout_site = SITE_NONE;
-    uint32_t tile_sizes[16];
+    uint32_t tile_sizes[MAX_TILES];
     uint32_t tg_len = (num_tiles > 1u) ? 1u : 0u;
 
-    for (uint32_t tidx = 0u; tidx < num_tiles; ++tidx) {
-        tile_sizes[tidx] = 0u;
-        uint32_t slot_off = tidx * TILE_STAGE_BYTES;
-        if (!wait_dram_tag(tile_acc, slot_off, tag, bs->ready_line, frame_start, wait_unit)) {
-            if (status == STATUS_OK) { status = STATUS_TIMEOUT; timeout_site = SITE_EC_TILE; }
-            continue;
+    if (num_tiles > MAX_TILES) {
+        status = STATUS_NEED_CAPACITY;
+    } else {
+        for (uint32_t tidx = 0u; tidx < num_tiles; ++tidx) {
+            tile_sizes[tidx] = 0u;
+            uint32_t slot_off = tidx * TILE_STAGE_BYTES;
+            if (!wait_dram_tag(tile_acc, slot_off, tag, bs->ready_line, frame_start, wait_unit)) {
+                if (status == STATUS_OK) { status = STATUS_TIMEOUT; timeout_site = SITE_EC_TILE; }
+                continue;
+            }
+            if (bs->ready_line[1] != STATUS_OK) {
+                if (status == STATUS_OK) { status = bs->ready_line[1]; timeout_site = bs->ready_line[3]; }
+                continue;
+            }
+            tile_sizes[tidx] = bs->ready_line[2];
+            tg_len += tile_sizes[tidx] + ((tidx + 1u < num_tiles) ? 4u : 0u);
         }
-        if (bs->ready_line[1] != STATUS_OK) {
-            if (status == STATUS_OK) { status = bs->ready_line[1]; timeout_site = bs->ready_line[3]; }
-            continue;
-        }
-        tile_sizes[tidx] = bs->ready_line[2];
-        tg_len += tile_sizes[tidx] + ((tidx + 1u < num_tiles) ? 4u : 0u);
     }
 
     uint32_t total_bytes = 0u;

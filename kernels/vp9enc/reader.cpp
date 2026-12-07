@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #include "api/dataflow/dataflow_api.h"
 #pragma GCC optimize("O2")
 
@@ -52,7 +55,7 @@ struct alignas(64) WorkerScratch {
     int16_t trial_lv[64];
 };
 
-/* Reuses CB 9 memory after Phase A SB encoding finishes (zero extra L1 bytes). */
+/* Reuses CB 9 memory after Phase A SB encoding finishes. */
 struct alignas(64) LoopScratch {
     alignas(64) uint32_t ready_line[16];
     alignas(64) uint32_t hs_line[16];
@@ -214,7 +217,7 @@ static void read_sb_source(const Access &src_acc, uint32_t width, uint32_t heigh
     }
 }
 
-/* Fast clamped 104x104 luma [-19..+84] + 56x56 U/V [-11..+44] reference window (64B wide DMA). */
+/* Clamped 104x104 luma [-19..+84] + 56x56 U/V [-11..+44] reference window (64B wide DMA). */
 template <class Access>
 static void read_sb_ref_window(const Access &ref_acc, uint32_t width, uint32_t height,
                                uint32_t sbx, uint32_t sby, WorkerScratch *ws) {
@@ -329,7 +332,7 @@ static void read_sb_ref_window(const Access &ref_acc, uint32_t width, uint32_t h
     }
 }
 
-/* Direct strided 4x4 lane packing (zero intermediate stack buffer). */
+/* Direct strided 4x4 lane packing into an SFPU tile. */
 static inline void pack_lane_4x4_strided(
     int32_t *tile, uint32_t lane,
     const uint8_t *sp, uint32_t s_stride,
@@ -389,7 +392,7 @@ struct BlockDesc {
     uint8_t bx_mi, by_mi, bw_mi, bh_mi;
 };
 
-/* Fast KEY-frame 1-mode SAD-selected intra batch (1..4 blocks in diagonal D, direct write to rec). */
+/* KEY-frame SAD-selected intra batch (1..4 blocks in diagonal D, written directly to rec). */
 static void encode_key_batch_sfpu(
     WorkerScratch *ws,
     const Vp9V5AboveData *above, const Vp9V5LeftData *left,
@@ -427,7 +430,7 @@ static void encode_key_batch_sfpu(
         uvm[bi] = bm;
     }
 
-    /* Luma: batch blocks that share the same chosen mode (1x instead of 3x; direct into rec). */
+    /* Luma: batch blocks that share the same chosen mode directly into rec. */
     for (uint32_t mode = 0u; mode < 3u; ++mode) {
         bool any_m = false;
         for (uint32_t bi = 0u; bi < nblks; ++bi) if (ym[bi] == mode) any_m = true;
@@ -491,7 +494,7 @@ static void encode_key_batch_sfpu(
         }
     }
 
-    /* Chroma: all 3 modes share VP9_DCT_DCT -> batch all nblks x 2 planes in just 3 waves! */
+    /* Chroma: all 3 modes share VP9_DCT_DCT; batch all nblks x 2 planes across 3 diagonal waves. */
     for (uint32_t d = 0u; d < 3u; ++d) {
         uint32_t lane = 0u;
         uint8_t lane_bi[32], lane_pl[32], lane_bx[32], lane_by[32];
@@ -572,7 +575,7 @@ static void encode_key_batch_sfpu(
     }
 }
 
-/* Fast INTER-frame block encoder: Inter skip-first + 1x SFPU coded + SAD-gated 1-mode Intra fallback. */
+/* INTER-frame block encoder: inter skip-first, coded inter, and SAD-gated intra fallback. */
 static void encode_inter_block_fast_sfpu(
     WorkerScratch *ws,
     const Vp9V5AboveData *above, const Vp9V5LeftData *left,
@@ -730,7 +733,7 @@ static void encode_inter_block_fast_sfpu(
         }
     }
 
-    /* 1b. Coded Inter ONCE on the winning MV (only when skip cost > lambda * 110) */
+    /* 1b. Coded inter on the winning MV when skip cost exceeds threshold. */
     if (best_total > lambda * 140u) {
         int32_t *in_tile = produce_tile(0);
         uint32_t lane = 0u;
@@ -819,7 +822,7 @@ static void encode_inter_block_fast_sfpu(
         }
     }
 
-    /* 2. SAD-gated 1-mode Intra fallback (skipped for >92% of CIF inter blocks) */
+    /* 2. SAD-gated single-mode intra fallback. */
     if (best_total > lambda * 140u) {
         uint32_t bsad = ~0u, chosen_ym = 0u;
         for (uint32_t m = 0u; m < 3u; ++m) {
@@ -1088,7 +1091,7 @@ static bool filter_rows_wpp_dram(
             const uint32_t half = sbx & 1u;
             const uint32_t pair_col = (sbx & ~1u) * 32u;
 
-            /* Live Phase A -> Phase B sync: wait for this SB (and its chroma pair right neighbor if even). */
+            /* Phase A -> Phase B sync: wait for this SB (and its chroma pair right neighbor if even). */
             if (!wait_sb_ready(rec_acc, sb_idx, tag, ls->ready_line, frame_start, wait_unit)) {
                 return false;
             }
@@ -1566,7 +1569,7 @@ static void run_worker_reader() {
 
     send_cmd(0xffffffffu);
 
-    /* ---- Phase B: Live-Overlapped Deterministic WPP Loop Filter (unfilt -> recon) ---- */
+    /* ---- Phase B: Overlapped Deterministic WPP Loop Filter (unfilt -> recon) ---- */
     auto *ls = reinterpret_cast<LoopScratch *>(ws);
     const uint32_t best_lf = enable_lf ? vp9_v5_det_lf_level(base_q) : 0u;
 
@@ -1611,8 +1614,8 @@ static void run_worker_reader() {
             noc_async_write_barrier();
         }
     } else {
-        /* Map Phase B WPP rows to reversed ranks (15->row 0, 14->row 1, ...) so early-finishing
-         * Phase A workers start deblocking row 0/1 LIVE while Phase A finishes later diagonals! */
+        /* Map Phase B WPP rows to reversed worker ranks so workers that finish
+         * Phase A earlier begin filtering the top rows while later diagonals run. */
         const uint32_t n1 = min_u32(sb_rows, num_workers);
         if (!timed_out && rank >= (num_workers - n1)) {
             uint32_t lf_rank = (num_workers - 1u) - rank;

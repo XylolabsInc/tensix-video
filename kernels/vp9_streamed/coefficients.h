@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 /* VP9 sections 9.2 and 9.3. Split EOB=0 fast path + 100% register-resident tokens_nonzero. */
 static __attribute__((noinline)) void zero_i16_fast(int16_t *dst, unsigned count)
 {

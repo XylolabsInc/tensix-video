@@ -26,8 +26,7 @@ REC_RING_SLOTS = 16
 REF_SLOTS = 9
 FIXED_ARENA_PAGES = STACK // PAGE + 16 + 14 + 6 + 12 + 2
 STAGE = 3
-GRID_MAX = 20
-L1_BYTES = 1_461_760
+MAX_GRID_CORES = 256
 L1_MARGIN = 16 * 1024
 GRID_TIMEOUT_STATUS = 0x47544F55
 
@@ -175,7 +174,11 @@ class VP9DecoderStreamed:
         self.nx, self.ny = int(grid.x), int(grid.y)
         if self.nx * self.ny < 1:
             raise RuntimeError(f"Invalid device grid {self.nx}x{self.ny}")
-        self.workers = min(max(1, self.sb_count), min(self.nx * self.ny, GRID_MAX))
+        self.workers = min(max(1, self.sb_count), self.nx * self.ny)
+        if self.workers > MAX_GRID_CORES:
+            raise ValueError(
+                f"VP9 streamed worker count {self.workers} exceeds kernel limit {MAX_GRID_CORES}"
+            )
         max_tile_cols = 1
         while cols >= 8 * max_tile_cols and max_tile_cols < 16:
             max_tile_cols *= 2
@@ -228,8 +231,9 @@ class VP9DecoderStreamed:
             2048,
             cb6_pages * PAGE,
         ])
-        if used > L1_BYTES - L1_MARGIN:
-            raise ValueError(f"VP9 streamed L1 {used} exceeds static limit {L1_BYTES - L1_MARGIN}")
+        l1_limit = int(ttnn.get_max_worker_l1_unreserved_size()) - L1_MARGIN
+        if used > l1_limit:
+            raise ValueError(f"VP9 streamed L1 {used} exceeds device limit {l1_limit}")
 
         shard = [self.state_pages, PAGE // 4]
         memory = ttnn.MemoryConfig(

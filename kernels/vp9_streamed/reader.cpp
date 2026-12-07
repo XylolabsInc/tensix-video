@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #include "api/dataflow/dataflow_api.h"
 #pragma GCC optimize("Os")
 // VP9_FRAME_SOURCE
@@ -9,7 +12,7 @@ static inline unsigned larger(unsigned a, unsigned b) { return a > b ? a : b; }
 static inline unsigned pages(unsigned n) { return (n + PAGE - 1) / PAGE; }
 static inline uint8_t clip_u8(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
-// The SFPU vectors span four 16x16 faces, in the same order as M1.
+// The SFPU vectors span four 16x16 faces.
 static inline unsigned word(unsigned v, unsigned lane) {
     return 64 * (v >> 1) + (v & 1) + 2 * lane;
 }

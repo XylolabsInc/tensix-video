@@ -1,4 +1,7 @@
-"""SFPU programs for VP9 sections 8.5.1 and 8.6, followed by the M1 passes."""
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
+"""SFPU programs for VP9 sections 8.5.1 and 8.6, followed by dequantization and DC reconstruction."""
 from ..sfpu_schedule import check_directory
 
 from .sfpu import INPUT, OUTPUT, PRED, TEMP, SFPU

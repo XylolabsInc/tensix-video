@@ -89,6 +89,17 @@ extern "C" void h264enc_thread() {
 
     const unsigned sid = arg(slice_id);
     const unsigned ns = arg(num_slices) ? arg(num_slices) : 1u;
+    if (ns > max_slices || sid >= ns) {
+        if (sid == 0) {
+            alignas(dma_alignment) uint32_t completion[page_size / sizeof(uint32_t)]{
+                unsupported_level, 0, 0, rc.next_qp, rc.last_qp, 0, 0
+            };
+            noc_async_write_page(0, done, local(completion));
+            noc_async_write_barrier();
+        }
+        return;
+    }
+
     unsigned y0 = 0, y1 = p.rows();
     slice_row_bounds(p.rows(), sid, ns, y0, y1);
 
@@ -119,7 +130,7 @@ extern "C" void h264enc_thread() {
     // Root entropy core (sid == 0): gather non-root slice statuses, compact in-place, patch SPS, commit RC.
     Status status = (!ok || records.aborted) ? wait_timeout
                   : (output.bytes > slice_cap ? need_capacity : complete);
-    unsigned slice_bytes[8]{};
+    unsigned slice_bytes[max_slices]{};
     slice_bytes[0] = output.bytes;
     unsigned max_slice = output.bytes;
     unsigned total_bytes = output.bytes;
@@ -159,7 +170,7 @@ extern "C" void h264enc_thread() {
         } else if (total_bytes > total_cap) {
             status = need_capacity;
         } else {
-            // In-place compaction of slices 1..ns-1 behind slice 0 (write ptr <= read ptr always!).
+            // In-place compaction of slices 1..ns-1 behind slice 0 (write ptr <= read ptr).
             alignas(dma_alignment) uint8_t copy_buf[page_size];
             for (unsigned s = 1; s < ns; ++s) {
                 unsigned rem = slice_bytes[s];
@@ -183,7 +194,7 @@ extern "C" void h264enc_thread() {
     }
 
     const uint64_t debt_bits = uint64_t(rc.debt);
-    // Writing full page 0 clears SliceDone slots 1..15 so retry with same tag is race-free!
+    // Writing full page 0 clears SliceDone slots 1..15 before any retry with the same tag.
     alignas(dma_alignment) uint32_t completion[page_size / sizeof(uint32_t)]{
         status, report_bytes, level, rc.next_qp, rc.last_qp,
         uint32_t(debt_bits & 0xffffffffu), uint32_t(debt_bits >> 32)

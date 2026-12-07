@@ -94,6 +94,17 @@ extern "C" void hevcenc_thread() {
 
     const unsigned sid = arg(slice_id);
     const unsigned scnt = arg(slice_count);
+    if (scnt == 0 || scnt > max_slices || sid >= scnt) {
+        if (sid == 0) {
+            alignas(dma_alignment) uint32_t completion[page_size / sizeof(uint32_t)]{
+                unsupported_level, 0, 0, rc.next_qp, rc.last_qp, 0, 0, 0
+            };
+            noc_async_write_page(0, done, local(completion));
+            noc_async_write_barrier();
+        }
+        return;
+    }
+
     const unsigned row0 = arg(slice_row0);
     const unsigned row1 = arg(slice_row1);
     const unsigned cap_pages = arg(slice_cap_pages);
@@ -147,7 +158,7 @@ extern "C" void hevcenc_thread() {
             total_bytes += peer.bytes;
         }
         if (status == complete) {
-            // Keep slice 0's partial tail page in output.page, then append slices 1..scnt-1 contiguously!
+            // Keep slice 0's partial tail page in output.page, then append slices 1..scnt-1 contiguously.
             alignas(dma_alignment) uint8_t rd_buf[page_size];
             unsigned dst_off = (output.bytes / page_size) * page_size;
             unsigned wr_fill = output.bytes % page_size;
@@ -169,7 +180,7 @@ extern "C" void hevcenc_thread() {
     }
 
     const uint64_t debt_bits = uint64_t(rc.debt);
-    // Writing full page 0 also zeroes SliceDone slots 1..scnt-1 (offsets 64..256) so retry pass with same tag is clean!
+    // Writing full page 0 also zeroes SliceDone slots 1..scnt-1 before any retry pass with the same tag.
     alignas(dma_alignment) uint32_t completion[page_size / sizeof(uint32_t)]{
         status,
         status == need_capacity ? (max_slice_bytes * scnt) : total_bytes,

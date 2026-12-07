@@ -1,4 +1,7 @@
-"""Assemble the integer subset used by the M1 Blackhole math kernel.
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
+"""Assemble the integer SFPU subset used by the Blackhole math kernel.
 
 Each word goes to the Tensix instruction FIFO verbatim. Dst addresses below
 are 32-lane vectors. ADDR_MOD_7 leaves the address counter stationary.

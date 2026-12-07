@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
 #ifdef TRISC_MATH

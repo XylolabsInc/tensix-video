@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #include "api/dataflow/dataflow_api.h"
 #pragma GCC optimize("O2")
 
@@ -43,7 +46,7 @@ struct CandBuf {
 };
 
 struct alignas(64) WorkerScratch {
-    /* All DRAM DMA targets placed first with explicit 64-byte alignment (Blackhole NOC rule). */
+    /* All DRAM DMA targets placed first with explicit 64-byte alignment. */
     alignas(64) uint32_t ready_line[16];
     alignas(64) Av1RateControl rc_tmp;
     alignas(64) uint8_t above_raw[320];        /* 128 B borders + 192 B b16[4][4] from above SB */
@@ -72,7 +75,7 @@ struct alignas(64) WorkerScratch {
     uint8_t tmp_p8[4][64];
 };
 
-/* Reuses CB 9 memory after Phase A SB encoding finishes (zero extra L1 bytes). */
+/* Reuses CB 9 memory after Phase A superblock encoding finishes. */
 struct alignas(64) LoopScratch {
     alignas(64) uint32_t ready_line[16];
     alignas(64) uint32_t hs_line[16];
@@ -212,7 +215,7 @@ static void read_sb_source(const Access &src_acc, uint32_t width, uint32_t heigh
     }
 }
 
-/* Read clamped 104x104 luma [-19..+84] + 56x56 U/V [-11..+44] reference window (fast interior copy). */
+/* Read clamped 104x104 luma [-19..+84] and 56x56 U/V [-11..+44] reference window. */
 template <class Access>
 static void read_sb_ref_window(const Access &ref_acc, uint32_t width, uint32_t height,
                                uint32_t sbx, uint32_t sby, WorkerScratch *ws) {
@@ -298,7 +301,7 @@ static void read_sb_ref_window(const Access &ref_acc, uint32_t width, uint32_t h
     }
 }
 
-/* Zero-bounce, unrolled 4-pass 1D DCT8/Q/DQ/IDCT8 SFPU pipeline with nz_acc==0 early-out (bit-exact!). */
+/* Four-pass 1D 8-point DCT, quantization, dequantization, and inverse DCT SFPU pipeline with zero-level early-out. */
 static bool sfpu_blocks_8x8_strided(uint32_t nblks,
                                     const uint8_t *const src_ptrs[4], const uint32_t src_strides[4],
                                     const uint8_t *const pred_ptrs[4], const uint32_t pred_strides[4],
@@ -344,7 +347,7 @@ static bool sfpu_blocks_8x8_strided(uint32_t nblks,
         cb_push_back(0, 1);
         send_cmd(1u);
     }
-    /* Read Pass 1 output (levels + dq); early-out when ALL quantized levels are zero! */
+    /* Read Pass 1 output (levels and dequantized coefficients); exit early when all quantized levels are zero. */
     {
         const int32_t * __restrict out1 = consume_tile(16);
         uint32_t nz_acc = 0u;
@@ -626,7 +629,7 @@ static void eval_inter_coded_sfpu(WorkerScratch *ws, const uint8_t sy16[256],
     }
 }
 
-/* Fast direct-write KEY-frame intra block: zero est_bits, zero SSE, zero ws->best copies! */
+/* Direct-write key-frame intra 16x16 block encoder using SAD mode selection. */
 static void encode_intra_key_b16_sfpu(WorkerScratch *ws, Av1SbRecord *rec,
                                       uint32_t sby, uint32_t sbx, uint32_t sy0, uint32_t sx0,
                                       uint32_t br, uint32_t bc) {
@@ -971,7 +974,7 @@ static void encode_sb_sfpu(WorkerScratch *ws, Av1SbRecord *rec,
     }
 }
 
-/* ---------------- Phase B: 19-Core 1-Pass Deterministic AV1 §7.14 Deblocking ---------------- */
+/* ---------------- Phase B: Multi-Worker Deterministic AV1 Section 7.14 Deblocking ---------------- */
 template <class RecAcc>
 static bool barrier_workers(const RecAcc &rec_acc, uint32_t total_sbs, uint32_t btag, uint32_t bslot,
                             uint32_t rank, uint32_t num_workers, uint32_t frame_start,
@@ -1019,7 +1022,7 @@ static bool deblock_av1_parallel(
     const int blimit = 3 * limit + 4;
     const int thresh = limit >> 4;
 
-    /* Pass 1: Vertical edges (19-way parallel across rows of Y, U, V; unfilt -> recon) */
+    /* Pass 1: Vertical edges (parallel across rows of Y, U, V; unfilt -> recon) */
     {
         uint32_t y_lo = (height * rank) / num_workers;
         uint32_t y_hi = (height * (rank + 1u)) / num_workers;
@@ -1266,6 +1269,7 @@ static void run_worker_reader() {
     bool timed_out = false;
     uint32_t timeout_site = SITE_NONE;
 
+    /* Phase A: Multi-worker 2D tile wavefront */
     const uint32_t t_cols = tile_cols_for(sb_cols);
     const uint32_t t_rows = tile_rows_for(sb_rows);
     const uint32_t tw_sb = (sb_cols + t_cols - 1u) / t_cols;
@@ -1426,6 +1430,7 @@ static void run_worker_reader() {
 
     send_cmd(0xffffffffu);
 
+    /* Phase B: Multi-worker deterministic AV1 Section 7.14 deblocking filter */
     auto *ls = reinterpret_cast<LoopScratch *>(ws);
     if (!timed_out) {
         for (uint32_t idx = 0u; idx < total_sbs; ++idx) {

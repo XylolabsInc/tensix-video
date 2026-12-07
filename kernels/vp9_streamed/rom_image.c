@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 /* Format the specification tables for one upload to every L1 shard. */
 #include <stdio.h>
 #include <string.h>

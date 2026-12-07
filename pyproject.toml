@@ -17,15 +17,41 @@ dependencies = ["ttnn==0.81.1"]
 test = ["pytest"]
 
 [tool.setuptools]
-packages = ["tensix_video", "kernels", "kernels.vp9", "kernels.h264", "kernels.h264enc", "parsers.vp9", "parsers.h264"]
+packages = [
+    "tensix_video",
+    "kernels",
+    "kernels.vp9",
+    "kernels.vp9_streamed",
+    "kernels.vp9enc",
+    "kernels.h264",
+    "kernels.h264_grid",
+    "kernels.h264_grid.inter",
+    "kernels.h264enc",
+    "kernels.h264enc_e5",
+    "kernels.hevc_grid",
+    "kernels.hevcenc",
+    "kernels.av1_grid",
+    "kernels.av1enc",
+    "parsers.vp9",
+    "parsers.h264",
+]
 
 [tool.setuptools.package-data]
-kernels = ["common/*.cpp", "common/*.hpp"]
+kernels = ["codec_state.h", "common/*.cpp", "common/*.hpp"]
 "kernels.vp9" = ["*.cpp", "*.hpp", "*.inc"]
+"kernels.vp9_streamed" = ["*.bin", "*.c", "*.cpp", "*.h", "vp9/*.c", "vp9/*.h"]
+"kernels.vp9enc" = ["*.cpp", "*.h", "*.hpp"]
 "parsers.vp9" = ["*.c", "*.h", "*.inc"]
 "kernels.h264" = ["*.cpp", "*.hpp", "*.inc"]
+"kernels.h264_grid" = ["*.c", "parser/*.c", "parser/*.h", "parser/*.inc"]
+"kernels.h264_grid.inter" = ["*.cpp", "*.h"]
 "kernels.h264enc" = ["*.cpp", "*.hpp"]
+"kernels.h264enc_e5" = ["*.cpp", "*.hpp", "*.inc"]
 "parsers.h264" = ["*.c", "*.h", "*.inc"]
+"kernels.hevc_grid" = ["*.c", "*.cpp", "*.h", "parser/*.c", "parser/*.h", "parser/*.inc"]
+"kernels.hevcenc" = ["*.cpp", "*.hpp", "*.inc"]
+"kernels.av1_grid" = ["*.bin", "*.cpp", "*.h", "src/*.c", "src/*.h"]
+"kernels.av1enc" = ["*.cpp", "*.h", "*.hpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

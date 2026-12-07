@@ -1,4 +1,9 @@
-/* VP9 Profile 0 V1 normative tables (VP9 Bitstream and Decoding Process Spec v0.7). */
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Copyright 2026 Xylolabs
+// Tables derived from FFmpeg libavcodec/vp9data.c and libvpx vp9/common/vp9_entropy.c.
+// See COPYING.LGPLv2.1 and NOTICE.
+
+/* VP9 Profile 0 normative tables (VP9 Bitstream and Decoding Process Spec v0.7). */
 #ifndef VP9ENC_TABLES_H
 #define VP9ENC_TABLES_H
 
@@ -108,7 +113,7 @@ static const uint8_t vp9enc_intra_partition[16][3] = {
     { 174, 35, 49 }, { 68, 11, 27 }, { 57, 15, 9 }, { 12, 3, 3 },
 };
 
-/* Only DC (0), V (1), H (2) modes are emitted in V1; full 3x3x9 subset matches vp9_intra_y[0..2][0..2]. */
+/* 3x3x9 subset of the default intra luma mode probability table for DC (0), V (1), and H (2). */
 static const uint8_t vp9enc_intra_y[3][3][9] = {
     {
         { 137, 30, 42, 148, 151, 207, 70, 52, 91 },

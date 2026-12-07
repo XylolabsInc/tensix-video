@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+// Tables derived from libvpx vp9/common/vp9_quant_common.c and FFmpeg libavcodec/vp9data.c.
+// The libvpx notice is in NOTICE.
+
 /* VP9 v0.7 section 8.6.1, BitDepth = 8. */
 static const uint16_t dc_step[256] = {
     4, 8, 8, 9, 10, 11, 12, 12, 13, 14, 15, 16,

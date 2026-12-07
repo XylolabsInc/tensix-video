@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #include "api/dataflow/dataflow_api.h"
 #pragma GCC optimize("Os")
 // VP9_PARSER_SOURCE
@@ -279,9 +282,13 @@ static uint32_t parse_frame(FrameWork* w, uint8_t* input, unsigned epoch, unsign
     auto& meta=w->picture;
     t={};
     t.begin=tick();
+    if (!workers || workers>MAX_GRID_CORES || parsers>workers) {
+        meta.status=VP9_CAPACITY;
+        return VP9_CAPACITY;
+    }
     e.epoch=epoch;
     e.col=rank;
-    for (unsigned i=0; i<GRID; ++i) e.sent_seq[i]=0;
+    for (unsigned i=0; i<workers; ++i) e.sent_seq[i]=0;
     uint8_t* motion_stage=input+INPUT_RING_PAGES*PAGE;
     InputStream stream={};
     MotionStream mstream={};

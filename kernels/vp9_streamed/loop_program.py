@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
 """Blackhole int32 programs for one VP9 boundary, one perpendicular line per lane."""
 from .sfpu import OUTPUT, ZERO, SFPU
 

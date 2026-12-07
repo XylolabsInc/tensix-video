@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2026 Xylolabs -->
 <div align="center">
 
 <picture>
@@ -15,7 +17,7 @@
 
 Video decoders and encoders running on Tenstorrent Tensix cores via TT-Metalium and TT-NN. All bitstream parsing, prediction, transforms, quantization, and loop filters run on-device; the host handles container I/O and buffer transfers only.
 
-## Performance - Tensix Neo
+## Status
 
 | Codec | Dir | Repo status | Works on hardware |
 | --- | --- | --- | --- |

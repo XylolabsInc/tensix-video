@@ -17,7 +17,7 @@ inline void rc_init(RateControlState &rc, uint32_t qp, uint32_t target_bps) {
     for (int i = 0; i < 8; ++i) rc.pad[i] = 0;
 }
 
-// 64-bit integer frame-level rate controller matching H.264 E5 & VP9 V5.
+// 64-bit integer frame-level rate controller.
 inline void rc_commit(RateControlState &rc, uint32_t actual_bytes,
                       uint32_t fps_num, uint32_t fps_den) {
     rc.last_bytes = actual_bytes;

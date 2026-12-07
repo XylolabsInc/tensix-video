@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #include "internal.h"
 
 /* The scalar Blackhole ISA includes Zbb. A byte-range lookup is sufficient

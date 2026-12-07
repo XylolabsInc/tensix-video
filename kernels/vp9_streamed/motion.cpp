@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 static int reference_physical(FrameWork* w, unsigned selector);
 static void fetch_ref_pages(FrameWork* w, const uint32_t* need, unsigned count, const uint8_t** ptrs);
 static inline int bounded(int n, int lo, int hi) { return n < lo ? lo : n > hi ? hi : n; }

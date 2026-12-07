@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #pragma once
 #include "vp9/vp9.h"
 
@@ -8,7 +11,7 @@ enum { SB_PIXELS=6144, SB_BLOCKS=384, STACK_BYTES=8192, PAGE=1024, INTER_PRED=10
        ACTIVE_Y_BYTES=72*ACTIVE_Y_STRIDE, ACTIVE_UV_BYTES=40*ACTIVE_UV_STRIDE,
        ACTIVE_TILE_PAGES=(ACTIVE_Y_BYTES+2*ACTIVE_UV_BYTES)/PAGE,
        SB_TILE_PAGES=6, ROW_SB_PAGES=3, INTRA_ROW_BYTES=128,
-       GRID=20, SB_COLS=(VP9_MAX_WIDTH+63)/64, SB_ROWS=(VP9_MAX_HEIGHT+63)/64 };
+       MAX_GRID_CORES=256, SB_COLS=(VP9_MAX_WIDTH+63)/64, SB_ROWS=(VP9_MAX_HEIGHT+63)/64 };
 enum { LEFT=1, ABOVE=2, ABOVE_RIGHT=4 };
 
 typedef struct {
@@ -44,7 +47,7 @@ typedef struct {
     Record outgoing;
     Vp9Block block;
     uint32_t sb_x, sb_y, active_block, any, epoch, col;
-    uint32_t sent_seq[GRID];
+    uint32_t sent_seq[MAX_GRID_CORES];
 } Entropy;
 
 typedef struct {
@@ -77,8 +80,8 @@ typedef struct __attribute__((aligned(64))) {
     EntropyTime et;
     ReconTime rt;
     uint32_t tile_count, entropy_cols, launch, column_done[VP9_MAX_TILE_COLS], ready;
-    uint32_t rec_ready[REC_RING_SLOTS], rec_free[GRID][REC_RING_SLOTS];
-    uint32_t reached[2][GRID], release[2];
+    uint32_t rec_ready[REC_RING_SLOTS], rec_free[MAX_GRID_CORES][REC_RING_SLOTS];
+    uint32_t reached[2][MAX_GRID_CORES], release[2];
     uint32_t wave_done[SB_COLS], above_lf_done[SB_COLS];
     uint8_t slots[8];
     uint8_t intra_left[3][64];

@@ -12,13 +12,20 @@ from pathlib import Path
 
 KERNELS = Path(__file__).resolve().parents[1] / "kernels"
 PAGE = 1024
-WORKER_L1_BYTES = 1312 * PAGE
+# L1 kept free for kernel binaries and program configuration.
+PROGRAM_RESERVE = 119 * PAGE
+
+
+def worker_l1_bytes():
+    """L1 left for buffers on each worker core of the attached device."""
+    import ttnn
+    return int(ttnn.get_max_worker_l1_unreserved_size()) - PROGRAM_RESERVE
 
 
 def open_decoder_device(device_id=0):
     """Open a device with enough program space for both reconstruction kernels."""
     import ttnn
-    return ttnn.open_device(device_id=device_id, worker_l1_size=WORKER_L1_BYTES)
+    return ttnn.open_device(device_id=device_id, worker_l1_size=worker_l1_bytes())
 
 
 def pages(size):
@@ -70,7 +77,7 @@ class Decoder:
             if motion_pages > 2:
                 # H.264 has five single-tile operands/results and one control page.
                 fixed_pages = 4 * (5 + self.image_pages) + 1
-                if (state_pages + workspace_pages + fixed_pages) * PAGE > WORKER_L1_BYTES:
+                if (state_pages + workspace_pages + fixed_pages) * PAGE > worker_l1_bytes():
                     self.workspace_pages -= motion_pages - 2
                     self.defines.insert(0, ("H264_COLOCATED_WINDOW", "2"))
             self.instructions = self._upload(words.tobytes(), self.image_pages * 4)

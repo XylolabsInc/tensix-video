@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 /* Turn current parse-values events into one NoC packet per superblock. */
 #include "frame.h"
 #include "vp9/internal.h"

@@ -1,4 +1,7 @@
-/* Shared Tensix kernel definitions for VP9 Profile 0 Stage V5-fast multi-core encoder. */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
+/* Shared Tensix kernel definitions for the VP9 Profile 0 multi-core encoder. */
 #pragma once
 
 #include <stdint.h>
@@ -87,7 +90,7 @@ static inline uint32_t min_u32(uint32_t a, uint32_t b) {
     return a < b ? a : b;
 }
 
-/* Latched 64-bit wrap-safe wall clock in 256-cycle ticks (S2 rule). */
+/* Latched 64-bit wrap-safe wall clock in 256-cycle ticks. */
 static inline uint32_t wall_units() {
     const auto *high = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_H);
     const auto *low = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_L);

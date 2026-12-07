@@ -1,4 +1,7 @@
-"""Assemble the integer subset used by the Blackhole SFPU math kernel."""
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
+"""Assemble the integer subset used by the Tensix SFPU math kernel."""
 from kernels.sfpu_schedule import InstructionStream
 
 INPUT, PRED, OUTPUT, TEMP = 0, 32, 64, 96

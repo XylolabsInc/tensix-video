@@ -21,6 +21,7 @@ DMA_ALIGNMENT = 64
 STACK = 16384
 WORKER_SCRATCH = 245760
 DEBLOCK_SCRATCH = 81920
+MAX_SLICES = 5
 RUNTIME_SLOTS = 28
 INCLUDE_RE = re.compile(r'^\s*#include\s+"([^"]+)"\s*$')
 
@@ -155,6 +156,8 @@ class HEVCEncoder:
         all_coords = [(x, y) for y in range(gy) for x in range(gx)]
         want_slices = 5 if (self._rows >= 25 and total_cores >= 10) else 1
         self._slice_count = min(want_slices, self._rows, total_cores // 2)
+        if self._slice_count < 1 or self._slice_count > MAX_SLICES:
+            raise ValueError(f"slice count {self._slice_count} exceeds MAX_SLICES ({MAX_SLICES})")
         self._entropy_coords = list(reversed(all_coords))[:self._slice_count]
         entropy_set = set(self._entropy_coords)
         worker_pool = [c for c in all_coords if c not in entropy_set]

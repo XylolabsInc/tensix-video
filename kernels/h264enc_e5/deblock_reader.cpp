@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Xylolabs
 
-// Multi-core 2-MB wavefront H.264 §8.7 in-loop deblocking (v2).
-// Single-read 192 B combined sync+pixel fetch cuts Pass-2 DRAM read barriers in half.
+// Multi-core 2-MB wavefront H.264 section 8.7 in-loop deblocking.
+// Uses a single 192 B combined sync and pixel fetch per top neighbor macroblock.
 
 #include "noc.hpp"
 #include "deblock.hpp"
@@ -63,8 +63,8 @@ bool wait_and_load_top_mb(const Access &sync, unsigned slot_idx, unsigned tag,
     uint8_t *pkt = ds.sync_pkt;
     const auto *ready = reinterpret_cast<const volatile tt_l1_ptr uint32_t *>(pkt + 2 * dma_alignment);
     const unsigned base_off = slot_idx * db_slot_bytes;
-    // Combined 192 B read: pixels [0..127] + tag [128..191]. Producer writes pixels+barrier BEFORE tag,
-    // so once *ready == tag, pkt[0..127] is guaranteed finalized with ONE DRAM barrier instead of TWO!
+    // Combined 192 B read: pixels [0..127] and tag [128..191]. Producer writes pixels and barrier before tag,
+    // so once *ready == tag, pkt[0..127] is finalized.
     for (;;) {
         read_bytes(sync, base_off, pkt, 3 * dma_alignment);
         noc_async_read_barrier();

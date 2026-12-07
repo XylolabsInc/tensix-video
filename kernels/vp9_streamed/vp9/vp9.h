@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #ifndef VP9_PARSE_H
 #define VP9_PARSE_H
 

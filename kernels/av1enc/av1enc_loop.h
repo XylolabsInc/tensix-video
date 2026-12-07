@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #ifndef AV1ENC_LOOP_H
 #define AV1ENC_LOOP_H
 #include <stdint.h>
@@ -138,7 +141,7 @@ static __attribute__((noinline, unused)) void av1enc_lf_filter6_1d(
 }
 #endif /* AV1ENC_NO_LF_FILTERS */
 
-/* Deterministic A5-fast loop filter level: L = min(63, base_q_idx >> 2) (0.00% BD-rate delta, 1-pass). */
+/* Deterministic loop filter level: L = min(63, base_q_idx >> 2). */
 static inline unsigned av1enc_lf_det_level(unsigned base_q_idx)
 {
     unsigned L = base_q_idx >> 2;

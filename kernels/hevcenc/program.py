@@ -1,4 +1,7 @@
-"""Stream-independent Blackhole SFPU programs for HEVC H1 transforms (H.265 §8.6.4)."""
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
+"""Stream-independent Tensix SFPU programs for HEVC transforms (H.265 §8.6.4)."""
 from kernels.sfpu_schedule import check_directory
 
 from .sfpu import SFPU

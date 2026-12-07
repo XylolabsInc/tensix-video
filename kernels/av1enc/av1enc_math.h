@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #ifndef AV1ENC_MATH_H
 #define AV1ENC_MATH_H
 #include <stdint.h>
 #include "av1enc_tables.h"
 
-/* AV1 Spec v1.0.0 Stage A2 8x8 intra pred, 16x16 luma / odd-luma 8-tap regular chroma MC,
+/* AV1 Spec v1.0.0 8x8 intra pred, 16x16 luma / odd-luma 8-tap regular chroma MC,
  * 8x8 DCT/IDCT, and SFPMUL24-matched quant/dequant + integer RDO helpers. */
 
 enum { AV1ENC_DC = 0, AV1ENC_V = 1, AV1ENC_H = 2 };
@@ -567,7 +570,7 @@ static inline void av1enc_fdct8_1d(const int32_t in[8], int32_t out[8]) {
     out[3] = av1enc_round12(d6 * 3406 - d5 * 2276);
 }
 
-/* 1D 8-point inverse DCT (AV1 Section 7.13.2.4 bit-exact). */
+/* 1D 8-point inverse DCT (AV1 Section 7.13.2.4). */
 static inline void av1enc_idct8_1d(const int32_t in[8], int32_t out[8]) {
     /* Bit-reversed inputs: t0=in[0], t1=in[4], t2=in[2], t3=in[6], t4=in[1], t5=in[5], t6=in[3], t7=in[7] */
     int32_t t0 = in[0], t1 = in[4], t2 = in[2], t3 = in[6];
@@ -607,7 +610,7 @@ static inline void av1enc_idct8_1d(const int32_t in[8], int32_t out[8]) {
     out[4] = av1enc_clip16(v3 - v4);
 }
 
-/* Complete 8x8 DCT_DCT forward + quant + dequant + inverse + recon (matches SFPU bit-for-bit). */
+/* Complete 8x8 DCT_DCT forward, quant, dequant, inverse, and reconstruction. */
 static inline void av1enc_block_8x8(const uint8_t src[64], const uint8_t pred[64],
                                     uint32_t dc_q, uint32_t ac_q,
                                     int16_t levels[64], uint8_t recon[64]) {

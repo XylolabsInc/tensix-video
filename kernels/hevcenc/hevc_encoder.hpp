@@ -118,7 +118,7 @@ struct alignas(dma_alignment) Edges {
 static_assert(sizeof(Edges) == dma_alignment);
 
 struct alignas(dma_alignment) MotionInfo {
-    int16_t mv_x, mv_y;   // quarter-luma units ([-64, +64] in H3/H5)
+    int16_t mv_x, mv_y;   // quarter-luma units ([-64, +64])
     uint8_t is_inter;
     uint8_t is_skip;
     uint8_t pad[58];

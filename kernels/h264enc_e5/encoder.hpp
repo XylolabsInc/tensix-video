@@ -16,6 +16,7 @@ constexpr unsigned max_height = 1088;
 constexpr unsigned max_cols = max_width / 16;
 constexpr unsigned max_rows = max_height / 16;
 constexpr unsigned max_mbs = max_cols * max_rows;
+constexpr unsigned max_slices = 8;
 constexpr uint32_t ready_abort = 0xdeadbeefu;
 
 constexpr unsigned align_up(unsigned n, unsigned alignment) {
@@ -28,7 +29,7 @@ struct Picture {
     unsigned frame_num = 0;    // 0 on IDR, increments mod 16 on reference P
     unsigned idr_pic_id = 0;   // alternates 0/1 on consecutive IDRs
     unsigned deblock = 1;      // 1 = enable deblocking (disable_deblocking_filter_idc=0)
-    unsigned cabac = 1;        // 0 = Baseline+CAVLC (E1..E3), 1 = Main+CABAC (E4..E5)
+    unsigned cabac = 1;        // 0 = Baseline+CAVLC, 1 = Main+CABAC
     unsigned init_qp = 26;     // PPS pic_init_qp_minus26 = init_qp - 26; slice_qp_delta = qp - init_qp
 
     unsigned cols() const { return align_up(width, 16) / 16; }
@@ -85,7 +86,7 @@ struct MotionInfo {
 
 struct Record {
     Edges edge;           // offset 0 in Record (64 in Slot)
-    MotionInfo motion;    // offset 64 in Record (128 in Slot, 64-byte aligned!)
+    MotionInfo motion;    // offset 64 in Record (128 in Slot, 64-byte aligned)
     uint8_t motion_pad[dma_alignment - sizeof(MotionInfo)];
     int16_t ac[24][16];   // I16: AC at 1..15; P16 luma: all 16 at 0..15, chroma AC at 1..15
     int16_t dc[3][16];    // I16: luma DC (16) + chroma DC (4 each); P16: chroma DC (4 each)
@@ -119,7 +120,7 @@ struct DeblockMeta {
 };
 static_assert(sizeof(DeblockMeta) == 8);
 
-// Persistent frame-level rate controller state (E5) stored on device (DRAM/L1).
+// Persistent frame-level rate controller state stored on device (DRAM/L1).
 struct RateControlState {
     int64_t debt;         // cumulative actual_bits - T, clamped to [-8*T, 8*T]
     uint64_t remainder;   // divmod(remainder + target_bps * fps_den, fps_num)

@@ -524,7 +524,7 @@ class _AV1DecoderAdapter:
 
 
 # ---------------------------------------------------------------------------
-# Pure container/bitstream parameter-set header builders (zero pixel math).
+# Container and bitstream parameter-set header builders (no pixel math).
 # Used at enc_open() when AV_CODEC_FLAG_GLOBAL_HEADER is requested and the
 # codec backend does not expose a dedicated get_extradata() method.
 # ---------------------------------------------------------------------------
@@ -1002,7 +1002,7 @@ class WorkerSession:
             cls.__module__ == "tensix_video.vp9_decoder_streamed" and cls.__name__ == "VP9DecoderStreamed"
         )
         is_h264_mc = (
-            cls.__module__ == "tensix_video.h264_decoder_20c" and cls.__name__ == "H264Decoder"
+            cls.__module__ == "tensix_video.h264_decoder_grid" and cls.__name__ == "H264Decoder"
         )
         is_hevc_builtin = (
             cls.__module__ == "tensix_video.hevc_decoder" and cls.__name__ == "HEVCDecoder"

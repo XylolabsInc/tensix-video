@@ -110,7 +110,7 @@ public:
 template<class Sink>
 inline void parameter_sets(AnnexB<Sink> &b, const Picture &p, unsigned level) {
     b.nal(0x67);
-    b.bits(p.cabac ? 77 : 66, 8);   // Main (77) for E4/E5, Baseline (66) for E1..E3
+    b.bits(p.cabac ? 77 : 66, 8);   // Main (77) for CABAC, Baseline (66) for CAVLC
     b.bits(p.cabac ? 0x40 : 0xc0, 8);
     b.bits(level, 8);
     b.ue(0);                        // seq_parameter_set_id

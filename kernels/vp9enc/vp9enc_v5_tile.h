@@ -1,4 +1,7 @@
-/* Freestanding VP9 Profile 0 Stages V3-V5 SB record, subpel MC/search, tile writer, and RC. */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
+/* Freestanding VP9 Profile 0 SB record, subpel MC/search, tile writer, and rate control. */
 #ifndef VP9ENC_V5_TILE_H
 #define VP9ENC_V5_TILE_H
 
@@ -66,7 +69,7 @@ typedef struct {
     uint8_t v[32 * 32];
 } Vp9V5SbSource; /* 6,144 B */
 
-/* V3 reference window: luma [-19..+84] (104x104 = 10,816 B) + chroma [-11..+44] (56x56 = 3,136 B each). */
+/* Reference window: luma [-19..+84] (104x104 = 10,816 B) + chroma [-11..+44] (56x56 = 3,136 B each). */
 typedef struct {
     uint8_t y[104 * 104]; /* covers [sbx*64 - 19 .. sbx*64 + 84] */
     uint8_t u[56 * 56];   /* covers [sbx*32 - 11 .. sbx*32 + 44] */
@@ -171,7 +174,7 @@ static inline unsigned vp9_write_v5_uncompressed_header(
     return vp9_raw_finish(&w);
 }
 
-/* Write V3-V5 inter compressed header (ONLY_4X4, no prob updates; 191 flags if hp=1 else 187). */
+/* Write inter compressed header (ONLY_4X4, no prob updates; 191 flags if hp=1 else 187). */
 static inline unsigned vp9_write_v5_inter_compressed_header(uint8_t *buf, int allow_hp_mv)
 {
     Vp9MemSink sink = { buf, 0u };
@@ -302,7 +305,7 @@ static inline uint32_t vp9_v5_mv_diff_cost(Vp9V5Mv mv, Vp9V5Mv pred, int hp)
     return bits;
 }
 
-/* Calibrated fast Lagrange multiplier (matches 8-bit SSE + estimated bits; -7.2% BD-rate vs >>6). */
+/* Lagrange multiplier for 8-bit SSE and estimated bit cost. */
 static inline uint32_t vp9_v5_lambda_fast(unsigned base_q_idx)
 {
     uint32_t q = vp9enc_ac_step[base_q_idx];
@@ -311,7 +314,7 @@ static inline uint32_t vp9_v5_lambda_fast(unsigned base_q_idx)
 
 #ifndef VP9ENC_NO_MC_ME
 
-/* Fast intra luma 16x16/8x8 boundary SAD (DC/V/H) for 1-mode selection & inter-first gating. */
+/* Intra luma 16x16/8x8 boundary SAD (DC/V/H) for mode selection and inter-first gating. */
 static inline uint32_t vp9_v5_sad_intra_y_mode(
     const uint8_t src_y[64 * 64], const uint8_t rec_y[64 * 64],
     const uint8_t *abv_y, const uint8_t *lft_y,
@@ -651,7 +654,7 @@ static inline uint32_t vp9_v5_u8_adiff(int a, int b)
     return (uint32_t)((d ^ m) - m);
 }
 
-/* Turbo 8-row (rstep=2 on lh==16) branchless-abs integer SAD. */
+/* Subsampled 8-row (rstep=2 on lh==16) branchless-abs integer SAD. */
 static __attribute__((noinline, unused)) uint32_t vp9_v5_sad_int_win(
     const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
     unsigned lx0, unsigned ly0, unsigned lw, unsigned lh, int dx, int dy, uint32_t max_sad)
@@ -675,7 +678,7 @@ static __attribute__((noinline, unused)) uint32_t vp9_v5_sad_int_win(
     return (rstep == 2u) ? (sad << 1) : sad;
 }
 
-/* Turbo 8-row ZERO-MULTIPLY half-pel & qpel bilinear subpel SAD (branchless abs). */
+/* Subsampled 8-row half-pel and qpel bilinear subpel SAD (branchless abs). */
 static __attribute__((noinline, unused)) uint32_t vp9_v5_sad_bilin_win(
     const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
     unsigned lx0, unsigned ly0, unsigned lw, unsigned lh,
@@ -768,7 +771,7 @@ static __attribute__((noinline, unused)) uint32_t vp9_v5_sad_bilin_win(
     return (rstep == 2u) ? (sad << 1) : sad;
 }
 
-/* V5-v2 Turbo integer axial diamond (max 3 iters, 8-row) + 4-axial half-pel + 4-axial qpel! */
+/* Integer axial diamond search (max 3 iterations, 8-row) with 4-axial half-pel and qpel refinement. */
 static inline Vp9V5Mv vp9_v5_search_mv_win(
     const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
     unsigned lx0, unsigned ly0, unsigned lw, unsigned lh,
@@ -862,7 +865,7 @@ static inline Vp9V5Mv vp9_v5_search_mv_win(
 #endif /* VP9ENC_NO_MC_ME */
 
 #ifndef VP9ENC_NO_TILE_WRITER
-/* ---------------- Bool-core V3-V5 Tile Writer (Key + Inter, HP MV) ---------------- */
+/* ---------------- Bool-core Tile Writer (Key + Inter, HP MV) ---------------- */
 static inline void vp9_v5_be_mv_comp(Vp9BoolEnc *be, int comp, int diff, int hp)
 {
     static const int8_t mv_class_tree[20] = {
@@ -1300,7 +1303,7 @@ static inline void vp9_v5_tile_write_sb(
 }
 #endif /* VP9ENC_NO_TILE_WRITER */
 
-/* ---------------- Stage V5 Frame-Level Rate Control (64-bit integer) ---------------- */
+/* ---------------- Frame-Level Rate Control (64-bit integer) ---------------- */
 typedef struct {
     int64_t debt;
     int64_t rem;
@@ -1318,8 +1321,8 @@ static inline void vp9_v5_rc_init(Vp9V5RateControl *rc, uint32_t init_q)
     for (unsigned i = 0u; i < 10u; ++i) rc->pad[i] = 0u;
 }
 
-/* Update 64-bit debt controller once per committed frame tag (DESIGN-VP9-ENC.md §V5).
- * Idempotent on repeated commit attempts with the same frame_tag!
+/* Update 64-bit debt controller once per committed frame tag.
+ * Idempotent on repeated commit attempts with the same frame_tag.
  */
 static inline void vp9_v5_rc_commit(
     Vp9V5RateControl *rc, uint32_t frame_tag, uint32_t committed_payload_bytes,

@@ -15,7 +15,7 @@ inline void rc_init(RateControlState &rc, uint32_t qp, uint32_t target_bps) {
     rc.last_qp = rc.next_qp;
 }
 
-// 64-bit integer frame-level rate controller (DESIGN-H264-ENC.md §E5).
+// 64-bit integer frame-level rate controller.
 // Called ONLY after a complete access unit has been committed.
 inline void rc_commit(RateControlState &rc, uint32_t actual_bytes,
                       uint32_t fps_num, uint32_t fps_den) {

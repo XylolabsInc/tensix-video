@@ -93,7 +93,7 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
                           uint8_t *dst, unsigned dst_stride) {
     const int pw = int(p.ctu_width(plane)), ph = int(p.ctu_height(plane));
     const unsigned dram_stride = p.ctu_stride(plane), base_off = p.ctu_offset(plane);
-    // Batch ALL unique DRAM row reads for this plane behind ONE barrier (56x fewer stalls!).
+    // Batch all unique DRAM row reads for this plane behind a single barrier.
     int prev_sy = -1;
     for (unsigned r = 0; r < win_h; ++r) {
         const int sy = clamp_int(oy + int(r), 0, ph - 1);

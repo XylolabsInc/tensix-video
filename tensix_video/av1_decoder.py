@@ -14,13 +14,13 @@ import numpy as np
 import torch
 import ttnn
 
-KERNELS = Path(__file__).resolve().parents[1] / "kernels" / "av1_20c"
+KERNELS = Path(__file__).resolve().parents[1] / "kernels" / "av1_grid"
 
 PAGE_WORDS = 1024
 PAGE_BYTES = PAGE_WORDS * 4
 STACK_BYTES = 16384
 STATUS_CB = 31
-L1_LIMIT_BYTES = 1445376
+L1_MARGIN_BYTES = 16 * 1024
 L1_RECON_TARGET_PAGES = 260
 EVENT_MAX_PAGES = 512
 
@@ -32,8 +32,6 @@ GRAIN_PAGES = 7
 MAILBOX_PAGES = 3
 SB_DIR_PAGES = 2
 WAVE_SYNC_PAGES = 64
-MAX_RECON_WORKERS = 19
-MAX_LOOP_WORKERS = 20
 
 PARSE_SIG = 0x34564150
 LOOP_SIG = 0x33564150
@@ -44,7 +42,7 @@ _CACHED_SOURCES: dict[str, str] | None = None
 def _build_sources() -> dict[str, str]:
     global _CACHED_SOURCES
     if _CACHED_SOURCES is None:
-        from kernels.av1_20c.build import build_sources
+        from kernels.av1_grid.build import build_sources
 
         _CACHED_SOURCES = build_sources()
     return _CACHED_SOURCES
@@ -101,11 +99,12 @@ def _slot_pages_for(width: int, height: int) -> int:
     return _pages(stride * rows * 3 // 2)
 
 
-def _ref_slots_for(slot_pages: int) -> int:
+def _ref_slots_for(slot_pages: int, l1_limit_bytes: int) -> int:
     fixed = 1 + SB_DIR_PAGES + 1 + MAILBOX_PAGES + slot_pages + SCRATCH_PAGES + 1 + 1
-    avail = L1_RECON_TARGET_PAGES - fixed
+    max_pages = l1_limit_bytes // PAGE_BYTES
+    avail = min(L1_RECON_TARGET_PAGES, max_pages) - fixed
     if avail < slot_pages:
-        avail = (L1_LIMIT_BYTES // PAGE_BYTES) - fixed
+        avail = max_pages - fixed
     slots = avail // slot_pages
     return max(1, min(8, slots))
 
@@ -303,8 +302,9 @@ class AV1Decoder:
         self.sources = _build_sources()
         self.rom_bytes = (KERNELS / "av1-rom.bin" if rom_path is None else Path(rom_path)).read_bytes()
         self.rom_pages = _pages(len(self.rom_bytes))
+        self.l1_limit_bytes = int(ttnn.get_max_worker_l1_unreserved_size()) - L1_MARGIN_BYTES
         self.slot_pages = _slot_pages_for(max_width, max_height)
-        self.ref_slots = _ref_slots_for(self.slot_pages)
+        self.ref_slots = _ref_slots_for(self.slot_pages, self.l1_limit_bytes)
         self.event_max_pages = EVENT_MAX_PAGES
         self.frame_index = 0
         self.shown_index = 0
@@ -323,13 +323,13 @@ class AV1Decoder:
         cap_env = os.environ.get("AV1_MAX_WORKERS")
         cap = int(cap_env) if (max_workers is None and cap_env is not None) else max_workers
         if cap is None:
-            self.max_recon_workers = min(len(self.worker_coords), MAX_RECON_WORKERS)
-            self.max_loop_workers = min(len(self.all_coords), MAX_LOOP_WORKERS)
+            self.max_recon_workers = len(self.worker_coords)
+            self.max_loop_workers = len(self.all_coords)
         else:
-            if not 1 <= cap <= MAX_LOOP_WORKERS:
-                raise ValueError(f"max_workers must be in [1, {MAX_LOOP_WORKERS}]")
-            self.max_recon_workers = min(cap, len(self.worker_coords), MAX_RECON_WORKERS)
-            self.max_loop_workers = min(cap, len(self.all_coords), MAX_LOOP_WORKERS)
+            if cap < 1:
+                raise ValueError("max_workers must be >= 1")
+            self.max_recon_workers = min(cap, len(self.worker_coords))
+            self.max_loop_workers = min(cap, len(self.all_coords))
 
         self._check_static_l1(input_pages=1)
         try:
@@ -342,11 +342,11 @@ class AV1Decoder:
             self.meta_dram = self._track(_alloc_pages(device, 1))
             self.refs_dram = self._track(_alloc_pages(device, 8 * self.slot_pages))
             self.wave_sync_dram = self._track(_alloc_zero_pages(device, WAVE_SYNC_PAGES))
-            self.worker_done_dram = self._track(_alloc_zero_pages(device, MAX_RECON_WORKERS))
+            self.worker_done_dram = self._track(_alloc_zero_pages(device, self.max_recon_workers))
             self.loop_dram_a = self._track(_alloc_pages(device, self.slot_pages))
             self.loop_dram_b = self._track(_alloc_pages(device, self.slot_pages))
             self.loop_dram_c = self._track(_alloc_pages(device, self.slot_pages))
-            self.loop_sync_dram = self._track(_alloc_zero_pages(device, MAX_LOOP_WORKERS))
+            self.loop_sync_dram = self._track(_alloc_zero_pages(device, self.max_loop_workers))
         except Exception:
             self.close()
             raise
@@ -371,10 +371,10 @@ class AV1Decoder:
         ) * PAGE_BYTES
         loop_l1 = (4 * self.slot_pages + FILTER_PAGES + 1 + GRAIN_PAGES + 1 + 1 + 1) * PAGE_BYTES
         peak = max(parse_l1, recon_l1, loop_l1)
-        if peak > L1_LIMIT_BYTES:
+        if peak > self.l1_limit_bytes:
             raise RuntimeError(
                 f"Static L1 budget exceeded: parse={parse_l1} recon={recon_l1} loop={loop_l1} "
-                f"limit={L1_LIMIT_BYTES}"
+                f"limit={self.l1_limit_bytes}"
             )
         return parse_l1, recon_l1, loop_l1
 
@@ -464,7 +464,7 @@ class AV1Decoder:
             self.sources["loop_reader"],
             cores,
             ct,
-            [(coord, [*base_rt, rank, n_loop]) for rank, coord in enumerate(active)],
+            [(coord, [*base_rt, rank, n_loop, self.max_loop_workers]) for rank, coord in enumerate(active)],
             ttnn.ReaderConfigDescriptor(),
         )
         c_k = _make_kernel(

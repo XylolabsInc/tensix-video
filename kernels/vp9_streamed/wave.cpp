@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 static bool fence_grid(FrameWork* w, unsigned phase, unsigned epoch) {
     notify_word(0,&w->reached[phase][w->rank],epoch);
     sent(w->rt.waits);
@@ -184,9 +187,13 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
     w->rt={};
     w->rt.begin=tick();
     for (unsigned i=23; i<32; ++i) w->profile_buf[i]=0;
+    w->active=&w->picture;
+    if (!w->workers || w->workers>MAX_GRID_CORES || w->rank>=w->workers) {
+        w->status=VP9_CAPACITY;
+        return;
+    }
     if (!wait_word(&w->ready,epoch,w->rt.waits,PICTURE_READY)) return;
     w->profile_buf[23]=tick();
-    w->active=&w->picture;
     auto& meta=*w->active;
     const auto& f=meta.frame;
     w->status=static_cast<Vp9Status>(meta.status);

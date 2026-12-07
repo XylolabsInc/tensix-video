@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-"""Multi-core VP9 Profile 0 V5-v2 encoder (multi-tile + overlapped WPP LF + 64-bit RC)."""
+"""Multi-core VP9 Profile 0 encoder (multi-tile, overlapped wavefront loop filter, and 64-bit rate control)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -21,10 +21,9 @@ DMA_ALIGN = 64
 SB_SLOT_BYTES = 20480
 MI_SLOT_BYTES = 512
 TILE_BUF_BYTES = 131072
-L1_BYTES = 1_461_760
+MAX_TILE_COLS = 4
 L1_MARGIN = 16 * 1024
-MAX_WORKERS = 16
-MAX_BOOL_CORES = 4
+MAX_HANDSHAKE_WORKERS = SB_SLOT_BYTES // DMA_ALIGN
 
 STATUS_OK = 0
 STATUS_NEED_CAPACITY = 1
@@ -43,6 +42,17 @@ def _align_up(x: int, a: int) -> int:
 
 def _ceil_pages(size: int, page: int = PAGE_BYTES) -> int:
     return (size + page - 1) // page
+
+
+def _vp9_tile_cols(sb_cols: int) -> int:
+    min_cols = 0
+    while (64 << min_cols) < sb_cols:
+        min_cols += 1
+    max_cols = 0
+    while (sb_cols >> (max_cols + 1)) >= 4:
+        max_cols += 1
+    log2_tc = max(min_cols, min(2, max_cols))
+    return 1 << log2_tc
 
 
 def _coords_to_range_set(coords: list[tuple[int, int]]) -> ttnn.CoreRangeSet:
@@ -157,7 +167,7 @@ class VP9EncodedFrame:
 
 
 class VP9Encoder:
-    """Multi-core VP9 Profile 0 V5-v2 encoder on public ttnn (up to 1920x1088)."""
+    """Multi-core VP9 Profile 0 encoder on public ttnn (up to 1920x1088)."""
 
     def __init__(
         self,
@@ -226,19 +236,35 @@ class VP9Encoder:
         self.sb_rows = (mi_rows + 7) // 8
         self.total_sbs = self.sb_cols * self.sb_rows
 
+        ntc = _vp9_tile_cols(self.sb_cols)
+        if ntc > MAX_TILE_COLS:
+            raise ValueError(
+                f"VP9 encoder tile column count {ntc} exceeds staging capacity {MAX_TILE_COLS}"
+            )
+
         grid = device.compute_with_storage_grid_size()
         gx, gy = int(grid.x), int(grid.y)
-        if gx * gy < 4:
-            raise RuntimeError(f"Device grid {gx}x{gy} needs at least 4 cores")
-        if gx >= 2 and gy >= MAX_BOOL_CORES and gx * gy >= 8:
-            self.bool_coords = [(gx - 1, y) for y in range(MAX_BOOL_CORES)]
-        else:
+        total_cores = gx * gy
+        min_cores = 2 * ntc
+        if total_cores < min_cores:
+            raise RuntimeError(
+                f"Device grid {gx}x{gy} needs at least {min_cores} cores for {ntc} tile column(s)"
+            )
+        all_coords = [(x, y) for y in range(gy) for x in range(gx)]
+        if ntc == 1:
             self.bool_coords = [(gx - 1, gy - 1)]
+        elif gx >= 2 and gy >= ntc:
+            self.bool_coords = [(gx - 1, y) for y in range(ntc)]
+        else:
+            self.bool_coords = all_coords[-ntc:]
         bool_set = set(self.bool_coords)
-        avail_workers = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in bool_set]
-        self.worker_coords = avail_workers[: min(len(avail_workers), MAX_WORKERS)]
+        self.worker_coords = [c for c in all_coords if c not in bool_set]
         self.num_workers = len(self.worker_coords)
         self.num_bool = len(self.bool_coords)
+        if self.num_workers > MAX_HANDSHAKE_WORKERS:
+            raise ValueError(
+                f"VP9 encoder worker count {self.num_workers} exceeds handshake slot capacity {MAX_HANDSHAKE_WORKERS}"
+            )
         self.worker_cores = _coords_to_range_set(self.worker_coords)
         self.bool_cores = _coords_to_range_set(self.bool_coords)
         self.all_cores = _coords_to_range_set([*self.worker_coords, *self.bool_coords])
@@ -277,12 +303,15 @@ class VP9Encoder:
             + 2 * SB_SLOT_BYTES + 49152 + 16384
         )
         bool_cb_bytes = 2 * SB_SLOT_BYTES + 49152 + 16384 + TILE_BUF_BYTES
-        if max(worker_cb_bytes, bool_cb_bytes) > L1_BYTES - L1_MARGIN:
-            raise ValueError(f"CBs {max(worker_cb_bytes, bool_cb_bytes)} exceed static L1 limit")
+        l1_limit = int(ttnn.get_max_worker_l1_unreserved_size()) - L1_MARGIN
+        if max(worker_cb_bytes, bool_cb_bytes) > l1_limit:
+            raise ValueError(
+                f"CBs {max(worker_cb_bytes, bool_cb_bytes)} exceed device L1 limit {l1_limit}"
+            )
 
         self.output_pages = _ceil_pages(output_capacity or max(self.visible_bytes, 65536))
-        self.record_pages = (self.total_sbs + 8) * (SB_SLOT_BYTES // PAGE_BYTES)
-        self.tile_stage_pages = 4 * (TILE_BUF_BYTES // PAGE_BYTES)
+        self.record_pages = (self.total_sbs + 4 + MAX_TILE_COLS) * (SB_SLOT_BYTES // PAGE_BYTES)
+        self.tile_stage_pages = MAX_TILE_COLS * (TILE_BUF_BYTES // PAGE_BYTES)
         self.recon_pages = _ceil_pages(self.picture_bytes)
         self.mi_pages = _ceil_pages(self.total_sbs * MI_SLOT_BYTES)
 

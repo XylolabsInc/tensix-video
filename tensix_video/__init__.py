@@ -5,7 +5,7 @@ from .av1_decoder import AV1Decoder
 from .av1_encoder import AV1Encoder
 from .decoder import Frame, H264Decoder, VP9Decoder, open_decoder_device
 from .encoder import EncodedFrame, H264Encoder
-from .h264_decoder_20c import H264Decoder as H264MultiCoreDecoder
+from .h264_decoder_grid import H264Decoder as H264MultiCoreDecoder
 from .h264_encoder_e5 import H264Encoder as H264MainEncoder
 from .hevc_decoder import HEVCDecoder
 from .hevc_encoder import HEVCEncoder

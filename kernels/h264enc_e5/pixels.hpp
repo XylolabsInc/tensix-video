@@ -172,7 +172,7 @@ inline int quantize(int value, int factor, unsigned shift) {
     return level_bound(value < 0 ? -level : level);
 }
 
-// Reference search window for one macroblock (E3 six-tap halo):
+// Reference search window for one macroblock (six-tap halo):
 // Luma 52x52 (origin of collocated MB at (18, 18), covers qmv in [-64, 64] + 6-tap halo [-2..+3]).
 // Chroma 25x25 (origin of collocated MB at (8, 8), covers qmv in [-64, 64] + bilinear +1).
 inline constexpr unsigned ref_luma_span = 52;
@@ -186,7 +186,7 @@ struct RefWindow {
     uint8_t v[ref_chroma_span * ref_chroma_span];
 };
 
-// Lightweight zero-copy view into either a RefWindow or an L1 row reference strip.
+// Lightweight view into either a RefWindow or an L1 row reference strip.
 // Pointers reference collocated MB (0, 0) with valid luma halo [-18..+33] and chroma halo [-8..+16].
 struct RefView {
     const uint8_t *y;
@@ -351,7 +351,7 @@ inline void inter_predict_luma_qpel(uint8_t *dst, const RefView &ref, int qmv_x,
     }
 }
 
-// Exact fused 16x16 qpel SAD with row-level early exit (stops strictly when s >= limit).
+// Fused 16x16 qpel SAD with row-level early exit (stops when s >= limit).
 inline unsigned sad_16x16_qpel_bounded(const uint8_t *src, const RefView &ref,
                                        int qmv_x, int qmv_y, unsigned limit) {
     const int ix = floor_shift(qmv_x, 2);
@@ -422,7 +422,7 @@ inline unsigned sad_16x16_qpel_bounded(const uint8_t *src, const RefView &ref,
         return s;
     }
 
-    // Lazy 6-row ring buffer for diagonal half-pel j and neighbors (f, q, i, k).
+    // 6-row ring buffer for diagonal half-pel j and neighbors (f, q, i, k).
     int16_t ring[8][16];
     auto fill_h = [&](int ry) {
         const uint8_t *row = base + ry * S;
@@ -701,7 +701,7 @@ inline unsigned estimate_bits(const Record &m, bool is_p) {
     return bits;
 }
 
-// Fast branchless 4x-unrolled integer-pel 16x16 SAD with row-level early exit.
+// Branchless 4x-unrolled integer-pel 16x16 SAD with row-level early exit.
 inline unsigned sad_16x16_int_bounded(const uint8_t *src, const RefView &ref,
                                       int ix, int iy, unsigned limit) {
     const int S = ref.y_stride;
@@ -723,7 +723,7 @@ inline unsigned sad_16x16_int_bounded(const uint8_t *src, const RefView &ref,
     return s;
 }
 
-// Fast branchless 4x-unrolled bilinear 16x16 SAD for subpel candidate screening (zero 6-taps!).
+// Branchless 4x-unrolled bilinear 16x16 SAD for subpel candidate screening.
 inline unsigned sad_16x16_bilin_fast(const uint8_t *src, const RefView &ref,
                                      int qx, int qy, unsigned limit) {
     const int S = ref.y_stride;
@@ -953,9 +953,6 @@ inline bool better_mv(const MvScore &a, const MvScore &b) {
     return a.qx < b.qx;
 }
 
-// E5-v2 fast 3-stage qpel motion search:
-//   Stage 1: visited-skip step=1 integer diamond in [-16, +16] with branchless 4x-unrolled SAD
-//   Stage 2+3: 8-dir fast bilinear screening + top-2 exact 6-tap verification (zero full hcache!)
 inline void build_halfpel_cache(HalfPelCache &hc, const RefView &ref, int ix0, int iy0) {
     const int S = ref.y_stride;
     const uint8_t *base = ref.y + iy0 * S + ix0;
@@ -1099,6 +1096,10 @@ inline void copy_luma_from_cache(uint8_t *dst, const HalfPelCache &hc, const Ref
     }
 }
 
+// Quarter-pel motion search:
+//   1) integer diamond in [-16, +16] full-pel with row-level early-exit SAD
+//   2) cached H/V/J 6-tap half-pel planes for 8 half-pel and 8 qpel neighbors
+//   Writes the selected 16x16 luma prediction into w.prediction from cache.
 template<class Math>
 inline void search_qpel_mv(Pixels &w, const RefView &ref, int mvp_x, int mvp_y,
                            int qp, Math &, int &best_qx, int &best_qy,
@@ -1216,7 +1217,7 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
     unsigned inter_sad_y = 0;
     search_qpel_mv(w, ref, mvp_x, mvp_y, qp, math, best_qx, best_qy, &inter_sad_y);
 
-    // Candidate 1: P_L0_16x16 with quarter-pel MV (luma already in w.prediction!)
+    // Candidate 1: P_L0_16x16 with quarter-pel MV (luma already in w.prediction)
     encode_inter_candidate(w, out, ref, best_qx, best_qy, mvp_x, mvp_y, qp, math, true);
     unsigned best_rd = fast_sse_u8(w.source, out.pixels, 384) + lambda * estimate_bits(out, true);
 

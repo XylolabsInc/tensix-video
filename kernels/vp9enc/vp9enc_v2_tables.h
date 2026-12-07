@@ -1,4 +1,9 @@
-/* VP9 Profile 0 Stage V2 normative inter probability tables (VP9 v0.7 §10). */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+// Tables derived from libvpx vp9/common/vp9_entropymode.c and FFmpeg libavcodec/vp9data.c.
+// The libvpx notice is in NOTICE.
+
+/* VP9 Profile 0 normative inter probability tables (VP9 v0.7 section 10). */
 #ifndef VP9ENC_V2_TABLES_H
 #define VP9ENC_V2_TABLES_H
 

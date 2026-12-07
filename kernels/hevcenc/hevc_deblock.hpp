@@ -24,7 +24,7 @@ constexpr uint8_t hevc_tc_tbl[54] = {
 
 // Compute HEVC boundary strength (0, 1, 2) across an 8x8 TU/PU edge between
 // (ctu_p, quad_p) and (ctu_q, quad_q).
-// Note: in H2, every 8x8 edge is ALWAYS a TU boundary (MaxTbSizeY = 8).
+// Note: every 8x8 edge is a TU boundary (MaxTbSizeY = 8).
 inline unsigned hevc_bs_edge(const DeblockMeta &mp, unsigned qp_idx,
                              const DeblockMeta &mq, unsigned qq_idx,
                              bool is_pu_boundary) {
@@ -105,7 +105,7 @@ inline void deblock_luma_4(uint8_t *base, int across, int along, int qp, unsigne
     }
 }
 
-// ITU-T H.265 8.7.2.5.8 chroma edge filtering on a 4-sample segment (ONLY when bS == 2).
+// ITU-T H.265 8.7.2.5.8 chroma edge filtering on a 4-sample segment (only when bS == 2).
 inline void deblock_chroma_4(uint8_t *base, int across, int along, int qp, unsigned bs) {
     if (bs != 2) return;
     const int qpc = chroma_qp(qp);

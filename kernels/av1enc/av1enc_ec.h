@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #ifndef AV1ENC_EC_H
 #define AV1ENC_EC_H
 #include <stdint.h>
@@ -279,7 +282,7 @@ static inline unsigned av1enc_log2(unsigned v) {
     return (unsigned)(31 - __builtin_clz(v));
 }
 
-/* Fast specialized binary symbol encoder (n == 2, exact bit-identical to av1_ec_symbol(e, cdf, sym, 2u)). */
+/* Specialized binary symbol encoder (n == 2). */
 static inline void av1_ec_bool(Av1RangeEnc *e, uint16_t *cdf, unsigned sym) {
     uint32_t rng = e->rng;
     uint32_t c0 = cdf[0];

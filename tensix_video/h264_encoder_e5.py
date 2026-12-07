@@ -4,7 +4,7 @@
 """Multi-core H.264 Main profile (CABAC, quarter-pel ME, rate control) Tensix encoder.
 
 Supports progressive 8-bit I420 frames up to 1920x1088 across generic Tensix grids:
-  - Pass 1: min(grid_cores - 1, mb_rows) worker cores + 1 CABAC/RC entropy core
+  - Pass 1: worker cores + CABAC/RC entropy cores across horizontal slices
   - Pass 2: min(grid_cores, mb_rows) 2-MB wavefront H.264 section 8.7 deblocking cores
 """
 from __future__ import annotations
@@ -26,6 +26,7 @@ DMA_ALIGNMENT = 64
 STACK = 12288
 WORKER_SCRATCH = 229376
 DEBLOCK_SCRATCH = 69632
+MAX_SLICES = 8
 RUNTIME_SLOTS = 28
 INCLUDE_RE = re.compile(r'^\s*#include\s+"([^"]+)"\s*$')
 
@@ -167,6 +168,8 @@ class H264Encoder:
             self._num_slices = 2
         else:
             self._num_slices = 1
+        if self._num_slices > MAX_SLICES:
+            raise ValueError(f"slice count {self._num_slices} exceeds MAX_SLICES ({MAX_SLICES})")
         self._entropy_coords = all_coords[-self._num_slices:]
         avail_workers = all_coords[:-self._num_slices]
         self._worker_assignments: list[tuple[tuple[int, int], int, int, int]] = []

@@ -10,18 +10,15 @@ from struct import Struct
 
 import torch
 
-from kernels.hevc_20c.build import build_sources
-from kernels.hevc_20c.program import program_image
+from kernels.hevc_grid.build import build_sources
+from kernels.hevc_grid.program import program_image
 
 PAGE = 1024
 TILE = 4096
 STACK = 8192
 MAX_WIDTH = 2048
-L1_BYTES = 1_461_760
 L1_MARGIN = 16 * 1024
-L1_LIMIT = L1_BYTES - L1_MARGIN
 DPB_SLOTS = 18
-DEFAULT_MAX_WORKERS = 19
 
 _FIELDS = (
     "status width height ctb cols rows output_rows crop_l crop_r crop_t crop_b "
@@ -161,39 +158,48 @@ class HEVCDecoder:
         *,
         geometry: Geometry | None = None,
         max_au_bytes: int = 131072,
-        max_workers: int = DEFAULT_MAX_WORKERS,
+        max_workers: int | None = None,
     ) -> None:
         import ttnn
 
         self._tt = ttnn
         self._owned = device is None
         self._device = ttnn.open_device(device_id=0) if self._owned else device
-        grid = self._device.compute_with_storage_grid_size()
-        self._grid_x = int(grid.x)
-        self._grid_y = int(grid.y)
-        total_cores = self._grid_x * self._grid_y
-        if total_cores < 2:
-            raise RuntimeError(f"HEVC decoder requires at least 2 cores, got {self._grid_x}x{self._grid_y}")
-        self._workers = min(max_workers, total_cores - 1)
-        if self._workers < 1:
-            raise ValueError("max_workers must be >= 1")
-
-        self._reader_src, self._worker_src, self._compute_src, self._layout = build_sources()
-        code = program_image()
-        self._code_pages = _pages(4 * len(code), TILE)
-        self._code_words = code
-        self._geometry: Geometry | None = None
         self._tensors: list = []
         self._code = None
         self._scratch = None
         self._header = None
         self._motion = None
         self._slots: list = []
-        self._first = True
-        self.last_stats: dict[str, int] = {}
+        try:
+            self._l1_limit = int(ttnn.get_max_worker_l1_unreserved_size()) - L1_MARGIN
+            grid = self._device.compute_with_storage_grid_size()
+            self._grid_x = int(grid.x)
+            self._grid_y = int(grid.y)
+            total_cores = self._grid_x * self._grid_y
+            if total_cores < 2:
+                raise RuntimeError(f"HEVC decoder requires at least 2 cores, got {self._grid_x}x{self._grid_y}")
+            avail_workers = total_cores - 1
+            if max_workers is None:
+                self._workers = avail_workers
+            else:
+                if max_workers < 1:
+                    raise ValueError("max_workers must be >= 1")
+                self._workers = min(max_workers, avail_workers)
 
-        if geometry is not None:
-            self._configure(geometry, max_au_bytes)
+            self._reader_src, self._worker_src, self._compute_src, self._layout = build_sources()
+            code = program_image()
+            self._code_pages = _pages(4 * len(code), TILE)
+            self._code_words = code
+            self._geometry: Geometry | None = None
+            self._first = True
+            self.last_stats: dict[str, int] = {}
+
+            if geometry is not None:
+                self._configure(geometry, max_au_bytes)
+        except BaseException:
+            self.close()
+            raise
 
     def __enter__(self) -> HEVCDecoder:
         return self
@@ -264,8 +270,8 @@ class HEVCDecoder:
             + input_pages
         )
         largest_l1 = max(parser_pages * PAGE, worker_bytes)
-        if largest_l1 > L1_LIMIT:
-            raise ValueError(f"HEVC L1 requirement {largest_l1} exceeds limit {L1_LIMIT}")
+        if largest_l1 > self._l1_limit:
+            raise ValueError(f"HEVC L1 requirement {largest_l1} exceeds device limit {self._l1_limit}")
 
         self._geometry = geom
         self._ctus = ctus

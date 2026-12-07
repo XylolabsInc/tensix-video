@@ -1,4 +1,7 @@
-/* Freestanding VP9 bool encoder, headers, and V1 tile bitstream writer. */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
+/* Freestanding VP9 bool encoder, headers, and tile bitstream writer. */
 #ifndef VP9ENC_BOOL_H
 #define VP9ENC_BOOL_H
 
@@ -217,7 +220,7 @@ static inline unsigned vp9_raw_finish(Vp9RawWriter *w)
     return w->pos;
 }
 
-/* Write V1 Profile 0 key frame uncompressed header into buf (max 16 bytes).
+/* Write Profile 0 key frame uncompressed header into buf (max 16 bytes).
  * Returns exact byte length. */
 static inline unsigned vp9_write_v1_uncompressed_header(
     uint8_t *buf, unsigned width, unsigned height, unsigned base_q_idx,
@@ -275,7 +278,7 @@ static inline void vp9_mem_put(void *ctx, uint8_t b)
     s->buf[s->len++] = b;
 }
 
-/* Write V1 key frame compressed header (ONLY_4X4, no prob updates) into buf.
+/* Write key frame compressed header (ONLY_4X4, no prob updates) into buf.
  * Returns exact byte length (always 2 bytes). */
 static inline unsigned vp9_write_v1_compressed_header(uint8_t *buf)
 {

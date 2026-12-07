@@ -1,4 +1,9 @@
-/* VP9 Profile 0 Stages V3-V5 normative subpel filter and high-precision MV tables (VP9 v0.7). */
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Copyright 2026 Xylolabs
+// Tables derived from FFmpeg libavcodec/vp9dsp.c and libvpx vp9/common/vp9_filter.c.
+// See COPYING.LGPLv2.1 and NOTICE.
+
+/* VP9 Profile 0 normative subpel filter and high-precision MV tables (VP9 v0.7). */
 #ifndef VP9ENC_V5_TABLES_H
 #define VP9ENC_V5_TABLES_H
 

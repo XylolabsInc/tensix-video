@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 #ifndef AV1ENC_TILE_H
 #define AV1ENC_TILE_H
 #include <stdint.h>
@@ -5,8 +8,8 @@
 #include "av1enc_ec.h"
 #include "av1enc_math.h"
 
-/* AV1 Stage A2 superblock record (20,480 B = 20 * 1024 B, 64B aligned),
- * exact AV1 ref_mv_stack (BLOCK_16X16, single-ref REF_LAST), and tile symbol coder. */
+/* AV1 superblock record (20,480 B = 20 * 1024 B, 64B aligned),
+ * AV1 ref_mv_stack (BLOCK_16X16, single-ref REF_LAST), and tile symbol coder. */
 
 enum {
     AV1ENC_MAX_MI_COLS = 480, /* up to 1920 px (1080p) */
@@ -111,7 +114,7 @@ static inline void av1enc_stack_add(Av1MvStack *st, Av1Mv mv, uint32_t weight) {
 
 static inline void av1enc_spatial_cand(Av1MvStack *st, const Av1B16Info *m, uint32_t weight) {
     if (!m || !m->is_inter) return;
-    /* All MVs in A2 are integer-pel (multiples of 8), so lower_precision(high_precision=0) is a no-op. */
+    /* Add a spatial inter neighbor MV to the candidate stack. */
     Av1Mv mv = { m->mv_y, m->mv_x };
     av1enc_stack_add(st, mv, weight);
     st->nnew += (m->mode == AV1ENC_INTER_NEW);
@@ -178,8 +181,8 @@ static inline void av1enc_find_mv_stack(const Av1SbNbrs *nb, uint32_t br, uint32
     av1enc_sort_span(st, 0u, nearest);
     av1enc_sort_span(st, nearest, st->n);
 
-    /* extend_stack: in A2 all inter neighbors use REF_LAST, so any neighbor MV is already in st;
-     * fill st->mv[st->n..1] with global_mv (0,0). Note st->n itself is NOT incremented! */
+    /* extend_stack: all inter neighbors use REF_LAST, so any neighbor MV is already in st;
+     * fill st->mv[st->n..1] with global_mv (0,0) without incrementing st->n. */
     for (uint32_t i = st->n; i < 2u; ++i) {
         st->mv[i].y = 0;
         st->mv[i].x = 0;

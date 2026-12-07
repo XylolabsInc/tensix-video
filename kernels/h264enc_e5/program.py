@@ -1,4 +1,7 @@
-"""Stream-independent Blackhole SFPU programs for H.264 E2 encoder."""
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
+"""Stream-independent Tensix SFPU programs for the H.264 encoder."""
 from kernels.sfpu_schedule import check_directory
 
 from .sfpu import SFPU

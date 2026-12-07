@@ -1,4 +1,7 @@
-"""M1's Blackhole integer instruction encoding and the VP9 FIR programs."""
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
+"""Blackhole integer SFPU instruction encoding and the VP9 FIR programs."""
 from ..sfpu_schedule import InstructionStream, check_directory
 from functools import lru_cache
 

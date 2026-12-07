@@ -43,7 +43,7 @@ struct TileMath {
         nz1 = sm.tx_quant_inv_4x4(res1, lv1, rec1, qp, false, is_inter);
     }
 
-    // 8-wide SFPU batch for 8 chroma 4x4 blocks with literal lane offsets + DC-only skip-inv-SFPU!
+    // 8-wide SFPU batch for 8 chroma 4x4 blocks with literal lane offsets and DC-only inverse shortcut.
     void tx_quant_inv_4x4_batch8(const int16_t res[8][16], int16_t lv[8][16], int16_t rec[8][16],
                                  unsigned nz[8], int qp, bool is_inter = false) const {
         static constexpr uint16_t voff16[16] = {
@@ -115,7 +115,7 @@ struct TileMath {
         release_result();
     }
 
-    // 32-wide SFPU batch for 4x 8x8 luma blocks: zero-copy direct transpose + DC-only skip-inv-SFPU!
+    // 32-wide SFPU batch for 4x 8x8 luma blocks with direct transpose and DC-only inverse shortcut.
     void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
                                unsigned nz[4], int qp, bool is_inter = false) const {
         static constexpr uint16_t coff8[8] = {0, 1, 64, 65, 128, 129, 192, 193};
@@ -133,7 +133,7 @@ struct TileMath {
             }
         }
         const int32_t *__restrict__ o0 = run_op(op_fwd_dct8_h);
-        // Zero-copy direct transpose o0 -> t1 (eliminates 1 KB tmp[4][64] stack & 512 loads/stores!)
+        // Direct transpose o0 -> t1 into the next SFPU input tile.
         int32_t *__restrict__ t1 = reserve_input();
         for (unsigned q = 0; q < 4; ++q) {
             const unsigned qb = q * 16;

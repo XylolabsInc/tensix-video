@@ -54,7 +54,7 @@ inline int32_t hevc_quant_32(int v, int qs, int qoff, int qbits) {
 }
 
 // Exact H.265 4x4/8x8 dequantization: ds = 16 * inv_scale[q_rem], so (ds >> 4) = inv_scale[q_rem] <= 72.
-// Max |lv * is << 7| = 32767 * 72 * 128 = 301M < 2^31 -> never overflows int32_t, zero int64_t cost!
+// Max |lv * is << 7| = 32767 * 72 * 128 = 301M < 2^31, so int32_t suffices.
 inline int32_t hevc_dequant_4x4(int lv, int ds, int q_div) {
     const int is = ds >> 4;
     if (q_div >= 1) return clip_s16((lv * is) << (q_div - 1));
@@ -72,7 +72,7 @@ struct ScalarMath {
                               int qp, bool is_dst, bool is_inter = false) const {
         int tmp[16], coeff[16];
         if (!is_dst) {
-            // Exact H.265 4x4 DCT-II even/odd butterfly (4 muls/line instead of 16).
+            // Exact H.265 4x4 DCT-II even/odd butterfly.
             for (int r = 0; r < 4; ++r) {
                 const int x0 = res[r * 4 + 0], x1 = res[r * 4 + 1];
                 const int x2 = res[r * 4 + 2], x3 = res[r * 4 + 3];
@@ -212,7 +212,7 @@ struct ScalarMath {
 
     unsigned tx_quant_inv_8x8(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_inter = false) const {
-        // Exact H.265 8x8 DCT-II even/odd butterfly (~3.5x fewer ops than matrix multiply).
+        // Exact H.265 8x8 DCT-II even/odd butterfly.
         int tmp[64], coeff[64];
         for (int r = 0; r < 8; ++r) {
             const int16_t *x = res + r * 8;

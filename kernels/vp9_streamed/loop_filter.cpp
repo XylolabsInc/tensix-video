@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 struct EdgeLane {
     uint8_t *q;
     uint8_t limit, blimit, threshold;

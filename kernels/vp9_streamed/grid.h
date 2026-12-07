@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
 /* Compiled into both upstream data-movement kernels. */
 static inline uint32_t tick() {
     asm volatile("" ::: "memory");
@@ -5,9 +8,9 @@ static inline uint32_t tick() {
 }
 static inline uint32_t addr(const volatile void* p) { return reinterpret_cast<uint32_t>(p); }
 
-static uint64_t peer_noc_xy[GRID];
+static uint64_t peer_noc_xy[MAX_GRID_CORES];
 static __attribute__((noinline)) void init_peer_noc(unsigned workers, unsigned nx) {
-    for (unsigned r = 0; r < workers && r < GRID; ++r) {
+    for (unsigned r = 0; r < workers && r < MAX_GRID_CORES; ++r) {
         auto c = get_virtual_coord_from_worker_logical_coord(r % nx, r / nx);
         peer_noc_xy[r] = get_noc_addr(c.x, c.y, 0);
     }

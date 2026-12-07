@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Copyright 2026 Xylolabs
+// Tables derived from FFmpeg libavcodec/vp9data.c and libvpx vp9/common/vp9_entropy.c.
+// See COPYING.LGPLv2.1 and NOTICE.
+
 #include "internal.h"
 
 /* Normative table values from the WebM VP9 v0.7 draft, sections 6.3.5 and 10. */

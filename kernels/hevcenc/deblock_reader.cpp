@@ -82,7 +82,7 @@ extern "C" void hevcenc_thread() {
     const int qp = int(ds.rc.last_qp);
 
     if (pass == 0) {
-        // Pass 2A: All vertical 8x8 edges across all CTU rows in parallel (strictly independent, zero waits).
+        // Pass 2A: All vertical 8x8 edges across all CTU rows in parallel (strictly independent).
         uint8_t *cur_y = ds.band_y;
         uint8_t *cur_u = ds.band_u;
         uint8_t *cur_v = ds.band_v;
@@ -124,7 +124,7 @@ extern "C" void hevcenc_thread() {
         return;
     }
 
-    // Pass 2B: All horizontal 8x8 edges across all CTU rows in parallel (strictly disjoint, zero waits).
+    // Pass 2B: All horizontal 8x8 edges across all CTU rows in parallel (strictly disjoint).
     // Each CTU row cy reads vertically-filtered rows [cy*16-4 .. cy*16+19] (Y) and [cy*8-2 .. cy*8+9] (U/V)
     // read-only from unfilt, filters top (y=cy*16), mid (y=cy*16+8), and bottom (y=(cy+1)*16) edges,
     // and writes ONLY its own finalized rows [cy*16 .. cy*16+15] (Y) and [cy*8 .. cy*8+7] (U/V) to recon.

@@ -1,4 +1,7 @@
-/* Freestanding VP9 Profile 0 Stage V5-v2 normative in-loop filter (ONLY_4X4, sharpness=0, deltas off). */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
+/* Freestanding VP9 Profile 0 normative in-loop filter (ONLY_4X4, sharpness=0, deltas off). */
 #ifndef VP9ENC_V5_LOOP_H
 #define VP9ENC_V5_LOOP_H
 

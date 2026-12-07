@@ -1,4 +1,7 @@
-"""Build fused VP9 V1 4x4 forward+quant+dequant+inverse+recon SFPU instruction images.
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+
+"""Build fused VP9 4x4 forward+quant+dequant+inverse+recon SFPU instruction images.
 
 One SFPU lane processes one complete 4x4 block (up to 32 independent 4x4 blocks per tile):
 - INPUT  (Dst 0..15):  src[r*4 + c]

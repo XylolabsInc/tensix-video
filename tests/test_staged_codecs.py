@@ -118,7 +118,7 @@ def test_h264_encoder_e5_fast_bit_exact(h264_e5_encoded):
         )
 
 
-def test_h264_decoder_20c_bit_exact(device, h264_e5_encoded):
+def test_h264_decoder_grid_bit_exact(device, h264_e5_encoded):
     width, height, out, _, _ = h264_e5_encoded
     ref = _ffmpeg_decode(out[0].annex_b + out[1].annex_b, "h264", width, height, 2)
     units = [f.annex_b for f in out]

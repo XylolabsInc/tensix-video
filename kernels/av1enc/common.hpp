@@ -1,4 +1,7 @@
-/* Shared Tensix kernel definitions for AV1 Main 8-bit A5-fast multi-core encoder (S1-S5 hardened). */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
+/* Shared Tensix kernel definitions for the AV1 Main 8-bit multi-core encoder. */
 #pragma once
 
 #include <stdint.h>
@@ -69,7 +72,7 @@ enum WaitStatus : uint32_t {
     WAIT_PEER_TIMEOUT = 2,
 };
 
-/* SFPU tile word index matching Blackhole 4-face 16x16 layout. */
+/* SFPU tile word index for the 4-face 16x16 layout. */
 static inline unsigned sfpu_word(unsigned vec, unsigned lane) {
     return 64u * (vec >> 1) + (vec & 1u) + 2u * lane;
 }
@@ -86,12 +89,12 @@ static inline uint32_t min_u32(uint32_t a, uint32_t b) {
     return a < b ? a : b;
 }
 
-/* S3: Hardware memory fence after local L1 writes before any cross-core notify/DMA. */
+/* Hardware memory fence after local L1 writes before cross-core notify or DMA. */
 static inline void fence_memory() {
     asm volatile("fence" ::: "memory");
 }
 
-/* S2: 64-bit latched wrap-safe wall clock in 256-cycle units. */
+/* 64-bit latched wrap-safe wall clock in 256-cycle units. */
 static inline uint32_t wall_units() {
     const auto *high = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_H);
     const auto *low = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_L);
@@ -132,7 +135,7 @@ static inline void write_dram_bytes(const Access &acc, uint32_t byte_offset, con
     }
 }
 
-/* S5: Check both expected_tag and STATUS_TIMEOUT so Pass-2 timeouts propagate immediately. */
+/* Check both expected_tag and STATUS_TIMEOUT so Pass-2 timeouts propagate immediately. */
 template <class Access>
 static inline WaitStatus wait_dram_tag_status(const Access &records, uint32_t byte_offset, uint32_t expected_tag,
                                               uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {

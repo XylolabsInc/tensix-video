@@ -91,17 +91,19 @@ void kernel_main() {
 
     const uint32_t wave_tag = AV1_WAVE_TAG_BASE + frame_index + 1;
 
+    av1_wait::control_address() = 0;
+    const bool control_reserved = mailbox_pages >= control_pages &&
+                                  av1_wait::reserve(control_cb, mailbox_pages, budget);
     const auto abort_startup = [&](Av1Status status) {
-        av1_wait::publish(av1_wait::control_address(), av1_wait::aborted);
+        if (control_reserved) av1_wait::publish_control(control_cb, mailbox_pages, av1_wait::aborted);
         if (rank == 0) av1_wait::report_status(result, signature, status, budget);
     };
     if (!slot_pages || !ref_slots || ref_slots > 8 || work_pages < scratch_pages ||
         mailbox_pages < control_pages || !n_workers || rank >= n_workers)
         return abort_startup(AV1_CAPACITY);
-    if (!av1_wait::reserve(ev_cb, 1, budget) ||
+    if (!control_reserved || !av1_wait::reserve(ev_cb, 1, budget) ||
         !av1_wait::reserve(dir_cb, 2, budget) ||
         !av1_wait::reserve(sync_cb, 1, budget) ||
-        !av1_wait::reserve(control_cb, mailbox_pages, budget) ||
         !av1_wait::reserve(picture_cb, slot_pages, budget) ||
         !av1_wait::reserve(scratch_cb, work_pages, budget) ||
         !av1_wait::reserve(refs_cb, ref_slots * slot_pages, budget) ||
@@ -136,6 +138,15 @@ void kernel_main() {
     const auto* dir1 = reinterpret_cast<const Av1SbDirEntry*>(dir_buf + page_bytes);
     if (!existing && (dir0->magic != signature || dir0->total_sbs > AV1_MAX_SBS || !dir0->num_tiles))
         return abort_startup(AV1_INVALID);
+    if (!existing) {
+        /* Every tile header carries the full frame dimensions. */
+        const auto& tile = dir0->tiles[0];
+        const uint32_t stride = (tile.mi_cols * 4u + 63u) & ~63u;
+        const uint32_t rows = (tile.mi_rows * 4u + 63u) & ~63u;
+        const uint32_t luma = stride * rows;
+        const uint32_t bytes = monochrome ? luma : luma + luma / 2;
+        if ((bytes + page_bytes - 1) / page_bytes > slot_pages) return abort_startup(AV1_CAPACITY);
+    }
 
     auto* meta = reinterpret_cast<RefSlotMeta*>(meta_l1);
     if (frame_index == 0) {
@@ -192,8 +203,7 @@ void kernel_main() {
         if (next_buf && !av1_wait::reads_done(budget)) return abort_startup(AV1_TIMEOUT);
     }
 
-    cb_push_back(control_cb, mailbox_pages);
-    av1_wait::publish(av1_wait::control_address(), control);
+    av1_wait::publish_control(control_cb, mailbox_pages, control);
 
     const auto push_slot = [&](Record*& out_rec, uint32_t& out_next) -> uint32_t {
         const uint32_t next = box->ready + 1;
@@ -252,15 +262,17 @@ void kernel_main() {
 
                 const uint32_t tile_sb_r0 = tile.row_start / sb_mi;
                 const uint32_t tile_sb_r1 = (tile.row_end + sb_mi - 1) / sb_mi;
+                const uint32_t tile_sb_c0 = tile.col_start / sb_mi;
                 const uint32_t tile_sb_c1 = (tile.col_end + sb_mi - 1) / sb_mi;
                 const uint32_t stride = state->stride;
                 const uint32_t rows = state->height;
 
                 /* Wavefront import: only wait if this SB has intra/interintra needing above pixels. */
                 if (n_workers > 1 && needs_above && sb_r > tile_sb_r0) {
-                    for (uint32_t dc = 0; dc <= 1 && status == AV1_OK; ++dc) {
-                        if (dc == 1 && sb_c + 1 >= tile_sb_c1) continue;
-                        const uint32_t peer = (sb_r - 1) * sb_cols + (sb_c + dc);
+                    const uint32_t first = sb_c > tile_sb_c0 ? sb_c - 1 : sb_c;
+                    const uint32_t last = sb_c + 1 < tile_sb_c1 ? sb_c + 1 : sb_c;
+                    for (uint32_t col = first; col <= last && status == AV1_OK; ++col) {
+                        const uint32_t peer = (sb_r - 1) * sb_cols + col;
                         const uint64_t t0 = av1_wait::cycles64();
                         auto* ws = reinterpret_cast<const volatile Av1WaveSync*>(sync_buf);
                         bool ok = false;
@@ -273,7 +285,7 @@ void kernel_main() {
                         if (!ok) { if (status == AV1_OK) status = AV1_TIMEOUT; break; }
 
                         const auto* wsc = reinterpret_cast<const Av1WaveSync*>(sync_buf);
-                        const uint32_t x0 = (sb_c + dc) * sb_px;
+                        const uint32_t x0 = col * sb_px;
                         const uint32_t y_above = sb_r * sb_px - 1;
                         const uint32_t copy_w = (x0 + sb_px <= stride) ? sb_px : (stride - x0);
                         copy_bytes(state->frame[0] + y_above * stride + x0, wsc->y, copy_w);
@@ -283,7 +295,7 @@ void kernel_main() {
                             copy_bytes(state->frame[1] + cy_above * cstride + cx0, wsc->u, copy_w / 2);
                             copy_bytes(state->frame[2] + cy_above * cstride + cx0, wsc->v, copy_w / 2);
                         }
-                        if (dc == 0) {
+                        if (col == sb_c) {
                             const uint32_t mi_cols = tile.mi_cols;
                             const uint32_t mc0 = sb_c * sb_mi;
                             const uint32_t mc_w = (mc0 + sb_mi <= mi_cols) ? sb_mi : (mi_cols - mc0);
@@ -334,8 +346,11 @@ void kernel_main() {
                 if (n_workers > 1 && sb_r + 1 < tile_sb_r1) {
                     const uint32_t below_idx = (sb_r + 1) * sb_cols + sb_c;
                     bool below_needs = (dir1[below_idx].tile_idx & AV1_SB_FLAG_NEEDS_ABOVE) != 0;
-                    if (!below_needs && sb_c > tile.col_start / sb_mi) {
+                    if (!below_needs && sb_c > tile_sb_c0) {
                         below_needs = (dir1[below_idx - 1].tile_idx & AV1_SB_FLAG_NEEDS_ABOVE) != 0;
+                    }
+                    if (!below_needs && sb_c + 1 < tile_sb_c1) {
+                        below_needs = (dir1[below_idx + 1].tile_idx & AV1_SB_FLAG_NEEDS_ABOVE) != 0;
                     }
                     if (below_needs) {
                         status = wait_math_idle();
@@ -488,6 +503,7 @@ void kernel_main() {
                     for (uint32_t p = 0; p < used; ++p)
                         noc_async_write_page(i * slot_pages + p, refs_dram, pic_src_addr + p * page_bytes);
                 }
+                av1_wait::fence();
                 noc_async_write_page(0, meta_dram, meta_l1);
             }
         }
@@ -525,8 +541,10 @@ void kernel_main() {
             for (uint32_t i = 0; i < used; ++i)
                 noc_async_write_page(1 + i, result, pic_src_addr + i * page_bytes);
         }
-        if (frame_index == 0 && !existing)
+        if (frame_index == 0 && !existing) {
+            av1_wait::fence();
             noc_async_write_page(0, meta_dram, meta_l1);
+        }
         if (!av1_wait::writes_done(budget)) {
             av1_wait::report_status(result, signature, AV1_TIMEOUT, budget);
             return;

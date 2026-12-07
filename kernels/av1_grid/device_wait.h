@@ -20,9 +20,7 @@ static inline void publish(volatile uint32_t& word, uint32_t value) {
 template <typename Ready>
 static inline bool until(uint64_t start, uint64_t budget, Ready ready) {
     do {
-#ifndef COMPILE_FOR_TRISC
         invalidate_l1_cache();
-#endif
         fence();
         if (ready()) {
             fence();
@@ -53,6 +51,12 @@ static inline volatile uint32_t& control_address() {
 #ifndef COMPILE_FOR_TRISC
 constexpr uint32_t status_cb = 31;
 constexpr uint32_t status_page_words = 1024;
+
+static inline void publish_control(uint32_t cb, uint32_t pages, uint32_t address) {
+    publish(control_address(), address);
+    fence();
+    cb_push_back(cb, pages);
+}
 
 /* The producer owns the write pointer. Only the consumer can free more pages. */
 static inline bool reserve(uint32_t cb, uint32_t pages, uint32_t budget) {

@@ -60,6 +60,7 @@ static __attribute__((noinline)) void flush_sb_pages(FrameWork* w, unsigned sy, 
                                      get_arg_val<uint32_t>(3), PAGE);
     uint32_t base = w->cur_physical * w->frame_pages +
                     SB_TILE_PAGES * (sy * w->active->columns + sx);
+    asm volatile("fence" ::: "memory");
     for (unsigned i = 0; i < count; ++i)
         noc_async_write_page(base + first_sub + i, refs, addr(src) + i * PAGE);
 }

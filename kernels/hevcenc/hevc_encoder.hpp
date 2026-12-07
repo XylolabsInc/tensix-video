@@ -68,7 +68,7 @@ struct Picture {
         return y_bytes + ctu_stride(1) * ctu_height(1);
     }
     constexpr unsigned dmeta_row_stride() const {
-        const unsigned raw = cols() * 8u;
+        const unsigned raw = cols() * 16u;
         return (raw + dma_alignment - 1u) / dma_alignment * dma_alignment;
     }
 };
@@ -118,10 +118,11 @@ struct alignas(dma_alignment) Edges {
 static_assert(sizeof(Edges) == dma_alignment);
 
 struct alignas(dma_alignment) MotionInfo {
-    int16_t mv_x, mv_y;   // quarter-luma units ([-64, +64])
+    int16_t mv_x[4];      // quarter-luma MVs for 8x8 quadrants (0=TL, 1=TR, 2=BL, 3=BR)
+    int16_t mv_y[4];
     uint8_t is_inter;
     uint8_t is_skip;
-    uint8_t pad[58];
+    uint8_t pad[46];
 };
 static_assert(sizeof(MotionInfo) == dma_alignment);
 
@@ -132,10 +133,15 @@ struct alignas(dma_alignment) CtuRecord {
     int16_t u_coeff[64];     // four 4x4 Cb (128 B)
     int16_t v_coeff[64];     // four 4x4 Cr (128 B)
     uint8_t pixels[384];     // unfiltered reconstruction (384 B)
-    int16_t mvd_x, mvd_y;    // quarter-luma MVD for P_AMVP
+    int16_t mvd_x, mvd_y;    // PU0 quarter-luma MVD
+    int16_t mvd2_x, mvd2_y;  // PU1 quarter-luma MVD (PART_2NxN / PART_Nx2N)
     uint8_t cu_kind;         // CuKind
-    uint8_t merge_idx;       // 0..4
-    uint8_t mvp_flag;        // 0..1
+    uint8_t part_mode;       // 0=2Nx2N, 1=2NxN, 2=Nx2N
+    uint8_t merge_flag2;     // bit0=PU0 merge, bit1=PU1 merge (for 2NxN/Nx2N)
+    uint8_t merge_idx;       // PU0 merge_idx (0..4)
+    uint8_t merge_idx2;      // PU1 merge_idx (0..4)
+    uint8_t mvp_flag;        // PU0 mvp_flag (0..1)
+    uint8_t mvp_flag2;       // PU1 mvp_flag (0..1)
     uint8_t root_cbf;        // 0 or 1
     uint8_t split_cu;        // 0 or 1 (intra)
     uint8_t luma_mode[4];
@@ -158,18 +164,23 @@ static_assert(offsetof(CtuRecord, edge) == 0);
 static_assert(offsetof(CtuRecord, motion) == dma_alignment);
 
 struct DeblockMeta {
-    int16_t mv_x, mv_y;
+    int16_t mv_x[2];
+    int16_t mv_y[2];
     uint8_t is_intra;
+    uint8_t part_mode;    // 0=2Nx2N, 1=2NxN, 2=Nx2N
     uint8_t cbf_y_quad;
-    uint8_t pad[2];
+    uint8_t pad[5];
 };
-static_assert(sizeof(DeblockMeta) == 8);
+static_assert(sizeof(DeblockMeta) == 16);
 
 inline DeblockMeta make_deblock_meta(const CtuRecord &r) {
     DeblockMeta m{};
-    m.mv_x = r.motion.mv_x;
-    m.mv_y = r.motion.mv_y;
+    const uint8_t pm = (r.cu_kind == cu_intra || r.cu_kind == cu_pskip) ? 0u : r.part_mode;
+    const unsigned q1 = (pm == 1u) ? 2u : ((pm == 2u) ? 1u : 0u);
+    m.mv_x[0] = r.motion.mv_x[0]; m.mv_x[1] = r.motion.mv_x[q1];
+    m.mv_y[0] = r.motion.mv_y[0]; m.mv_y[1] = r.motion.mv_y[q1];
     m.is_intra = (r.cu_kind == cu_intra) ? 1u : 0u;
+    m.part_mode = pm;
     uint8_t mask = 0;
     for (unsigned q = 0; q < 4; ++q) {
         if (r.cbf_y[q * 4] | r.cbf_y[q * 4 + 1] | r.cbf_y[q * 4 + 2] | r.cbf_y[q * 4 + 3])

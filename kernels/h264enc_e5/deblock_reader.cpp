@@ -2,7 +2,6 @@
 // Copyright 2026 Xylolabs
 
 // Multi-core 2-MB wavefront H.264 section 8.7 in-loop deblocking.
-// Uses a single 192 B combined sync and pixel fetch per top neighbor macroblock.
 
 #include "noc.hpp"
 #include "deblock.hpp"
@@ -63,10 +62,9 @@ bool wait_and_load_top_mb(const Access &sync, unsigned slot_idx, unsigned tag,
     uint8_t *pkt = ds.sync_pkt;
     const auto *ready = reinterpret_cast<const volatile tt_l1_ptr uint32_t *>(pkt + 2 * dma_alignment);
     const unsigned base_off = slot_idx * db_slot_bytes;
-    // Combined 192 B read: pixels [0..127] and tag [128..191]. Producer writes pixels and barrier before tag,
-    // so once *ready == tag, pkt[0..127] is finalized.
+    // The producer drains the pixel writes before publishing the tag.
     for (;;) {
-        read_bytes(sync, base_off, pkt, 3 * dma_alignment);
+        read_bytes(sync, base_off + 2 * dma_alignment, pkt + 2 * dma_alignment, dma_alignment);
         noc_async_read_barrier();
         invalidate_l1_cache();
         if (*ready == tag)
@@ -74,6 +72,9 @@ bool wait_and_load_top_mb(const Access &sync, unsigned slot_idx, unsigned tag,
         if (wall_units() - start_wall >= budget_units)
             return false;
     }
+    read_bytes(sync, base_off, pkt, 2 * dma_alignment);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
     for (unsigned r = 0; r < 4; ++r) {
         auto *dy = reinterpret_cast<uint32_t *>(ds.band_y + r * sy + mb_x * 16);
         const auto *py = reinterpret_cast<const uint32_t *>(pkt + r * 16);
@@ -108,7 +109,6 @@ void publish_bottom_mb(const Access &sync, unsigned slot_idx, unsigned tag,
     write_bytes(sync, base_off, pkt, 2 * dma_alignment);
     noc_async_write_barrier();
     *reinterpret_cast<volatile uint32_t *>(pkt + 2 * dma_alignment) = tag;
-    asm volatile("fence" ::: "memory");
     write_bytes(sync, base_off + 2 * dma_alignment, pkt + 2 * dma_alignment, dma_alignment);
     noc_async_write_barrier();
 }
@@ -249,7 +249,6 @@ extern "C" void h264enc_thread() {
         if (aborted) {
             const auto done = dram(completion_buffer);
             alignas(dma_alignment) uint32_t err[dma_alignment / sizeof(uint32_t)]{wait_timeout};
-            asm volatile("fence" ::: "memory");
             write_bytes(done, 0, err, dma_alignment);
             noc_async_write_barrier();
         } else {

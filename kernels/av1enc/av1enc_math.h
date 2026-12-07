@@ -133,13 +133,13 @@ static __attribute__((noinline, unused)) void av1enc_mc_luma_16x16_win(
         for (int r = 0; r < 16; ++r) {
             const uint8_t *rp = base + r * 104;
             uint8_t *dp = dst + r * 16;
-            int qa0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
+            int a0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
             for (int c = 0; c < 16; ++c) {
                 int a5 = rp[c + 3];
-                int s = t1 * qa0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
+                int s = t1 * a0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
                 int h = (s + 4) >> 3;
                 dp[c] = av1enc_clip8((h + 8) >> 4);
-                qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -150,14 +150,14 @@ static __attribute__((noinline, unused)) void av1enc_mc_luma_16x16_win(
         for (int c = 0; c < 16; ++c) {
             const uint8_t *rp = base + c;
             uint8_t *dp = dst + c;
-            int qa0 = rp[-208], a1 = rp[-104], a2 = rp[0], a3 = rp[104], a4 = rp[208];
+            int a0 = rp[-208], a1 = rp[-104], a2 = rp[0], a3 = rp[104], a4 = rp[208];
             const uint8_t *np = rp + 312;
             for (int r = 0; r < 16; ++r) {
                 int a5 = *np; np += 104;
-                int s = t1 * qa0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
+                int s = t1 * a0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
                 *dp = av1enc_clip8((s + 64) >> 7);
                 dp += 16;
-                qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -169,25 +169,25 @@ static __attribute__((noinline, unused)) void av1enc_mc_luma_16x16_win(
     for (int r = 0; r < 21; ++r) {
         const uint8_t *rp = base + (r - 2) * 104;
         int16_t *dp = tmp[r];
-        int qa0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
+        int a0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
         for (int c = 0; c < 16; ++c) {
             int a5 = rp[c + 3];
-            int s = h1 * qa0 + h2 * a1 + h3 * a2 + h4 * a3 + h5 * a4 + h6 * a5;
+            int s = h1 * a0 + h2 * a1 + h3 * a2 + h4 * a3 + h5 * a4 + h6 * a5;
             dp[c] = (int16_t)((s + 4) >> 3); /* InterRound0 = 3 */
-            qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+            a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
         }
     }
     const int16_t *tv = av1enc_subpel_taps[pr];
     const int v1 = tv[1], v2 = tv[2], v3 = tv[3], v4 = tv[4], v5 = tv[5], v6 = tv[6];
     for (int c = 0; c < 16; ++c) {
         uint8_t *dp = dst + c;
-        int qa0 = tmp[0][c], a1 = tmp[1][c], a2 = tmp[2][c], a3 = tmp[3][c], a4 = tmp[4][c];
+        int a0 = tmp[0][c], a1 = tmp[1][c], a2 = tmp[2][c], a3 = tmp[3][c], a4 = tmp[4][c];
         for (int r = 0; r < 16; ++r) {
             int a5 = tmp[r + 5][c];
-            int s = v1 * qa0 + v2 * a1 + v3 * a2 + v4 * a3 + v5 * a4 + v6 * a5;
+            int s = v1 * a0 + v2 * a1 + v3 * a2 + v4 * a3 + v5 * a4 + v6 * a5;
             *dp = av1enc_clip8((s + 1024) >> 11); /* InterRound1 = 11 */
             dp += 16;
-            qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+            a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
         }
     }
 }
@@ -216,13 +216,13 @@ static __attribute__((noinline, unused)) void av1enc_mc_chroma_8x8_win(
         for (int r = 0; r < 8; ++r) {
             const uint8_t *rp = base + r * 56;
             uint8_t *dp = dst + r * 8;
-            int qa0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
+            int a0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
             for (int c = 0; c < 8; ++c) {
                 int a5 = rp[c + 3];
-                int s = t1 * qa0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
+                int s = t1 * a0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
                 int h = (s + 4) >> 3;
                 dp[c] = av1enc_clip8((h + 8) >> 4);
-                qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -233,14 +233,14 @@ static __attribute__((noinline, unused)) void av1enc_mc_chroma_8x8_win(
         for (int c = 0; c < 8; ++c) {
             const uint8_t *rp = base + c;
             uint8_t *dp = dst + c;
-            int qa0 = rp[-112], a1 = rp[-56], a2 = rp[0], a3 = rp[56], a4 = rp[112];
+            int a0 = rp[-112], a1 = rp[-56], a2 = rp[0], a3 = rp[56], a4 = rp[112];
             const uint8_t *np = rp + 168;
             for (int r = 0; r < 8; ++r) {
                 int a5 = *np; np += 56;
-                int s = t1 * qa0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
+                int s = t1 * a0 + t2 * a1 + t3 * a2 + t4 * a3 + t5 * a4 + t6 * a5;
                 *dp = av1enc_clip8((s + 64) >> 7);
                 dp += 8;
-                qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -252,25 +252,25 @@ static __attribute__((noinline, unused)) void av1enc_mc_chroma_8x8_win(
     for (int r = 0; r < 13; ++r) {
         const uint8_t *rp = base + (r - 2) * 56;
         int16_t *dp = tmp[r];
-        int qa0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
+        int a0 = rp[-2], a1 = rp[-1], a2 = rp[0], a3 = rp[1], a4 = rp[2];
         for (int c = 0; c < 8; ++c) {
             int a5 = rp[c + 3];
-            int s = h1 * qa0 + h2 * a1 + h3 * a2 + h4 * a3 + h5 * a4 + h6 * a5;
+            int s = h1 * a0 + h2 * a1 + h3 * a2 + h4 * a3 + h5 * a4 + h6 * a5;
             dp[c] = (int16_t)((s + 4) >> 3); /* InterRound0 = 3 */
-            qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+            a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
         }
     }
     const int16_t *tv = av1enc_subpel_taps[pr];
     const int v1 = tv[1], v2 = tv[2], v3 = tv[3], v4 = tv[4], v5 = tv[5], v6 = tv[6];
     for (int c = 0; c < 8; ++c) {
         uint8_t *dp = dst + c;
-        int qa0 = tmp[0][c], a1 = tmp[1][c], a2 = tmp[2][c], a3 = tmp[3][c], a4 = tmp[4][c];
+        int a0 = tmp[0][c], a1 = tmp[1][c], a2 = tmp[2][c], a3 = tmp[3][c], a4 = tmp[4][c];
         for (int r = 0; r < 8; ++r) {
             int a5 = tmp[r + 5][c];
-            int s = v1 * qa0 + v2 * a1 + v3 * a2 + v4 * a3 + v5 * a4 + v6 * a5;
+            int s = v1 * a0 + v2 * a1 + v3 * a2 + v4 * a3 + v5 * a4 + v6 * a5;
             *dp = av1enc_clip8((s + 1024) >> 11); /* InterRound1 = 11 */
             dp += 8;
-            qa0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+            a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
         }
     }
 }
@@ -350,9 +350,9 @@ static __attribute__((noinline, unused)) uint32_t av1enc_sad_bilin_16x16_win(
         for (unsigned r = 0u; r < 16u; r += 2u) {
             const uint8_t *rn = rp + 104u;
             for (unsigned c = 0u; c < 16u; c += 4u) {
-                uint32_t qa0 = rp[c], a1 = rp[c + 1u], a2 = rp[c + 2u], a3 = rp[c + 3u], a4 = rp[c + 4u];
+                uint32_t a0 = rp[c], a1 = rp[c + 1u], a2 = rp[c + 2u], a3 = rp[c + 3u], a4 = rp[c + 4u];
                 uint32_t b0 = rn[c], b1 = rn[c + 1u], b2 = rn[c + 2u], b3 = rn[c + 3u], b4 = rn[c + 4u];
-                sad += av1enc_u8_adiff(sp[c + 0u], (qa0 + a1 + b0 + b1 + 2u) >> 2)
+                sad += av1enc_u8_adiff(sp[c + 0u], (a0 + a1 + b0 + b1 + 2u) >> 2)
                      + av1enc_u8_adiff(sp[c + 1u], (a1 + a2 + b1 + b2 + 2u) >> 2)
                      + av1enc_u8_adiff(sp[c + 2u], (a2 + a3 + b2 + b3 + 2u) >> 2)
                      + av1enc_u8_adiff(sp[c + 3u], (a3 + a4 + b3 + b4 + 2u) >> 2);
@@ -394,8 +394,8 @@ static __attribute__((noinline, unused)) uint32_t av1enc_sad_bilin_16x16_win(
         for (unsigned r = 0u; r < 16u; r += 2u) {
             const uint8_t *rn = rp + 104u;
             for (unsigned c = 0u; c < 16u; c += 4u) {
-                uint32_t qa0 = rp[c], a1 = rp[c + 1u], a2 = rp[c + 2u], a3 = rp[c + 3u];
-                sad += av1enc_u8_adiff(sp[c + 0u], ((qa0 << 1) + qa0 + rn[c + 0u] + 2u) >> 2)
+                uint32_t a0 = rp[c], a1 = rp[c + 1u], a2 = rp[c + 2u], a3 = rp[c + 3u];
+                sad += av1enc_u8_adiff(sp[c + 0u], ((a0 << 1) + a0 + rn[c + 0u] + 2u) >> 2)
                      + av1enc_u8_adiff(sp[c + 1u], ((a1 << 1) + a1 + rn[c + 1u] + 2u) >> 2)
                      + av1enc_u8_adiff(sp[c + 2u], ((a2 << 1) + a2 + rn[c + 2u] + 2u) >> 2)
                      + av1enc_u8_adiff(sp[c + 3u], ((a3 << 1) + a3 + rn[c + 3u] + 2u) >> 2);
@@ -426,9 +426,9 @@ static __attribute__((noinline, unused)) uint32_t av1enc_sad_bilin_16x16_win(
     for (unsigned r = 0u; r < 16u; r += 2u) {
         const uint8_t *rn = rp + 104u;
         for (unsigned c = 0u; c < 16u; c += 4u) {
-            uint32_t qa0 = rp[c], a1 = rp[c + 1u], a2 = rp[c + 2u], a3 = rp[c + 3u], a4 = rp[c + 4u];
+            uint32_t a0 = rp[c], a1 = rp[c + 1u], a2 = rp[c + 2u], a3 = rp[c + 3u], a4 = rp[c + 4u];
             uint32_t b0 = rn[c], b1 = rn[c + 1u], b2 = rn[c + 2u], b3 = rn[c + 3u], b4 = rn[c + 4u];
-            sad += av1enc_u8_adiff(sp[c + 0u], (w00 * qa0 + w01 * a1 + w10 * b0 + w11 * b1 + 32u) >> 6)
+            sad += av1enc_u8_adiff(sp[c + 0u], (w00 * a0 + w01 * a1 + w10 * b0 + w11 * b1 + 32u) >> 6)
                  + av1enc_u8_adiff(sp[c + 1u], (w00 * a1 + w01 * a2 + w10 * b1 + w11 * b2 + 32u) >> 6)
                  + av1enc_u8_adiff(sp[c + 2u], (w00 * a2 + w01 * a3 + w10 * b2 + w11 * b3 + 32u) >> 6)
                  + av1enc_u8_adiff(sp[c + 3u], (w00 * a3 + w01 * a4 + w10 * b3 + w11 * b4 + 32u) >> 6);
@@ -546,13 +546,13 @@ static inline void av1enc_search_mv_win(
 /* 1D 8-point forward DCT (exact transpose/dual of AV1 Section 7.13.2.4 IDCT8). */
 static inline void av1enc_fdct8_1d(const int32_t in[8], int32_t out[8]) {
     /* Stage 1: outer butterflies */
-    int32_t qa0 = in[0] + in[7], a7 = in[0] - in[7];
+    int32_t a0 = in[0] + in[7], a7 = in[0] - in[7];
     int32_t a1 = in[1] + in[6], a6 = in[1] - in[6];
     int32_t a2 = in[2] + in[5], a5 = in[2] - in[5];
     int32_t a3 = in[3] + in[4], a4 = in[3] - in[4];
 
-    /* Even part (qa0..a3 -> out[0, 2, 4, 6]) */
-    int32_t b0 = qa0 + a3, b3 = qa0 - a3;
+    /* Even part (a0..a3 -> out[0, 2, 4, 6]) */
+    int32_t b0 = a0 + a3, b3 = a0 - a3;
     int32_t b1 = a1 + a2, b2 = a1 - a2;
     out[0] = av1enc_round12((b0 + b1) * 2896);
     out[4] = av1enc_round12((b0 - b1) * 2896);
@@ -570,7 +570,7 @@ static inline void av1enc_fdct8_1d(const int32_t in[8], int32_t out[8]) {
     out[3] = av1enc_round12(d6 * 3406 - d5 * 2276);
 }
 
-/* 1D 8-point inverse DCT (AV1 Section 7.13.2.4). */
+/* 1D 8-point inverse DCT (AV1 Section 7.13.2.4 bit-exact). */
 static inline void av1enc_idct8_1d(const int32_t in[8], int32_t out[8]) {
     /* Bit-reversed inputs: t0=in[0], t1=in[4], t2=in[2], t3=in[6], t4=in[1], t5=in[5], t6=in[3], t7=in[7] */
     int32_t t0 = in[0], t1 = in[4], t2 = in[2], t3 = in[6];
@@ -610,7 +610,7 @@ static inline void av1enc_idct8_1d(const int32_t in[8], int32_t out[8]) {
     out[4] = av1enc_clip16(v3 - v4);
 }
 
-/* Complete 8x8 DCT_DCT forward, quant, dequant, inverse, and reconstruction. */
+/* Complete 8x8 DCT_DCT forward + quant + dequant + inverse + recon (matches SFPU bit-for-bit). */
 static inline void av1enc_block_8x8(const uint8_t src[64], const uint8_t pred[64],
                                     uint32_t dc_q, uint32_t ac_q,
                                     int16_t levels[64], uint8_t recon[64]) {

@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Xylolabs
 
+#ifndef A3_CDF
+#define A3_CDF 1
+#endif
+#ifndef A3_CDEF
+#define A3_CDEF 1
+#endif
+#ifndef A3_CDEF_NUM
+#define A3_CDEF_NUM 10
+#endif
 #ifndef AV1ENC_EC_H
 #define AV1ENC_EC_H
 #include <stdint.h>
@@ -127,7 +136,7 @@ static inline uint32_t av1enc_write_seq_obu(uint8_t *dst, uint32_t width, uint32
     av1_bw_bit(&w, 0u);                 /* seq_choose_screen_content_tools = 0 */
     av1_bw_bit(&w, 0u);                 /* seq_force_screen_content_tools = 0 */
     av1_bw_bit(&w, 0u);                 /* enable_superres = 0 */
-    av1_bw_bit(&w, 0u);                 /* enable_cdef = 0 */
+    av1_bw_bit(&w, A3_CDEF ? 1u : 0u);  /* enable_cdef */
     av1_bw_bit(&w, 0u);                 /* enable_restoration = 0 */
     av1_bw_bit(&w, 0u);                 /* high_bitdepth = 0 (8-bit) */
     av1_bw_bit(&w, 0u);                 /* mono_chrome = 0 (4:2:0) */
@@ -154,10 +163,13 @@ static inline uint32_t av1enc_write_frame_header(uint8_t *dst, uint32_t cap,
     av1_bw_bits(&w, is_inter ? 1u : 0u, 2);     /* frame_type = KEY(0) or INTER(1) */
     av1_bw_bit(&w, 1u);                         /* show_frame = 1 */
     if (is_inter) {
-        av1_bw_bit(&w, 1u);                     /* error_resilient_mode = 1 */
+        av1_bw_bit(&w, A3_CDF ? 0u : 1u);       /* error_resilient_mode */
     }
     av1_bw_bit(&w, 0u);                         /* disable_cdf_update = 0 */
     av1_bw_bit(&w, 0u);                         /* frame_size_override_flag = 0 */
+    if (is_inter && A3_CDF) {
+        av1_bw_bits(&w, 0u, 3);                 /* primary_ref_frame = 0 (LAST) */
+    }
     if (is_inter) {
         av1_bw_bits(&w, 0x01u, 8);              /* refresh_frame_flags = 1 (slot 0 only) */
         for (unsigned i = 0; i < 7u; ++i) av1_bw_bits(&w, 0u, 3);
@@ -169,7 +181,7 @@ static inline uint32_t av1enc_write_frame_header(uint8_t *dst, uint32_t cap,
     } else {
         av1_bw_bit(&w, 0u);                     /* render_and_frame_size_different = 0 */
     }
-    av1_bw_bit(&w, 1u);                         /* disable_frame_end_update_cdf = 1 */
+    av1_bw_bit(&w, A3_CDF ? 0u : 1u);           /* disable_frame_end_update_cdf */
 
     /* tile_info(): 1x2 uniform horizontal tile bands when sb_rows >= 4 (else 1x1). */
     uint32_t mi_cols = 2u * ((width + 7u) >> 3);
@@ -213,7 +225,21 @@ static inline uint32_t av1enc_write_frame_header(uint8_t *dst, uint32_t cap,
     }
     av1_bw_bits(&w, 0u, 3);                     /* loop_filter_sharpness = 0 */
     av1_bw_bit(&w, 0u);                         /* loop_filter_delta_enabled = 0 */
-
+#if A3_CDEF
+    {
+        uint32_t yp = (base_q_idx * A3_CDEF_NUM) >> 8;
+        if (yp > 15u) yp = 15u;
+        uint32_t ys = (yp >= 4u) ? 1u : 0u;
+        uint32_t uvp = yp >> 1;
+        uint32_t uvs = (uvp >= 4u) ? 1u : 0u;
+        av1_bw_bits(&w, 2u, 2);
+        av1_bw_bits(&w, 0u, 2);
+        av1_bw_bits(&w, yp, 4);
+        av1_bw_bits(&w, ys, 2);
+        av1_bw_bits(&w, uvp, 4);
+        av1_bw_bits(&w, uvs, 2);
+    }
+#endif
     av1_bw_bit(&w, 1u);                         /* tx_mode_select = 1 (TX_MODE_SELECT) */
     if (is_inter) {
         av1_bw_bit(&w, 0u);                     /* reference_select = 0 (SINGLE_REFERENCE) */
@@ -282,7 +308,7 @@ static inline unsigned av1enc_log2(unsigned v) {
     return (unsigned)(31 - __builtin_clz(v));
 }
 
-/* Specialized binary symbol encoder (n == 2). */
+/* Fast specialized binary symbol encoder (n == 2, exact bit-identical to av1_ec_symbol(e, cdf, sym, 2u)). */
 static inline void av1_ec_bool(Av1RangeEnc *e, uint16_t *cdf, unsigned sym) {
     uint32_t rng = e->rng;
     uint32_t c0 = cdf[0];

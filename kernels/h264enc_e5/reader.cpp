@@ -169,14 +169,23 @@ extern "C" void h264enc_thread() {
         if (p.is_p)
             load_row_ref_strip(ref, p, y, ws, ry_stride, ruv_stride);
 
+        uint8_t prev_above_tl[3] = {128, 128, 128};
+        uint8_t cur_tl[3] = {128, 128, 128};
         for (unsigned x = 0; x < p.cols(); ++x) {
             const Edges *above_ptr = nullptr;
+            const uint8_t *tl_ptr = nullptr;
             const MotionInfo *mv_a_ptr = x ? &left_mv : nullptr;
             const MotionInfo *mv_b_ptr = nullptr;
             const MotionInfo *mv_c_ptr = nullptr;
             const MotionInfo *mv_d_ptr = nullptr;
 
             if (y > y0) {
+                if (x > 0) {
+                    cur_tl[0] = prev_above_tl[0];
+                    cur_tl[1] = prev_above_tl[1];
+                    cur_tl[2] = prev_above_tl[2];
+                    tl_ptr = cur_tl;
+                }
                 const unsigned previous = (y - 1) * p.cols();
                 const unsigned dependency = previous + x + (x + 1 < p.cols());
                 if (!wait_record(slots, dependency, p.tag, ready, start_wall, budget)) {
@@ -200,6 +209,9 @@ extern "C" void h264enc_thread() {
                 noc_async_read_barrier();
                 invalidate_l1_cache();
                 above_ptr = reinterpret_cast<const Edges *>(ws.above_buf);
+                prev_above_tl[0] = above_ptr->bottom[15];
+                prev_above_tl[1] = above_ptr->bottom[23];
+                prev_above_tl[2] = above_ptr->bottom[31];
                 if (p.is_p) {
                     if (x) {
                         mv_d = mv_b;
@@ -221,7 +233,7 @@ extern "C" void h264enc_thread() {
             *reinterpret_cast<volatile uint32_t *>(&slot.ready) = 0;
             asm volatile("fence" ::: "memory");
             if (!p.is_p) {
-                analyze_i16(ws.pixels, slot.record, above_ptr, x ? &left : nullptr, int(p.qp), math);
+                analyze_i16(ws.pixels, slot.record, above_ptr, x ? &left : nullptr, int(p.qp), math, tl_ptr);
             } else {
                 const RefView rv{
                     ws.ref_y + ref_luma_origin * ry_stride + ref_pad + x * 16,
@@ -231,10 +243,11 @@ extern "C" void h264enc_thread() {
                     int(ruv_stride),
                 };
                 analyze_p(ws.pixels, slot.record, rv, above_ptr, x ? &left : nullptr,
-                          mv_a_ptr, mv_b_ptr, mv_c_ptr, mv_d_ptr, int(p.qp), math);
+                          mv_a_ptr, mv_b_ptr, mv_c_ptr, mv_d_ptr, int(p.qp), math, tl_ptr);
             }
             left = slot.record.edge;
             left_mv = slot.record.motion;
+            asm volatile("fence" ::: "memory");
             cb_push_back(record_cb, 1);
         }
     }

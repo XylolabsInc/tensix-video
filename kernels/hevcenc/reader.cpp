@@ -93,7 +93,7 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
                           uint8_t *dst, unsigned dst_stride) {
     const int pw = int(p.ctu_width(plane)), ph = int(p.ctu_height(plane));
     const unsigned dram_stride = p.ctu_stride(plane), base_off = p.ctu_offset(plane);
-    // Batch all unique DRAM row reads for this plane behind a single barrier.
+    // Batch unique DRAM row reads for this plane behind a single read barrier.
     int prev_sy = -1;
     for (unsigned r = 0; r < win_h; ++r) {
         const int sy = clamp_int(oy + int(r), 0, ph - 1);
@@ -154,7 +154,7 @@ extern "C" void hevcenc_thread() {
     bool aborted = false;
 
     for (unsigned y = row0 + arg(worker_id); y < row1 && !aborted; y += arg(worker_count)) {
-        // Cache entire CTU row's source strip and P-reference search band in L1 once per row.
+        // Cache the CTU row source strip and reference search band once per row.
         load_row_source_strip(source, p, y, ws);
         unsigned ry_stride = 0, ruv_stride = 0;
         if (p.is_p)
@@ -162,6 +162,7 @@ extern "C" void hevcenc_thread() {
 
         uint8_t prev_above_tl_y = 128, prev_above_tl_u = 128, prev_above_tl_v = 128;
         uint8_t left_y[16]{}, left_u[8]{}, left_v[8]{};
+        uint8_t left_luma_mode[2] = {mode_dc, mode_dc};
         MotionInfo left_mv{}, prev_above_mv{};
 
         for (unsigned x = 0; x < p.cols(); ++x) {
@@ -169,6 +170,8 @@ extern "C" void hevcenc_thread() {
             ws.nb.has_above = (y > row0);
             ws.nb.has_above_right = (y > row0 && x + 1 < p.cols());
             ws.nb.has_above_left = (x > 0 && y > row0);
+            ws.nb.left_luma_mode[0] = (x > 0) ? left_luma_mode[0] : mode_dc;
+            ws.nb.left_luma_mode[1] = (x > 0) ? left_luma_mode[1] : mode_dc;
             ws.nb.mv_a1 = left_mv;
             ws.nb.mv_b1 = MotionInfo{};
             ws.nb.mv_b0 = MotionInfo{};
@@ -256,6 +259,13 @@ extern "C" void hevcenc_thread() {
                 left_v[i] = slot.record.pixels[320 + i * 8 + 7];
             }
             left_mv = slot.record.motion;
+            if (slot.record.cu_kind == cu_intra) {
+                left_luma_mode[0] = slot.record.split_cu ? slot.record.luma_mode[1] : slot.record.luma_mode[0];
+                left_luma_mode[1] = slot.record.split_cu ? slot.record.luma_mode[3] : slot.record.luma_mode[0];
+            } else {
+                left_luma_mode[0] = left_luma_mode[1] = mode_dc;
+            }
+            asm volatile("fence" ::: "memory");
             cb_push_back(record_cb, 1);
         }
     }
@@ -270,6 +280,7 @@ void kernel_main() {
     for (unsigned i = 0; i < cp; ++i)
         noc_async_read_page(i, code, img_addr + hevcenc::tile_bytes * i);
     noc_async_read_barrier();
+    asm volatile("fence" ::: "memory");
     cb_push_back(hevcenc::code_cb, cp);
     hevcenc_entry<hevcenc::reader_stack_cb>(hevcenc::reader_stack);
 }

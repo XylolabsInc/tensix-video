@@ -199,10 +199,10 @@ static void launch_streamed(ParserWork& w) {
     unsigned page = grid_base(w);
     write_pages<Scratch>(w.scratch_address, page, 1, &r);
     write_pages<Scratch>(w.scratch_address, page + 1, pages(sizeof(ReconConfig)), &w.config);
-    finish_writes(w);
+    if (!drain_writes(w.result)) return;
+    w.launched = 1;
     for (unsigned worker = 1; worker <= WORKERS; ++worker) notify(worker, PictureReady);
     finish_atomics(w);
-    w.launched = 1;
 }
 
 static void publish_ctu(ParserWork& w, unsigned rs) {
@@ -229,6 +229,7 @@ static HevcStatus decode_slice(ParserWork& w, const HevcNal& nal, unsigned lengt
         r.poc = s.poc;
         r.slot = w.slot;
         if (!s.pps->tiles) launch_streamed(w);
+        if (r.status) return static_cast<HevcStatus>(r.status);
     } else if (!r.slices || w.previous.pps != s.pps || w.previous.sps != s.sps) {
         return HEVC_ORDER;
     } else {
@@ -377,12 +378,16 @@ void kernel_main() {
     result->stack_used = stack_peak(stack);
     result->work_bytes = sizeof(ParserWork);
     unsigned page = grid_base(*w);
-    write_pages<Scratch>(w->scratch_address, page, 1, result);
-    if (!w->launched && result->pictures) {
-        write_pages<Scratch>(w->scratch_address, page + 1, pages(sizeof(ReconConfig)), &w->config);
+    if (!result->status) {
+        write_pages<Scratch>(w->scratch_address, final_result_page(*w), 1, result);
+        if (!w->launched) {
+            write_pages<Scratch>(w->scratch_address, page, 1, result);
+            if (result->pictures)
+                write_pages<Scratch>(w->scratch_address, page + 1, pages(sizeof(ReconConfig)), &w->config);
+        }
+        finish_writes(*w);
     }
-    finish_writes(*w);
-    if (!w->launched) {
+    if (!w->launched && !result->status) {
         for (unsigned worker = 1; worker <= WORKERS; ++worker) notify(worker, PictureReady);
     }
     unsigned done_val = (!result->status && result->pictures) ? 1u : 2u;
@@ -393,7 +398,7 @@ void kernel_main() {
         for (unsigned worker = 0; worker < WORKERS; ++worker) {
             read_pages<Scratch>(w->scratch_address, page + 1 + pages(sizeof(ReconConfig)) + worker,
                                 1, w->counter_page);
-            finish_reads(*w);
+            if (!drain_reads(result)) break;
             const auto& stats = *reinterpret_cast<const Result*>(w->counter_page);
             if (stats.status) {
                 result->status = stats.status;

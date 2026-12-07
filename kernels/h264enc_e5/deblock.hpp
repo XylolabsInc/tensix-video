@@ -40,8 +40,10 @@ inline unsigned derive_bs(const DeblockMeta &mp, const DeblockMeta &mq,
         return mb_edge ? 4u : 3u;
     if (block_nonzero(mp, pbx, pby) || block_nonzero(mq, qbx, qby))
         return 2u;
-    if (magnitude(int(mp.mv_x) - int(mq.mv_x)) >= 4 ||
-        magnitude(int(mp.mv_y) - int(mq.mv_y)) >= 4)
+    const unsigned pp = (mp.part_mode == 1u) ? (pby >> 1u) : ((mp.part_mode == 2u) ? (pbx >> 1u) : 0u);
+    const unsigned qp_idx = (mq.part_mode == 1u) ? (qby >> 1u) : ((mq.part_mode == 2u) ? (qbx >> 1u) : 0u);
+    if (magnitude(int(mp.mv_x[pp]) - int(mq.mv_x[qp_idx])) >= 4 ||
+        magnitude(int(mp.mv_y[pp]) - int(mq.mv_y[qp_idx])) >= 4)
         return 1u;
     return 0u;
 }

@@ -84,7 +84,7 @@ class Av1A2SFPU(InstructionStream):
         self.store(2, dst_diff)
 
     def fdct8_inplace(self, v):
-        """In-place 1D 8-point forward DCT on Dst vectors v[0..7]."""
+        """In-place 1D 8-point forward DCT on Dst vectors v[0..7] (matches av1enc_fdct8_1d bit-exact)."""
         a = [TEMP + 8 + i for i in range(8)]
         b0, b3, b1, b2 = TEMP + 16, TEMP + 17, TEMP + 18, TEMP + 19
         sp, sm = TEMP + 20, TEMP + 21
@@ -158,7 +158,7 @@ class Av1A2SFPU(InstructionStream):
         self.store(6, v[3])
 
     def idct8_inplace(self, v):
-        """In-place 1D 8-point inverse DCT on Dst vectors v[0..7] (AV1 Section 7.13.2.4)."""
+        """In-place 1D 8-point inverse DCT on Dst vectors v[0..7] (AV1 §7.13.2.4 bit-exact)."""
         t = [v[0], v[4], v[2], v[6], v[1], v[5], v[3], v[7]]
         u = [TEMP + 8 + i for i in range(8)]
         w = [TEMP + 16 + i for i in range(8)]
@@ -266,7 +266,7 @@ class Av1A2SFPU(InstructionStream):
             self.add(1, 2)                          # R1 = |coeff| + bias
             self.load(2, PRED + 16 + i)             # R2 = recip24 (< 2^23)
             self.mul24(3, 1, 2, high=True)          # R3 = (x * recip24) >> 23
-            self.shift(4, 0, -31, signed=True)      # R4 = sign_mask
+            self.shift(4, 0, -31, signed=True)      # R4 = sign_mask (fills mul24 latency)
             self.shift(3, 3, -1, signed=False)      # R3 = mag = (x * recip24) >> 24
             self.bitand(4, 3)                       # R4 = mag & sign_mask
             self.shift(4, 4, 1, signed=True)        # R4 = 2 * (mag & sign_mask)

@@ -44,6 +44,7 @@ struct PagedOutput {
     }
 
     void flush(unsigned page_idx, const uint8_t *data) {
+        asm volatile("fence" ::: "memory");
         noc_async_write_page(page_idx, out, local(data));
         noc_async_write_barrier();
     }
@@ -94,6 +95,7 @@ extern "C" void h264enc_thread() {
             alignas(dma_alignment) uint32_t completion[page_size / sizeof(uint32_t)]{
                 unsupported_level, 0, 0, rc.next_qp, rc.last_qp, 0, 0
             };
+            asm volatile("fence" ::: "memory");
             noc_async_write_page(0, done, local(completion));
             noc_async_write_barrier();
         }
@@ -109,7 +111,7 @@ extern "C" void h264enc_thread() {
     const unsigned total_cap = total_pages * page_size;
 
     Raster records;
-    PagedOutput<decltype(out)> output{out, sid * slice_pages, sid == 0 ? total_cap : slice_cap, 0, sid == 0};
+    PagedOutput<decltype(out)> output{out, sid * slice_pages, slice_cap, 0, sid == 0};
     const bool ok = write_slice_cabac(output, records, p, placeholder_level, y0, y1, sid == 0);
 
     if (sid > 0) {
@@ -121,7 +123,6 @@ extern "C" void h264enc_thread() {
         sd.status = st;
         sd.bytes = output.bytes;
         *reinterpret_cast<volatile uint32_t *>(&sd.ready) = p.tag;
-        asm volatile("fence" ::: "memory");
         write_bytes(done, (1u + sid) * dma_alignment, &sd, dma_alignment);
         noc_async_write_barrier();
         return;
@@ -171,6 +172,7 @@ extern "C" void h264enc_thread() {
             status = need_capacity;
         } else {
             // In-place compaction of slices 1..ns-1 behind slice 0 (write ptr <= read ptr).
+            output.capacity = total_cap;
             alignas(dma_alignment) uint8_t copy_buf[page_size];
             for (unsigned s = 1; s < ns; ++s) {
                 unsigned rem = slice_bytes[s];
@@ -199,6 +201,7 @@ extern "C" void h264enc_thread() {
         status, report_bytes, level, rc.next_qp, rc.last_qp,
         uint32_t(debt_bits & 0xffffffffu), uint32_t(debt_bits >> 32)
     };
+    asm volatile("fence" ::: "memory");
     noc_async_write_page(0, done, local(completion));
     noc_async_write_barrier();
 }

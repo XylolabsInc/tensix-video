@@ -146,7 +146,7 @@ void write_sps(Sink &sink, const Picture &p, unsigned level_idc) {
     w.put_ue(1);   // max_transform_hierarchy_depth_intra = 1
     w.put_bit(0);  // scaling_list_enabled_flag
     w.put_bit(0);  // amp_enabled_flag
-    w.put_bit(0);  // sample_adaptive_offset_enabled_flag (SAO disabled)
+    w.put_bit(0);  // sample_adaptive_offset_enabled_flag (off)
     w.put_bit(0);  // pcm_enabled_flag
     // num_short_term_ref_pic_sets = 1: st_ref_pic_set(0) -> 1 negative ref at delta_poc = -1
     w.put_ue(1);   // num_short_term_ref_pic_sets
@@ -162,7 +162,7 @@ void write_sps(Sink &sink, const Picture &p, unsigned level_idc) {
     w.rbsp_trailing_bits();
 }
 
-// ITU-T H.265 7.3.2.3.1 PPS (nal_unit_type = 34) with in-loop deblocking enabled.
+// ITU-T H.265 7.3.2.3.1 PPS (nal_unit_type = 34) with in-loop deblocking ENABLED.
 template<class Sink>
 void write_pps(Sink &sink, const Picture &p) {
     NalWriter<Sink> w{sink};
@@ -191,7 +191,7 @@ void write_pps(Sink &sink, const Picture &p) {
     w.put_bit(1);                    // pps_loop_filter_across_slices_enabled_flag = 1
     w.put_bit(1);                    // deblocking_filter_control_present_flag
     w.put_bit(0);                    // deblocking_filter_override_enabled_flag
-    w.put_bit(0);                    // pps_deblocking_filter_disabled_flag = 0 (enabled)
+    w.put_bit(0);                    // pps_deblocking_filter_disabled_flag = 0 (ENABLED)
     w.put_se(0);                     // pps_beta_offset_div2 = 0
     w.put_se(0);                     // pps_tc_offset_div2 = 0
     w.put_bit(0);

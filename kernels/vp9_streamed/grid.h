@@ -19,7 +19,10 @@ static inline uint64_t remote(unsigned rank, const volatile void* p) {
     return peer_noc_xy[rank] | addr(p);
 }
 static inline void put(unsigned peer, const void* src, const void* dst, unsigned n) {
-    if (n) noc_async_write(addr(src), remote(peer, dst), n);
+    if (n) {
+        asm volatile("fence" ::: "memory");
+        noc_async_write(addr(src), remote(peer, dst), n);
+    }
 }
 #define VP9_CONTROL __attribute__((noinline))
 static VP9_CONTROL void notify_word(unsigned peer, uint32_t* flag, uint32_t value) {

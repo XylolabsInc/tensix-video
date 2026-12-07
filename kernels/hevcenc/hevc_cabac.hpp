@@ -599,17 +599,42 @@ bool write_hevc_slice(Sink &sink, Records &records, const Picture &p, unsigned l
                     }
                     left_luma_mode[0] = left_luma_mode[1] = r->luma_mode[0];
                 } else {
-                    // Inter: P_Merge or P_AMVP
+                    // Inter: PART_2Nx2N / PART_2NxN / PART_Nx2N
                     cabac.encode_decision(ctx_pred_mode, 0u);  // MODE_INTER
-                    cabac.encode_decision(ctx_part_mode, 1u);  // PART_2Nx2N
-                    const bool is_merge = (r->cu_kind == cu_pmerge);
-                    cabac.encode_decision(ctx_merge, is_merge ? 1u : 0u);
-                    if (is_merge) {
-                        encode_merge_idx(cabac, r->merge_idx);
-                        // For PART_2Nx2N + merge_flag==1, rqt_root_cbf is inferred 1 (NOT coded).
+                    if (r->part_mode == 0u) {
+                        cabac.encode_decision(ctx_part_mode, 1u);  // PART_2Nx2N
+                        const bool is_merge = (r->cu_kind == cu_pmerge);
+                        cabac.encode_decision(ctx_merge, is_merge ? 1u : 0u);
+                        if (is_merge) {
+                            encode_merge_idx(cabac, r->merge_idx);
+                            // For PART_2Nx2N + merge_flag==1, rqt_root_cbf is inferred 1 (NOT coded).
+                        } else {
+                            encode_mvd_hevc(cabac, r->mvd_x, r->mvd_y);
+                            cabac.encode_decision(ctx_mvp, r->mvp_flag);
+                            cabac.encode_decision(ctx_root_cbf, r->root_cbf);
+                        }
                     } else {
-                        encode_mvd_hevc(cabac, r->mvd_x, r->mvd_y);
-                        cabac.encode_decision(ctx_mvp, r->mvp_flag);
+                        cabac.encode_decision(ctx_part_mode, 0u);
+                        cabac.encode_decision(ctx_part_mode1, r->part_mode == 1u ? 1u : 0u);
+                        // PU 0
+                        const bool m0 = (r->merge_flag2 & 1u) != 0;
+                        cabac.encode_decision(ctx_merge, m0 ? 1u : 0u);
+                        if (m0) {
+                            encode_merge_idx(cabac, r->merge_idx);
+                        } else {
+                            encode_mvd_hevc(cabac, r->mvd_x, r->mvd_y);
+                            cabac.encode_decision(ctx_mvp, r->mvp_flag);
+                        }
+                        // PU 1
+                        const bool m1 = (r->merge_flag2 & 2u) != 0;
+                        cabac.encode_decision(ctx_merge, m1 ? 1u : 0u);
+                        if (m1) {
+                            encode_merge_idx(cabac, r->merge_idx2);
+                        } else {
+                            encode_mvd_hevc(cabac, r->mvd2_x, r->mvd2_y);
+                            cabac.encode_decision(ctx_mvp, r->mvp_flag2);
+                        }
+                        // For PART_2NxN / PART_Nx2N, rqt_root_cbf is ALWAYS coded.
                         cabac.encode_decision(ctx_root_cbf, r->root_cbf);
                     }
                     if (r->root_cbf) {

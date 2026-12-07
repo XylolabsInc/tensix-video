@@ -141,7 +141,7 @@ static __attribute__((noinline, unused)) void av1enc_lf_filter6_1d(
 }
 #endif /* AV1ENC_NO_LF_FILTERS */
 
-/* Deterministic loop filter level: L = min(63, base_q_idx >> 2). */
+/* Loop filter level selection from base_q_idx: L = min(63, base_q_idx >> 2). */
 static inline unsigned av1enc_lf_det_level(unsigned base_q_idx)
 {
     unsigned L = base_q_idx >> 2;

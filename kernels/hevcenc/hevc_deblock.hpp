@@ -24,7 +24,7 @@ constexpr uint8_t hevc_tc_tbl[54] = {
 
 // Compute HEVC boundary strength (0, 1, 2) across an 8x8 TU/PU edge between
 // (ctu_p, quad_p) and (ctu_q, quad_q).
-// Note: every 8x8 edge is a TU boundary (MaxTbSizeY = 8).
+// Every 8x8 edge is a transform unit boundary when MaxTbSizeY == 8.
 inline unsigned hevc_bs_edge(const DeblockMeta &mp, unsigned qp_idx,
                              const DeblockMeta &mq, unsigned qq_idx,
                              bool is_pu_boundary) {
@@ -33,8 +33,10 @@ inline unsigned hevc_bs_edge(const DeblockMeta &mp, unsigned qp_idx,
     if (((mp.cbf_y_quad >> qp_idx) & 1u) || ((mq.cbf_y_quad >> qq_idx) & 1u))
         return 1;
     if (is_pu_boundary) {
-        if (iabs(int(mp.mv_x) - int(mq.mv_x)) >= 4 ||
-            iabs(int(mp.mv_y) - int(mq.mv_y)) >= 4)
+        const unsigned pp = (mp.part_mode == 1u) ? (qp_idx >> 1u) : ((mp.part_mode == 2u) ? (qp_idx & 1u) : 0u);
+        const unsigned qq = (mq.part_mode == 1u) ? (qq_idx >> 1u) : ((mq.part_mode == 2u) ? (qq_idx & 1u) : 0u);
+        if (iabs(int(mp.mv_x[pp]) - int(mq.mv_x[qq])) >= 4 ||
+            iabs(int(mp.mv_y[pp]) - int(mq.mv_y[qq])) >= 4)
             return 1;
     }
     return 0;
@@ -105,7 +107,7 @@ inline void deblock_luma_4(uint8_t *base, int across, int along, int qp, unsigne
     }
 }
 
-// ITU-T H.265 8.7.2.5.8 chroma edge filtering on a 4-sample segment (only when bS == 2).
+// ITU-T H.265 8.7.2.5.8 chroma edge filtering on a 4-sample segment (ONLY when bS == 2).
 inline void deblock_chroma_4(uint8_t *base, int across, int along, int qp, unsigned bs) {
     if (bs != 2) return;
     const int qpc = chroma_qp(qp);
@@ -148,8 +150,9 @@ inline void hevc_deblock_frame(uint8_t *y_plane, int sy, uint8_t *u_plane, int s
             }
             // Internal CTU vertical edge (x = cx * 16 + 8, luma only)
             {
-                const unsigned bs_top = hevc_bs_edge(cur, 0, cur, 1, false);
-                const unsigned bs_bot = hevc_bs_edge(cur, 2, cur, 3, false);
+                const bool v_pu = (cur.part_mode == 2u);
+                const unsigned bs_top = hevc_bs_edge(cur, 0, cur, 1, v_pu);
+                const unsigned bs_bot = hevc_bs_edge(cur, 2, cur, 3, v_pu);
                 deblock_luma_4(y_plane + (cy * 16 + 0) * sy + cx * 16 + 8, 1, sy, qp, bs_top);
                 deblock_luma_4(y_plane + (cy * 16 + 4) * sy + cx * 16 + 8, 1, sy, qp, bs_top);
                 deblock_luma_4(y_plane + (cy * 16 + 8) * sy + cx * 16 + 8, 1, sy, qp, bs_bot);
@@ -179,8 +182,9 @@ inline void hevc_deblock_frame(uint8_t *y_plane, int sy, uint8_t *u_plane, int s
             }
             // Internal CTU horizontal edge (y = cy * 16 + 8, luma only)
             {
-                const unsigned bs_l = hevc_bs_edge(cur, 0, cur, 2, false);
-                const unsigned bs_r = hevc_bs_edge(cur, 1, cur, 3, false);
+                const bool h_pu = (cur.part_mode == 1u);
+                const unsigned bs_l = hevc_bs_edge(cur, 0, cur, 2, h_pu);
+                const unsigned bs_r = hevc_bs_edge(cur, 1, cur, 3, h_pu);
                 deblock_luma_4(y_plane + (cy * 16 + 8) * sy + cx * 16 + 0, sy, 1, qp, bs_l);
                 deblock_luma_4(y_plane + (cy * 16 + 8) * sy + cx * 16 + 4, sy, 1, qp, bs_l);
                 deblock_luma_4(y_plane + (cy * 16 + 8) * sy + cx * 16 + 8, sy, 1, qp, bs_r);

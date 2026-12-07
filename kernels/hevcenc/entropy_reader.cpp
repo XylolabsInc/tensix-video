@@ -42,6 +42,7 @@ void kernel_main() {
             const auto *slot = reinterpret_cast<const Slot *>(addr);
             meta_chunk[x % per_chunk] = make_deblock_meta(slot->record);
             if ((x + 1) % per_chunk == 0 || x + 1 == cols) {
+                asm volatile("fence" ::: "memory");
                 write_bytes(dmeta, row_off + (x / per_chunk) * dma_alignment, meta_chunk, dma_alignment);
                 noc_async_write_barrier();
             }

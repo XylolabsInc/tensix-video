@@ -3,18 +3,24 @@
 
 #pragma once
 
-static __attribute__((noinline)) void parser_dram_read(uint32_t base_addr, unsigned page, unsigned count, uint32_t dst) {
+static __attribute__((noinline)) bool parser_dram_read(ParserWork& w, uint32_t base_addr, unsigned page,
+                                                       unsigned count, uint32_t dst) {
     auto acc = TensorAccessor(TensorAccessorArgs<0>(), base_addr, PAGE);
     for (unsigned i = 0; i < count; ++i)
         noc_async_read_page(page + i, acc, dst + i * PAGE);
-    drain_reads();
+    if (drain_reads()) return true;
+    w.aborted = true;
+    return false;
 }
-static __attribute__((noinline)) void parser_dram_write(uint32_t base_addr, unsigned page, unsigned count, uint32_t src) {
+static __attribute__((noinline)) bool parser_dram_write(ParserWork& w, uint32_t base_addr, unsigned page,
+                                                        unsigned count, uint32_t src) {
     mem_fence();
     auto acc = TensorAccessor(TensorAccessorArgs<0>(), base_addr, PAGE);
     for (unsigned i = 0; i < count; ++i)
         noc_async_write_page(page + i, acc, src + i * PAGE);
-    drain_writes();
+    if (drain_writes()) return true;
+    w.aborted = true;
+    return false;
 }
 static inline void parser_dram_write_async(uint32_t base_addr, unsigned page, unsigned count, uint32_t src) {
     mem_fence();
@@ -23,20 +29,16 @@ static inline void parser_dram_write_async(uint32_t base_addr, unsigned page, un
         noc_async_write_page(page + i, acc, src + i * PAGE);
 }
 
-static __attribute__((noinline)) void parser_write_mb_row(ParserWork& w, unsigned slot, unsigned my) {
-    parser_dram_write(get_arg_val<uint32_t>(P_Motion), slot * w.motion_pages + my * w.row_motion_pages,
-                      w.row_motion_pages, reinterpret_cast<uint32_t>(w.mb_rows[my & 1]));
-}
-
-static __attribute__((noinline)) void parser_read_mb_row(ParserWork& w, unsigned slot, unsigned my, H264Mb* dst) {
-    parser_dram_read(get_arg_val<uint32_t>(P_Motion), slot * w.motion_pages + my * w.row_motion_pages,
-                     w.row_motion_pages, reinterpret_cast<uint32_t>(dst));
+static __attribute__((noinline)) bool parser_write_mb_row(ParserWork& w, unsigned slot, unsigned my) {
+    return parser_dram_write(w, get_arg_val<uint32_t>(P_Motion), slot * w.motion_pages + my * w.row_motion_pages,
+                             w.row_motion_pages, reinterpret_cast<uint32_t>(w.mb_rows[my & 1]));
 }
 
 static void ensure_col_row(ParserWork& w, unsigned my) {
     if (w.col_slot < 0 || w.col_row == int(my)) return;
-    parser_read_mb_row(w, unsigned(w.col_slot), my, w.colocated);
-    w.col_row = int(my);
+    if (parser_dram_read(w, get_arg_val<uint32_t>(P_Motion),
+                         unsigned(w.col_slot) * w.motion_pages + my * w.row_motion_pages,
+                         w.row_motion_pages, reinterpret_cast<uint32_t>(w.colocated))) w.col_row = int(my);
 }
 
 static unsigned slot_for(const Stream& stream, int32_t id) {
@@ -147,12 +149,12 @@ static void output_picture(ParserWork& w, unsigned i) {
     unsigned out_addr = reinterpret_cast<uint32_t>(w.out_page);
     unsigned out_pos = 0, out_page_idx = 0;
 
-    auto emit_bytes = [&](const uint8_t* src, unsigned len) {
+    auto emit_bytes = [&](const uint8_t* src, unsigned len) -> bool {
         while (len) {
             if (out_pos == 0u && len >= PAGE && (reinterpret_cast<uintptr_t>(src) & 63u) == 0u) {
                 unsigned full_pages = len >> 10;
-                parser_dram_write(out_dram, out_page_idx, full_pages,
-                                  static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src)));
+                if (!parser_dram_write(w, out_dram, out_page_idx, full_pages,
+                                       static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src)))) return false;
                 out_page_idx += full_pages;
                 unsigned bytes = full_pages << 10;
                 src += bytes;
@@ -178,10 +180,11 @@ static void output_picture(ParserWork& w, unsigned i) {
             out_pos += take;
             len -= take;
             if (out_pos == PAGE) {
-                parser_dram_write(out_dram, out_page_idx++, 1u, out_addr);
+                if (!parser_dram_write(w, out_dram, out_page_idx++, 1u, out_addr)) return false;
                 out_pos = 0u;
             }
         }
+        return true;
     };
 
     for (unsigned p = 0; p < 3; ++p) {
@@ -200,20 +203,20 @@ static void output_picture(ParserWork& w, unsigned i) {
         unsigned last_row = (y0 + rows - 1) / mb_h_px;
         bool full_width = (x0 == 0u && cols == stride);
         for (unsigned my = first_row; my <= last_row; ++my) {
-            parser_dram_read(pix_dram, plane_base + my * rp, rp, stage);
+            if (!parser_dram_read(w, pix_dram, plane_base + my * rp, rp, stage)) return;
             unsigned r_start = (my == first_row) ? (y0 % mb_h_px) : 0;
             unsigned r_end = (my == last_row) ? ((y0 + rows - 1) % mb_h_px + 1) : mb_h_px;
             if (full_width) {
-                emit_bytes(w.row_stage + r_start * stride, (r_end - r_start) * stride);
+                if (!emit_bytes(w.row_stage + r_start * stride, (r_end - r_start) * stride)) return;
             } else {
                 for (unsigned ry = r_start; ry < r_end; ++ry)
-                    emit_bytes(w.row_stage + ry * stride + x0, cols);
+                    if (!emit_bytes(w.row_stage + ry * stride + x0, cols)) return;
             }
         }
     }
     if (out_pos) {
         for (unsigned k = out_pos; k < PAGE; ++k) w.out_page[k] = 0;
-        parser_dram_write(out_dram, out_page_idx++, 1, out_addr);
+        if (!parser_dram_write(w, out_dram, out_page_idx++, 1, out_addr)) return;
     }
     r.display[r.count++] = {s.id, width, height, s.poc};
     s.pending = false;
@@ -235,6 +238,7 @@ static void drain(ParserWork& w, unsigned reorder, unsigned buffering) {
                 (p.poc == stream.slot[first].poc && p.id < stream.slot[first].id))) first = i;
         }
         output_picture(w, first);
+        if (w.aborted) return;
         if (!(refs & (1u << first))) --used;
         --pending;
     }

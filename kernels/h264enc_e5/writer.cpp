@@ -58,7 +58,6 @@ extern "C" void h264enc_thread() {
             noc_async_write_page(base + 1, slots, addr + page_size);
             noc_async_write_barrier();
             *reinterpret_cast<volatile uint32_t *>(&slot->ready) = p.tag;
-            asm volatile("fence" ::: "memory");
             write_bytes(slots, base * page_size, slot, dma_alignment);
             noc_async_write_barrier();
 

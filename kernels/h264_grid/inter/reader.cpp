@@ -5,12 +5,12 @@
 #pragma GCC optimize("O2")
 // H264_WORKER_SOURCE
 
-static __attribute__((noinline)) void worker_read_mb_row(WorkerWork& w, unsigned slot, unsigned my, H264Mb* dst) {
-    worker_dram_read(get_arg_val<uint32_t>(W_Motion), slot * w.motion_pages + my * w.row_motion_pages,
-                     w.row_motion_pages, reinterpret_cast<uint32_t>(dst));
+static __attribute__((noinline)) bool worker_read_mb_row(WorkerWork& w, unsigned slot, unsigned my, H264Mb* dst) {
+    return worker_dram_read(get_arg_val<uint32_t>(W_Motion), slot * w.motion_pages + my * w.row_motion_pages,
+                            w.row_motion_pages, reinterpret_cast<uint32_t>(dst));
 }
 
-static __attribute__((noinline)) void worker_write_pixel_row(WorkerWork& w, unsigned slot, unsigned my) {
+static __attribute__((noinline)) bool worker_write_pixel_row(WorkerWork& w, unsigned slot, unsigned my) {
     unsigned h = w.picture.height;
     uint32_t pix = get_arg_val<uint32_t>(W_Pixels);
     for (unsigned p = 0; p < 3u; ++p) {
@@ -20,8 +20,10 @@ static __attribute__((noinline)) void worker_write_pixel_row(WorkerWork& w, unsi
         unsigned base = slot * w.pixel_pages;
         if (p == 1u) base += h * w.y_row_pages;
         else if (p == 2u) base += h * (w.y_row_pages + w.c_row_pages);
-        worker_dram_write(pix, base + my * rp, rp, reinterpret_cast<uint32_t>(w.plane[p] + 4u * stride));
+        if (!worker_dram_write(pix, base + my * rp, rp,
+                               reinterpret_cast<uint32_t>(w.plane[p] + 4u * stride))) return false;
     }
+    return true;
 }
 
 static inline void copy_u32(void* dst, const void* src, unsigned words) {
@@ -165,7 +167,7 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
             if (w.sync->abort == ep || uint32_t(wall_units() - start_u) >= WAIT_TIMEOUT_UNITS) {
                 stats.wait_ticks += wall_ticks() - start;
                 stats.status = w.sync->abort == ep ? 0u : H264_TIMEOUT;
-                return 0;
+                return stats.status != 0;
             }
         }
     }
@@ -174,8 +176,11 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
     }
 
     const uint32_t work_start = wall_ticks();
-    worker_dram_read(get_arg_val<uint32_t>(W_Slices), MAX_SLICES * SLICE_PAGES, 1,
-                     reinterpret_cast<uint32_t>(&w.pic_hdr));
+    if (!worker_dram_read(get_arg_val<uint32_t>(W_Slices), MAX_SLICES * SLICE_PAGES, 1,
+                          reinterpret_cast<uint32_t>(&w.pic_hdr))) {
+        stats.status = H264_TIMEOUT;
+        return 1;
+    }
 
     w.picture.width = uint16_t(w.pic_hdr.width_mbs);
     w.picture.height = uint16_t(w.pic_hdr.height_mbs);
@@ -207,12 +212,10 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
 
         if (!wait_epoch_col(&w.sync->row_parsed[slot], ep, 1u, &w.sync->abort, stats.wait_ticks)) {
             stats.status = w.sync->abort == ep ? 0u : H264_TIMEOUT;
-            if (stats.status) broadcast_abort(sync_base, ep, w.rank, w.num_workers + 1u, w.grid_x);
             break;
         }
-        if (my > 0) {
-            worker_read_mb_row(w, w.dst_slot, my - 1u, w.mb_rows[(my - 1u) & 1u]);
-        }
+        if (my > 0 && !worker_read_mb_row(w, w.dst_slot, my - 1u, w.mb_rows[(my - 1u) & 1u]))
+            goto dma_timeout;
 
         const auto* top_recon_ptr = reinterpret_cast<const ReconBorder*>(
             w.comm_addr + w.top_recon_off + slot * w.top_recon_slot_bytes);
@@ -227,7 +230,6 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
             if (my > 0) {
                 if (!wait_epoch_col(&w.sync->row_deblock[slot], ep, col + 1u, &w.sync->abort, stats.wait_ticks)) {
                     stats.status = w.sync->abort == ep ? 0u : H264_TIMEOUT;
-                    if (stats.status) broadcast_abort(sync_base, ep, w.rank, w.num_workers + 1u, w.grid_x);
                     return false;
                 }
                 invalidate_l1_cache();
@@ -242,10 +244,12 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
             if (my + 1u < height && col > 0) {
                 unsigned done_col = col - 1u;
                 pack_deblock_border(w, done_col, my);
-                peer_write_and_notify_noc(next_deb_base + done_col * sizeof(DeblockBorder),
-                                          reinterpret_cast<uint32_t>(&w.deblock_tx),
-                                          sizeof(DeblockBorder),
-                                          next_deb_flag, (ep << 16) | (done_col + 1u));
+                if (!peer_write_and_notify_noc(next_deb_base + done_col * sizeof(DeblockBorder),
+                                               reinterpret_cast<uint32_t>(&w.deblock_tx), sizeof(DeblockBorder),
+                                               next_deb_flag, (ep << 16) | (done_col + 1u))) {
+                    stats.status = H264_TIMEOUT;
+                    return false;
+                }
             }
             return true;
         };
@@ -256,16 +260,16 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
             if (mx > 0) {
                 if (!wait_epoch_col(&w.sync->row_parsed[slot], ep, mx + 1u, &w.sync->abort, stats.wait_ticks)) {
                     stats.status = w.sync->abort == ep ? 0u : H264_TIMEOUT;
-                    if (stats.status) broadcast_abort(sync_base, ep, w.rank, w.num_workers + 1u, w.grid_x);
                     goto done;
                 }
             }
 
             unsigned addr = my * width + mx;
             unsigned job_dst = reinterpret_cast<uint32_t>(&w.mb_job);
-            worker_dram_read(get_arg_val<uint32_t>(W_Jobs), addr * JOB_PAGES, 1u, job_dst);
-            if (w.mb_job.pages_used > 1u)
-                worker_dram_read(get_arg_val<uint32_t>(W_Jobs), addr * JOB_PAGES + 1u, 1u, job_dst + PAGE);
+            const uint32_t jobs = get_arg_val<uint32_t>(W_Jobs);
+            if (!worker_dram_read(jobs, addr * JOB_PAGES, 1u, job_dst)) goto dma_timeout;
+            if (w.mb_job.pages_used > 1u &&
+                !worker_dram_read(jobs, addr * JOB_PAGES + 1u, 1u, job_dst + PAGE)) goto dma_timeout;
 
             w.mb_rows[my & 1u][mx] = w.mb_job.mb;
             w.filter_rows[my & 1u][mx] = w.mb_job.filter;
@@ -273,7 +277,7 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
             if (w.mb_job.slice_idx != w.cur_slice_idx) {
                 unsigned sbase = w.mb_job.slice_idx * SLICE_PAGES;
                 unsigned sdst = reinterpret_cast<uint32_t>(&w.slice);
-                worker_dram_read(get_arg_val<uint32_t>(W_Slices), sbase, SLICE_PAGES, sdst);
+                if (!worker_dram_read(get_arg_val<uint32_t>(W_Slices), sbase, SLICE_PAGES, sdst)) goto dma_timeout;
                 w.cur_slice_idx = w.mb_job.slice_idx;
             }
 
@@ -283,7 +287,6 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
                 if (recon_copied < need_col) {
                     if (!wait_epoch_col(&w.sync->row_recon[slot], ep, need_col, &w.sync->abort, stats.wait_ticks)) {
                         stats.status = w.sync->abort == ep ? 0u : H264_TIMEOUT;
-                        if (stats.status) broadcast_abort(sync_base, ep, w.rank, w.num_workers + 1u, w.grid_x);
                         goto done;
                     }
                     invalidate_l1_cache();
@@ -296,13 +299,13 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
             }
 
             recon_mb(w, addr, mx, my);
+            if (stats.status) goto done;
 
             if (my + 1u < height) {
                 pack_recon_border(w, mx);
-                peer_write_and_notify_noc(next_recon_base + mx * sizeof(ReconBorder),
-                                          reinterpret_cast<uint32_t>(&w.recon_tx),
-                                          sizeof(ReconBorder),
-                                          next_recon_flag, (ep << 16) | (mx + 1u));
+                if (!peer_write_and_notify_noc(next_recon_base + mx * sizeof(ReconBorder),
+                                               reinterpret_cast<uint32_t>(&w.recon_tx), sizeof(ReconBorder),
+                                               next_recon_flag, (ep << 16) | (mx + 1u))) goto dma_timeout;
             }
 
             if (mx > 0) {
@@ -313,36 +316,39 @@ extern "C" __attribute__((used, noinline)) uint32_t worker_run(WorkerWork* work)
         if (my + 1u < height) {
             unsigned last_col = width - 1u;
             pack_deblock_border(w, last_col, my);
-            peer_write_and_notify_noc(next_deb_base + last_col * sizeof(DeblockBorder),
-                                      reinterpret_cast<uint32_t>(&w.deblock_tx),
-                                      sizeof(DeblockBorder),
-                                      next_deb_flag, (ep << 16) | width);
+            if (!peer_write_and_notify_noc(next_deb_base + last_col * sizeof(DeblockBorder),
+                                           reinterpret_cast<uint32_t>(&w.deblock_tx), sizeof(DeblockBorder),
+                                           next_deb_flag, (ep << 16) | width)) goto dma_timeout;
         }
 
         // Phase 3: Push finalized bottom 3 rows back to row my-1, await bot3 for row my, write DRAM
         if (my > 0) {
             pack_bot3(w);
             uint64_t prev_flag = w.prev_sync_noc + uint32_t(offsetof(SyncPage, row_bot_done)) + 4u * prev_slot;
-            peer_write_and_notify_noc(w.prev_comm_noc + w.bot3_off,
-                                      reinterpret_cast<uint32_t>(w.bot3_tx),
-                                      w.bot3_bytes, prev_flag, ep);
+            if (!peer_write_and_notify_noc(w.prev_comm_noc + w.bot3_off,
+                                           reinterpret_cast<uint32_t>(w.bot3_tx),
+                                           w.bot3_bytes, prev_flag, ep)) goto dma_timeout;
         }
         if (my + 1u < height) {
             if (!wait_eq(&w.sync->row_bot_done[slot], ep, &w.sync->abort, ep, stats.wait_ticks)) {
                 stats.status = w.sync->abort == ep ? 0u : H264_TIMEOUT;
-                if (stats.status) broadcast_abort(sync_base, ep, w.rank, w.num_workers + 1u, w.grid_x);
                 goto done;
             }
             invalidate_l1_cache();
             unpack_bot3(w, reinterpret_cast<const uint8_t*>(w.comm_addr + w.bot3_off));
         }
 
-        worker_write_pixel_row(w, w.dst_slot, my);
+        if (!worker_write_pixel_row(w, w.dst_slot, my)) goto dma_timeout;
         ++stats.rows_done;
     }
 
 done:
-    drain_writes();
+    if (!stats.status && !drain_writes()) goto dma_timeout;
+    stats.total_ticks = wall_ticks() - work_start;
+    return 1;
+
+dma_timeout:
+    stats.status = H264_TIMEOUT;
     stats.total_ticks = wall_ticks() - work_start;
     return 1;
 }
@@ -360,7 +366,8 @@ void kernel_main() {
     cb_reserve_back(6, cp);
     unsigned image = get_write_ptr(6);
     for (unsigned i = 0; i < cp; ++i) noc_async_read_page(i, code, image + TILE_BYTES * i);
-    drain_reads();
+    const bool image_ready = drain_reads();
+    // On timeout compute receives only the stop command.
     mem_fence();
     cb_push_back(6, cp);
 
@@ -432,17 +439,20 @@ void kernel_main() {
     }
 
     invalidate_l1_cache();
-    uint32_t was_active = on_stack(w, work_base);
+    uint32_t was_active = 0;
+    if (image_ready) was_active = on_stack(w, work_base);
+    else stats->status = H264_TIMEOUT;
     Tiles::signal(0xffffffff);
 
     unsigned free_words = 0;
     while (free_words < STACK_BYTES / 4u && watermark[free_words] == 0xfec0a75b) ++free_words;
     stats->stack_used = STACK_BYTES - 4u * free_words;
 
-    if (was_active) {
-        worker_dram_write(get_arg_val<uint32_t>(W_Metadata), 1u + w->wid, 1u, output);
-        uint32_t sync_base = reinterpret_cast<uint32_t>(w->sync);
-        notify_word(w->parser_rank, sync_base + uint32_t(offsetof(SyncPage, worker_done)) + 4u * w->wid,
-                    w->epoch, w->grid_x);
-    }
+    const uint32_t sync_base = reinterpret_cast<uint32_t>(w->sync);
+    if (stats->status == H264_TIMEOUT &&
+        !broadcast_abort(sync_base, w->epoch, w->rank, w->num_workers + 1u, w->grid_x)) return;
+    if (!was_active) return;
+    if (!worker_dram_write(get_arg_val<uint32_t>(W_Metadata), 1u + w->wid, 1u, output)) return;
+    if (!notify_word(w->parser_rank, sync_base + uint32_t(offsetof(SyncPage, worker_done)) + 4u * w->wid,
+                     w->epoch, w->grid_x)) return;
 }

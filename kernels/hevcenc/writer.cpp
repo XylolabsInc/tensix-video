@@ -22,6 +22,7 @@ struct alignas(dma_alignment) VisibleRows {
 
     template<class Access>
     void flush(const Access &dst, const Picture &p, unsigned x, unsigned y) {
+        asm volatile("fence" ::: "memory");
         for (unsigned plane = 0, line = 0; plane < 3; ++plane) {
             const unsigned span = p.span(plane), stride = p.ctu_stride(plane), start = x * span;
             for (unsigned iy = 0; iy < span; ++iy, ++line) {
@@ -53,6 +54,7 @@ extern "C" void hevcenc_thread() {
             }
             const unsigned base = (y * p.cols() + x) * (slot_size / page_size);
             const uint32_t addr = local(slot);
+            asm volatile("fence" ::: "memory");
             noc_async_write_page(base, slots, addr);
             noc_async_write_page(base + 1, slots, addr + page_size);
             noc_async_write_barrier();

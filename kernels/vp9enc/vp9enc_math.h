@@ -81,7 +81,7 @@ static inline void vp9enc_iadst4_1d(const int32_t in[4], int32_t out[4])
     out[3] = vp9enc_round2(x0 + x1 - x3, 14);
 }
 
-/* 4x4 forward transform, quantization, dequantization, inverse transform, and reconstruction.
+/* Exact 4x4 forward + quant + dequant + inverse + reconstruct matching Tensix SFPU bit-for-bit.
  * tx_type: VP9_DCT_DCT (0), VP9_ADST_DCT (1: col=ADST, row=DCT), VP9_DCT_ADST (2: col=DCT, row=ADST).
  * base_q_idx must be in [1..255].
  */

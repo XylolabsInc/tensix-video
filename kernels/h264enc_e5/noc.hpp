@@ -64,6 +64,7 @@ inline void read_bytes(const Access &a, unsigned offset, void *dst, unsigned cou
 
 template<class Access>
 inline void write_bytes(const Access &a, unsigned offset, const void *src, unsigned count) {
+    asm volatile("fence" ::: "memory");
     noc_async_write(local(src), a.get_noc_addr(offset / page_size, offset % page_size), count);
 }
 

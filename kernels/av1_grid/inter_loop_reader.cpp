@@ -61,18 +61,19 @@ void kernel_main() {
     const uint32_t n_loop = get_arg_val<uint32_t>(13);
     const uint32_t max_loop_workers = get_arg_val<uint32_t>(14);
 
+    av1_wait::control_address() = 0;
+    const bool control_reserved = av1_wait::reserve(control_cb, 1, budget);
     const auto abort_startup = [&](Av1Status status) {
-        av1_wait::publish(av1_wait::control_address(), av1_wait::aborted);
+        if (control_reserved) av1_wait::publish_control(control_cb, 1, av1_wait::aborted);
         if (rank == 0) av1_wait::report_status(output, signature, status, budget);
     };
     if (!slot_pages || slot_pages > picture_pages || !n_loop || n_loop > max_loop_workers || rank >= n_loop)
         return abort_startup(AV1_CAPACITY);
-    if (!av1_wait::reserve(deblock_cb, slot_pages, budget) ||
+    if (!control_reserved || !av1_wait::reserve(deblock_cb, slot_pages, budget) ||
         !av1_wait::reserve(cdef_cb, slot_pages, budget) ||
         !av1_wait::reserve(reference_cb, slot_pages, budget) ||
         !av1_wait::reserve(display_cb, slot_pages, budget) ||
         !av1_wait::reserve(metadata_cb, metadata_pages, budget) ||
-        !av1_wait::reserve(control_cb, 1, budget) ||
         !av1_wait::reserve(scratch_cb, scratch_pages, budget) ||
         !av1_wait::reserve(ref_meta_cb, 1, budget) ||
         !av1_wait::reserve(sync_cb, 1, budget)) return abort_startup(AV1_TIMEOUT);
@@ -119,8 +120,7 @@ void kernel_main() {
     auto* stack = reinterpret_cast<volatile uint32_t*>(job.stack_top - stack_bytes);
     for (uint32_t i = 0; i < stack_bytes / 4; ++i) stack[i] = stack_pattern;
 
-    cb_push_back(control_cb, 1);
-    av1_wait::publish(av1_wait::control_address(), control);
+    av1_wait::publish_control(control_cb, 1, control);
 
     const auto timeout = [&] {
         av1_wait::publish(job.cancelled, 1);
@@ -208,7 +208,8 @@ void kernel_main() {
             uint32_t task = 0;
             for (uint32_t p = 0; p < planes; ++p) {
                 const uint32_t sub = p != 0, stride = layout.stride >> sub, prows = layout.rows >> sub;
-                const uint32_t chunk_w = stride >= 64u ? 64u : stride;
+                /* Transfer whole chroma planes when the stride is an odd multiple of 32 bytes. */
+                const uint32_t chunk_w = stride % 64u == 0 ? 64u : stride;
                 const uint32_t chunks = stride / chunk_w;
                 const uint32_t base = filter_plane_offset(layout, p);
                 for (uint32_t ch = 0; ch < chunks; ++ch) {
@@ -309,7 +310,7 @@ void kernel_main() {
     if (n_loop > 1) {
         if (!barrier(4, true, &total_counts, max_cycles, &max_stack, my_stack)) return timeout();
         if (rank > 0) {
-            run_stage(5);
+            if (!run_stage(5)) return timeout();
             return;
         }
         /* Rank 0 reads assembled restored picture only if needed for ref refresh or film grain. */
@@ -336,6 +337,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < used; ++i)
                 noc_async_write_page(slot * slot_pages + i, refs_dram, reference + i * page_bytes);
         }
+        av1_wait::fence();
         noc_async_write_page(0, meta_dram, meta_l1);
     }
     if (n_loop == 1 && !apply_grain) {

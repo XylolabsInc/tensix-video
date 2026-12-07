@@ -21,7 +21,7 @@ static inline int32_t* produce(unsigned cb) {
     return reinterpret_cast<int32_t*>(get_write_ptr(cb));
 }
 static inline void commit_cb(unsigned cb) {
-    asm volatile("" ::: "memory");
+    asm volatile("fence" ::: "memory");
     cb_push_back(cb, 1);
 }
 static inline const int32_t* consume(unsigned cb) {

@@ -14,7 +14,7 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 
 | File | Class | Source | Lines compared | Lines in tt-metal | Notes |
 |---|---|---|---:|---:|---|
-| `ORIGINS.md` | ours |  | 292 | 1 | file classes and line counts |
+| `ORIGINS.md` | ours |  | 294 | 1 | file classes and line counts |
 | `README.md` | ours |  | 56 | 3 | documentation |
 | `.gitignore` | ours |  | 1 | 1 |  |
 | `.gitmodules` | ours |  | 3 | 1 | submodule pointer to the FFmpeg fork |
@@ -25,14 +25,14 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/av1_grid/__init__.py` | ours |  | 1 | 1 | AV1 decoder kernel package |
 | `kernels/av1_grid/av1-rom.bin` | ours, tables from the specification | AOMedia AV1 Bitstream Specification v1.0.0, sections 9.3 and 10 | 0 | 0 | Prepacked binary ROM of AV1 default CDFs, scans, and lookup tables |
 | `kernels/av1_grid/build.py` | ours |  | 51 | 2 | AV1 kernel source bundler |
-| `kernels/av1_grid/device_wait.h` | ours |  | 51 | 1 | Device synchronization wait helpers |
-| `kernels/av1_grid/inter_compute.cpp` | ours |  | 46 | 2 | AV1 inter reconstruction compute kernel |
-| `kernels/av1_grid/inter_loop_reader.cpp` | ours |  | 233 | 3 | AV1 loop filter stage reader kernel |
+| `kernels/av1_grid/device_wait.h` | ours |  | 53 | 1 | Device synchronization wait helpers |
+| `kernels/av1_grid/inter_compute.cpp` | ours |  | 46 | 3 | AV1 inter reconstruction compute kernel |
+| `kernels/av1_grid/inter_loop_reader.cpp` | ours |  | 236 | 3 | AV1 loop filter stage reader kernel |
 | `kernels/av1_grid/inter_mailbox.h` | ours |  | 14 | 1 | AV1 parser-to-worker mailbox definitions |
-| `kernels/av1_grid/loop_compute.cpp` | ours |  | 35 | 2 | AV1 loop filter stage compute kernel |
+| `kernels/av1_grid/loop_compute.cpp` | ours |  | 35 | 3 | AV1 loop filter stage compute kernel |
 | `kernels/av1_grid/loop_job.h` | ours |  | 13 | 1 | AV1 loop filter job descriptor |
 | `kernels/av1_grid/parse_inter_reader.cpp` | ours |  | 181 | 3 | AV1 parser stage reader kernel |
-| `kernels/av1_grid/recon_inter_reader.cpp` | ours |  | 313 | 3 | AV1 reconstruction worker reader kernel |
+| `kernels/av1_grid/recon_inter_reader.cpp` | ours |  | 325 | 3 | AV1 reconstruction worker reader kernel |
 | `kernels/av1_grid/src/av1.h` | ours |  | 50 | 1 | AV1 core types, enums, and frame structures |
 | `kernels/av1_grid/src/av1_multi.h` | ours |  | 12 | 1 | AV1 multi-core worker dispatch layout |
 | `kernels/av1_grid/src/bits.h` | ours |  | 40 | 2 | AV1 bit reader helpers |
@@ -64,16 +64,17 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/av1_grid/src/tile.h` | ours |  | 41 | 1 | AV1 tile decoder interface |
 | `kernels/av1_grid/src/tile_internal.h` | ours |  | 50 | 1 | AV1 internal tile state and helpers |
 | `kernels/av1enc/__init__.py` | ours |  | 1 | 1 | AV1 encoder kernel package |
-| `kernels/av1enc/av1enc_ec.h` | ours |  | 179 | 1 | AV1 encoder range coder and OBU serializer |
+| `kernels/av1enc/av1enc_ec.h` | ours |  | 183 | 1 | AV1 encoder range coder and OBU serializer |
 | `kernels/av1enc/av1enc_loop.h` | ours |  | 107 | 1 | AV1 encoder in-loop deblocking filter |
 | `kernels/av1enc/av1enc_math.h` | ours |  | 375 | 2 | AV1 encoder prediction, motion search, transforms, and quantization |
 | `kernels/av1enc/av1enc_tables.h` | ours, tables from the specification | AOMedia AV1 Bitstream Specification v1.0.0, sections 7.11.3.4, 7.12, 9.3, and 10 | 118 | 1 | AV1 encoder quantization, scan, subpixel filter, and default CDF tables |
-| `kernels/av1enc/av1enc_tile.h` | ours |  | 403 | 2 | AV1 encoder superblock and tile encoding |
-| `kernels/av1enc/common.hpp` | ours |  | 59 | 3 | AV1 encoder shared constants and buffer layout |
-| `kernels/av1enc/compute.cpp` | ours |  | 19 | 8 | AV1 encoder SFPU compute kernel |
-| `kernels/av1enc/reader.cpp` | ours |  | 951 | 2 | AV1 encoder reader and worker coordination kernel |
+| `kernels/av1enc/av1enc_v3_tables.h` | ours, tables from the specification | AOMedia AV1 Bitstream Specification v1.0.0, sections 9.3 and 10 | 119 | 1 | AV1 encoder scan, transform type, partition, mode, and coefficient default CDF tables |
+| `kernels/av1enc/av1enc_v3_tile.h` | ours |  | 736 | 5 | AV1 encoder superblock, partition, mode decision, loop filter, CDEF, and tile encoding |
+| `kernels/av1enc/common.hpp` | ours |  | 62 | 3 | AV1 encoder shared constants and buffer layout |
+| `kernels/av1enc/compute.cpp` | ours |  | 22 | 9 | AV1 encoder SFPU compute kernel |
+| `kernels/av1enc/reader.cpp` | ours |  | 1099 | 5 | AV1 encoder reader and worker coordination kernel |
 | `kernels/av1enc/sfpu_image.py` | ours |  | 116 | 2 | AV1 encoder SFPU microprogram image builder |
-| `kernels/av1enc/writer.cpp` | ours |  | 218 | 3 | AV1 encoder bitstream and reconstruction writer kernel |
+| `kernels/av1enc/writer.cpp` | ours |  | 237 | 3 | AV1 encoder bitstream and reconstruction writer kernel |
 | `kernels/codec_state.h` | ours |  | 44 | 3 | Shared codec kernel state helpers |
 | `kernels/common/compute.cpp` | ours |  | 31 | 10 | tile unpack, integer vector operations, and tile pack |
 | `kernels/common/lanes.hpp` | ours |  | 21 | 1 | tile lanes and prediction operands |
@@ -91,20 +92,20 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/h264_grid/__init__.py` | ours |  | 1 | 1 | H.264 grid decoder kernel package |
 | `kernels/h264_grid/build.py` | ours |  | 35 | 4 | H.264 freestanding parser compiler and layout probe |
 | `kernels/h264_grid/inter/__init__.py` | ours |  | 1 | 1 | H.264 inter-grid kernel subpackage |
-| `kernels/h264_grid/inter/compute.cpp` | ours |  | 25 | 8 | H.264 grid decoder SFPU compute kernel |
+| `kernels/h264_grid/inter/compute.cpp` | ours |  | 27 | 8 | H.264 grid decoder SFPU compute kernel |
 | `kernels/h264_grid/inter/deblock.h` | ours, tables from the specification | ITU-T H.264, Tables 8-16 and 8-17 | 146 | 1 | H.264 deblocking boundary strength and threshold tables |
 | `kernels/h264_grid/inter/device.h` | ours |  | 119 | 1 | H.264 grid decoder device structures and runtime arguments |
-| `kernels/h264_grid/inter/dpb.h` | ours |  | 147 | 1 | H.264 decoded picture buffer management |
-| `kernels/h264_grid/inter/inter.h` | ours |  | 434 | 1 | H.264 inter motion compensation and weighted prediction |
+| `kernels/h264_grid/inter/dpb.h` | ours |  | 150 | 1 | H.264 decoded picture buffer management |
+| `kernels/h264_grid/inter/inter.h` | ours |  | 437 | 1 | H.264 inter motion compensation and weighted prediction |
 | `kernels/h264_grid/inter/layout.cpp` | ours |  | 1 | 1 | H.264 device struct size probe |
 | `kernels/h264_grid/inter/prediction.h` | ours |  | 187 | 3 | H.264 intra prediction and neighbor loading |
 | `kernels/h264_grid/inter/program.py` | ours |  | 91 | 1 | H.264 SFPU microprograms for transforms, prediction, and filtering |
-| `kernels/h264_grid/inter/reader.cpp` | ours |  | 262 | 2 | H.264 worker core reconstruction and deblocking kernel |
+| `kernels/h264_grid/inter/reader.cpp` | ours |  | 268 | 2 | H.264 worker core reconstruction and deblocking kernel |
 | `kernels/h264_grid/inter/residual.h` | ours, tables from the specification | ITU-T H.264, sections 8.5.6, 8.5.7, 8.5.8, and 8.5.9, Table 8-15 | 150 | 2 | H.264 scan, chroma QP, and inverse transform scaling tables |
 | `kernels/h264_grid/inter/sfpu.py` | ours |  | 27 | 1 | H.264 SFPU instruction assembler |
-| `kernels/h264_grid/inter/sync.h` | ours |  | 59 | 6 | H.264 inter-core NoC synchronization helpers |
+| `kernels/h264_grid/inter/sync.h` | ours |  | 60 | 6 | H.264 inter-core NoC synchronization helpers |
 | `kernels/h264_grid/inter/tiles.h` | ours |  | 21 | 1 | H.264 tile staging and SFPU dispatch helpers |
-| `kernels/h264_grid/inter/writer.cpp` | ours |  | 276 | 2 | H.264 parser core stream decode and worker dispatch kernel |
+| `kernels/h264_grid/inter/writer.cpp` | ours |  | 300 | 2 | H.264 parser core stream decode and worker dispatch kernel |
 | `kernels/h264_grid/parser.c` | ours |  | 2 | 1 | H.264 freestanding parser translation unit |
 | `kernels/h264_grid/parser/bitstream.c` | ours |  | 103 | 1 | H.264 NAL, RBSP, and Exp-Golomb bit reader |
 | `kernels/h264_grid/parser/cabac_init.inc` | derived from FFmpeg (LGPL-2.1-or-later) | FFmpeg libavcodec/h264_cabac.c | 236 | 0 | H.264 CABAC context initialization tables |
@@ -133,29 +134,29 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/h264enc/writer.cpp` | ours |  | 33 | 1 | worker core record and coded reconstruction writer kernel |
 | `kernels/h264enc_e5/__init__.py` | ours |  | 1 | 1 | H.264 multi-core encoder kernel package |
 | `kernels/h264enc_e5/annexb.hpp` | ours, tables from the specification | ITU-T H.264, Annex A, Table A-1 | 85 | 1 | H.264 Annex B writer, parameter sets, slice headers, and level limits |
-| `kernels/h264enc_e5/cabac.hpp` | ours |  | 211 | 1 | H.264 encoder CABAC arithmetic coder |
+| `kernels/h264enc_e5/cabac.hpp` | ours |  | 235 | 1 | H.264 encoder CABAC arithmetic coder |
 | `kernels/h264enc_e5/cabac_tables.inc` | ours, tables from the specification | ITU-T H.264, Tables 9-12 through 9-24 and 9-43 through 9-45 | 488 | 1 | H.264 encoder CABAC initialization, LPS range, and transition tables |
 | `kernels/h264enc_e5/cavlc_tables.inc` | ours, tables from the specification | ITU-T H.264, Tables 9-4(a), 9-5, and 9-7 through 9-10 | 37 | 1 | H.264 encoder CAVLC coded block pattern and codeword tables |
-| `kernels/h264enc_e5/compute.cpp` | ours |  | 25 | 8 | H.264 encoder SFPU compute kernel |
-| `kernels/h264enc_e5/deblock.hpp` | ours, tables from the specification | ITU-T H.264, Tables 8-16 and 8-17 | 122 | 1 | H.264 encoder in-loop deblocking thresholds and filter |
-| `kernels/h264enc_e5/deblock_reader.cpp` | ours |  | 162 | 3 | H.264 encoder deblocking pass reader kernel |
-| `kernels/h264enc_e5/encoder.hpp` | ours |  | 84 | 1 | H.264 encoder picture geometry, GOP state, and macroblock records |
+| `kernels/h264enc_e5/compute.cpp` | ours |  | 27 | 8 | H.264 encoder SFPU compute kernel |
+| `kernels/h264enc_e5/deblock.hpp` | ours, tables from the specification | ITU-T H.264, Tables 8-16 and 8-17 | 124 | 1 | H.264 encoder in-loop deblocking thresholds and filter |
+| `kernels/h264enc_e5/deblock_reader.cpp` | ours |  | 159 | 1 | H.264 encoder deblocking pass reader kernel |
+| `kernels/h264enc_e5/encoder.hpp` | ours |  | 86 | 1 | H.264 encoder picture geometry, GOP state, and macroblock records |
 | `kernels/h264enc_e5/entropy.hpp` | ours |  | 82 | 1 | H.264 encoder CAVLC/CABAC macroblock serialization |
 | `kernels/h264enc_e5/entropy_reader.cpp` | ours |  | 27 | 2 | H.264 encoder entropy core record reader kernel |
-| `kernels/h264enc_e5/entropy_writer.cpp` | ours |  | 91 | 2 | H.264 encoder entropy core bitstream writer kernel |
-| `kernels/h264enc_e5/noc.hpp` | ours |  | 45 | 3 | H.264 encoder runtime arguments and NoC helpers |
-| `kernels/h264enc_e5/pixels.hpp` | ours, tables from the specification | ITU-T H.264, sections 8.5.8 and 8.5.9, Table 8-15 | 723 | 1 | H.264 encoder prediction, motion search, transforms, and quantization tables |
+| `kernels/h264enc_e5/entropy_writer.cpp` | ours |  | 93 | 4 | H.264 encoder entropy core bitstream writer kernel |
+| `kernels/h264enc_e5/noc.hpp` | ours |  | 46 | 4 | H.264 encoder runtime arguments and NoC helpers |
+| `kernels/h264enc_e5/pixels.hpp` | ours, tables from the specification | ITU-T H.264, sections 8.5.8 and 8.5.9, Table 8-15 | 1088 | 1 | H.264 encoder prediction, motion search, transforms, and quantization tables |
 | `kernels/h264enc_e5/program.py` | ours |  | 59 | 1 | H.264 encoder SFPU microprograms |
 | `kernels/h264enc_e5/rate_control.hpp` | ours |  | 17 | 1 | H.264 encoder rate control logic |
-| `kernels/h264enc_e5/reader.cpp` | ours |  | 134 | 4 | H.264 encoder worker analysis and deblocking kernel |
+| `kernels/h264enc_e5/reader.cpp` | ours |  | 141 | 5 | H.264 encoder worker analysis and deblocking kernel |
 | `kernels/h264enc_e5/sfpu.py` | ours |  | 27 | 1 | H.264 encoder SFPU instruction assembler |
 | `kernels/h264enc_e5/tile_layout.hpp` | ours |  | 16 | 1 | H.264 encoder compute operation codes and tile offsets |
-| `kernels/h264enc_e5/tile_math.hpp` | ours |  | 161 | 4 | H.264 encoder tile math and deblocking dispatch |
-| `kernels/h264enc_e5/writer.cpp` | ours |  | 37 | 2 | H.264 encoder worker record and reconstruction writer kernel |
+| `kernels/h264enc_e5/tile_math.hpp` | ours |  | 140 | 4 | H.264 encoder tile math and deblocking dispatch |
+| `kernels/h264enc_e5/writer.cpp` | ours |  | 36 | 1 | H.264 encoder worker record and reconstruction writer kernel |
 | `kernels/hevc_grid/__init__.py` | ours |  | 1 | 1 | HEVC grid decoder kernel package |
 | `kernels/hevc_grid/build.py` | ours |  | 35 | 4 | HEVC freestanding parser compiler and source assembler |
 | `kernels/hevc_grid/codec_state.h` | ours |  | 44 | 3 | HEVC compute kernel state helpers |
-| `kernels/hevc_grid/compute.cpp` | ours |  | 18 | 8 | HEVC grid decoder SFPU compute kernel |
+| `kernels/hevc_grid/compute.cpp` | ours |  | 20 | 9 | HEVC grid decoder SFPU compute kernel |
 | `kernels/hevc_grid/device.h` | ours |  | 76 | 1 | HEVC grid decoder device structures and constants |
 | `kernels/hevc_grid/dpb.h` | ours |  | 53 | 1 | HEVC decoded picture buffer management |
 | `kernels/hevc_grid/grid.h` | ours |  | 59 | 2 | HEVC inter-core grid synchronization and CTU transfer helpers |
@@ -177,32 +178,32 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/hevc_grid/parser/slice_header.c` | ours |  | 146 | 2 | HEVC slice segment header and reference list parser |
 | `kernels/hevc_grid/prediction.h` | ours, tables from the specification | ITU-T H.265, Tables 8-4 and 8-5 | 201 | 1 | HEVC intra prediction with angular and inverse-angle tables |
 | `kernels/hevc_grid/program.py` | ours, tables from the specification | ITU-T H.265, section 8.6.4, equations 8-319 and 8-321 | 91 | 1 | HEVC SFPU microprograms with DCT and DST transform tables |
-| `kernels/hevc_grid/reader.cpp` | ours |  | 204 | 2 | HEVC parser core kernel |
-| `kernels/hevc_grid/reconstruct.cpp` | ours |  | 61 | 3 | HEVC worker core reconstruction and loop filter kernel |
+| `kernels/hevc_grid/reader.cpp` | ours |  | 208 | 2 | HEVC parser core kernel |
+| `kernels/hevc_grid/reconstruct.cpp` | ours |  | 62 | 3 | HEVC worker core reconstruction and loop filter kernel |
 | `kernels/hevc_grid/residual.h` | ours |  | 115 | 1 | HEVC dequantization and inverse transform staging |
 | `kernels/hevc_grid/sfpu.py` | ours |  | 27 | 1 | HEVC SFPU instruction assembler |
-| `kernels/hevc_grid/storage.h` | ours |  | 63 | 4 | HEVC DRAM and L1 transfer helpers |
+| `kernels/hevc_grid/storage.h` | ours |  | 64 | 4 | HEVC DRAM and L1 transfer helpers |
 | `kernels/hevc_grid/tiles.h` | ours |  | 28 | 4 | HEVC tile staging and SFPU dispatch helpers |
 | `kernels/hevcenc/__init__.py` | ours |  | 1 | 1 | HEVC encoder kernel package |
-| `kernels/hevcenc/compute.cpp` | ours |  | 20 | 8 | HEVC encoder SFPU compute kernel |
-| `kernels/hevcenc/deblock_reader.cpp` | ours |  | 130 | 1 | HEVC encoder deblocking pass reader kernel |
-| `kernels/hevcenc/entropy_reader.cpp` | ours |  | 27 | 2 | HEVC encoder entropy core record reader kernel |
-| `kernels/hevcenc/entropy_writer.cpp` | ours |  | 77 | 2 | HEVC encoder entropy core bitstream writer kernel |
+| `kernels/hevcenc/compute.cpp` | ours |  | 22 | 9 | HEVC encoder SFPU compute kernel |
+| `kernels/hevcenc/deblock_reader.cpp` | ours |  | 128 | 2 | HEVC encoder deblocking pass reader kernel |
+| `kernels/hevcenc/entropy_reader.cpp` | ours |  | 28 | 3 | HEVC encoder entropy core record reader kernel |
+| `kernels/hevcenc/entropy_writer.cpp` | ours |  | 83 | 8 | HEVC encoder entropy core bitstream writer kernel |
 | `kernels/hevcenc/hevc_annexb.hpp` | ours, tables from the specification | ITU-T H.265, Annex A, Table A.8 | 104 | 1 | HEVC Annex B writer, parameter sets, slice headers, and level limits |
-| `kernels/hevcenc/hevc_cabac.hpp` | ours |  | 297 | 3 | HEVC encoder CABAC arithmetic coder |
-| `kernels/hevcenc/hevc_cabac_tables.inc` | ours, tables from the specification | ITU-T H.265, Tables 9-4 through 9-31, 9-52, and 9-53 | 54 | 1 | HEVC encoder CABAC initialization, LPS range, and transition tables |
-| `kernels/hevcenc/hevc_deblock.hpp` | ours, tables from the specification | ITU-T H.265, Table 8-16 | 114 | 1 | HEVC encoder deblocking beta and tC tables and filter |
-| `kernels/hevcenc/hevc_encoder.hpp` | ours |  | 97 | 1 | HEVC encoder picture geometry, GOP state, and CTU records |
-| `kernels/hevcenc/hevc_math.hpp` | ours, tables from the specification | ITU-T H.265, sections 8.6.1 and 8.6.4, Table 8-10 | 205 | 3 | HEVC encoder chroma QP, scaling, and 4x4/8x8 DCT/DST matrices |
-| `kernels/hevcenc/hevc_pixels.hpp` | ours, tables from the specification | ITU-T H.265, Tables 8-11 and 8-12 | 848 | 6 | HEVC encoder intra and inter prediction with luma and chroma filter taps |
+| `kernels/hevcenc/hevc_cabac.hpp` | ours |  | 312 | 3 | HEVC encoder CABAC arithmetic coder |
+| `kernels/hevcenc/hevc_cabac_tables.inc` | ours, tables from the specification | ITU-T H.265, Tables 9-4 through 9-31, 9-52, and 9-53 | 55 | 1 | HEVC encoder CABAC initialization, LPS range, and transition tables |
+| `kernels/hevcenc/hevc_deblock.hpp` | ours, tables from the specification | ITU-T H.265, Table 8-16 | 118 | 1 | HEVC encoder deblocking beta and tC tables and filter |
+| `kernels/hevcenc/hevc_encoder.hpp` | ours |  | 109 | 1 | HEVC encoder picture geometry, GOP state, and CTU records |
+| `kernels/hevcenc/hevc_math.hpp` | ours, tables from the specification | ITU-T H.265, sections 8.6.1 and 8.6.4, Table 8-10 | 235 | 2 | HEVC encoder chroma QP, scaling, and 4x4/8x8 DCT/DST matrices |
+| `kernels/hevcenc/hevc_pixels.hpp` | ours, tables from the specification | ITU-T H.265, Tables 8-11 and 8-12 | 1162 | 9 | HEVC encoder intra and inter prediction with luma and chroma filter taps |
 | `kernels/hevcenc/hevc_rate_control.hpp` | ours |  | 17 | 1 | HEVC encoder rate control logic |
 | `kernels/hevcenc/noc.hpp` | ours |  | 56 | 3 | HEVC encoder runtime arguments and NoC helpers |
 | `kernels/hevcenc/program.py` | ours |  | 51 | 1 | HEVC encoder SFPU microprograms |
-| `kernels/hevcenc/reader.cpp` | ours |  | 147 | 4 | HEVC encoder worker analysis and deblocking kernel |
+| `kernels/hevcenc/reader.cpp` | ours |  | 156 | 6 | HEVC encoder worker analysis and deblocking kernel |
 | `kernels/hevcenc/sfpu.py` | ours |  | 25 | 1 | HEVC encoder SFPU instruction assembler |
 | `kernels/hevcenc/tile_layout.hpp` | ours |  | 10 | 1 | HEVC encoder compute operation codes and tile offsets |
-| `kernels/hevcenc/tile_math.hpp` | ours |  | 134 | 4 | HEVC encoder tile math and deblocking dispatch |
-| `kernels/hevcenc/writer.cpp` | ours |  | 36 | 2 | HEVC encoder worker record and reconstruction writer kernel |
+| `kernels/hevcenc/tile_math.hpp` | ours |  | 131 | 4 | HEVC encoder tile math and deblocking dispatch |
+| `kernels/hevcenc/writer.cpp` | ours |  | 38 | 4 | HEVC encoder worker record and reconstruction writer kernel |
 | `kernels/sfpu_schedule.py` | ours |  | 48 | 1 | Shared SFPU instruction scheduling utilities |
 | `kernels/vp9/__init__.py` | ours |  | 2 | 1 | VP9 kernel package |
 | `kernels/vp9/constants.inc` | ours, tables from the specification | VP9 Bitstream and Decoding Process Specification v0.7, sections 8.5.2.4 and 8.6.1 | 79 | 1 | interpolation filters and 8-bit DC and AC quantizer steps |
@@ -212,10 +213,10 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/vp9/schedule.hpp` | ours |  | 35 | 1 | superblock prediction and transform records |
 | `kernels/vp9_streamed/__init__.py` | ours |  | 1 | 1 | VP9 streamed decoder kernel package |
 | `kernels/vp9_streamed/coefficients.h` | ours |  | 66 | 1 | VP9 transform block coefficient staging |
-| `kernels/vp9_streamed/compute.cpp` | ours |  | 48 | 10 | VP9 streamed decoder SFPU compute kernel |
-| `kernels/vp9_streamed/entropy.cpp` | ours |  | 218 | 3 | VP9 parser core entropy decode and worker dispatch |
+| `kernels/vp9_streamed/compute.cpp` | ours |  | 50 | 10 | VP9 streamed decoder SFPU compute kernel |
+| `kernels/vp9_streamed/entropy.cpp` | ours |  | 223 | 5 | VP9 parser core entropy decode and worker dispatch |
 | `kernels/vp9_streamed/frame.h` | ours |  | 50 | 1 | VP9 streamed decoder frame structures and worker state |
-| `kernels/vp9_streamed/grid.h` | ours |  | 85 | 8 | VP9 inter-core grid synchronization helpers |
+| `kernels/vp9_streamed/grid.h` | ours |  | 86 | 9 | VP9 inter-core grid synchronization helpers |
 | `kernels/vp9_streamed/loop_filter.cpp` | ours |  | 79 | 3 | VP9 in-loop deblocking filter |
 | `kernels/vp9_streamed/loop_program.py` | ours |  | 23 | 1 | VP9 loop filter SFPU microprograms |
 | `kernels/vp9_streamed/mc_program.py` | ours, tables from the specification | VP9 Bitstream Specification v0.7, section 8.5.2.4 | 79 | 2 | VP9 SFPU interpolation programs with 8-tap subpixel filter tables |
@@ -227,7 +228,7 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/vp9_streamed/rom.bin` | ours, tables from the specification | VP9 Bitstream Specification v0.7, sections 6.3.5, 8.6.1, and 10 | 0 | 0 | Prepacked binary ROM built from VP9 probability, scan, and quantizer tables |
 | `kernels/vp9_streamed/rom_image.c` | ours |  | 24 | 1 | Host tool to serialize VP9 tables into rom.bin |
 | `kernels/vp9_streamed/sfpu.py` | ours |  | 56 | 1 | VP9 SFPU instruction assembler |
-| `kernels/vp9_streamed/storage.cpp` | ours |  | 94 | 4 | VP9 DRAM and L1 frame transfer helpers |
+| `kernels/vp9_streamed/storage.cpp` | ours |  | 95 | 5 | VP9 DRAM and L1 frame transfer helpers |
 | `kernels/vp9_streamed/transforms.py` | ours, tables from the specification | VP9 Bitstream Specification v0.7, section 8.7.1.1 | 70 | 2 | VP9 SFPU inverse transform programs with cosine table |
 | `kernels/vp9_streamed/vp9/bool.c` | ours |  | 66 | 1 | VP9 boolean arithmetic decoder |
 | `kernels/vp9_streamed/vp9/internal.h` | ours |  | 14 | 1 | VP9 parser internal declarations |
@@ -235,20 +236,21 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `kernels/vp9_streamed/vp9/tile.c` | ours |  | 493 | 4 | VP9 tile and superblock syntax decoder |
 | `kernels/vp9_streamed/vp9/vp9.c` | ours |  | 290 | 5 | VP9 frame header and probability update parser |
 | `kernels/vp9_streamed/vp9/vp9.h` | ours |  | 93 | 1 | VP9 parser public header |
-| `kernels/vp9_streamed/wave.cpp` | ours |  | 240 | 3 | VP9 wavefront worker reconstruction and loop filter |
+| `kernels/vp9_streamed/wave.cpp` | ours |  | 243 | 4 | VP9 wavefront worker reconstruction and loop filter |
 | `kernels/vp9enc/__init__.py` | ours |  | 1 | 1 | VP9 encoder kernel package |
-| `kernels/vp9enc/common.hpp` | ours |  | 58 | 3 | VP9 encoder shared constants and buffer layout |
-| `kernels/vp9enc/compute.cpp` | ours |  | 19 | 8 | VP9 encoder SFPU compute kernel |
-| `kernels/vp9enc/reader.cpp` | ours |  | 1037 | 2 | VP9 encoder reader and worker coordination kernel |
-| `kernels/vp9enc/sfpu_image.py` | ours |  | 106 | 2 | VP9 encoder SFPU microprogram image builder |
+| `kernels/vp9enc/common.hpp` | ours |  | 62 | 3 | VP9 encoder shared constants and buffer layout |
+| `kernels/vp9enc/compute.cpp` | ours |  | 21 | 8 | VP9 encoder SFPU compute kernel |
+| `kernels/vp9enc/reader.cpp` | ours |  | 1064 | 3 | VP9 encoder reader and worker coordination kernel |
+| `kernels/vp9enc/sfpu_image.py` | ours |  | 183 | 2 | VP9 encoder SFPU microprogram image builder |
 | `kernels/vp9enc/vp9enc_bool.h` | ours |  | 177 | 1 | VP9 encoder boolean coder and frame header writer |
 | `kernels/vp9enc/vp9enc_math.h` | ours |  | 97 | 4 | VP9 encoder prediction, motion search, transforms, and quantization |
 | `kernels/vp9enc/vp9enc_tables.h` | derived from FFmpeg (LGPL-2.1-or-later) | FFmpeg libavcodec/vp9data.c; libvpx vp9/common/vp9_entropy.c | 177 | 0 | VP9 encoder quantization, scan, and intra probability tables |
 | `kernels/vp9enc/vp9enc_v2_tables.h` | ours, tables derived from libvpx (BSD notice in NOTICE) | libvpx vp9/common/vp9_entropymode.c; FFmpeg libavcodec/vp9data.c | 45 | 1 | VP9 encoder inter mode and motion vector probability tables |
-| `kernels/vp9enc/vp9enc_v5_loop.h` | ours |  | 83 | 1 | VP9 encoder in-loop deblocking filter |
+| `kernels/vp9enc/vp9enc_v3_math.h` | ours |  | 91 | 1 | VP9 encoder 8x8 and 16x16 DCT and ADST transforms and TM prediction |
+| `kernels/vp9enc/vp9enc_v3_tables.h` | ours, tables derived from libvpx (BSD notice in NOTICE) | VP9 Bitstream Specification; libvpx vp9/common/vp9_entropy.c, vp9_entropymode.c, vp9_entropymv.c | 160 | 1 | VP9 encoder 8x8 scans, intra mode probabilities, and default probability tables |
+| `kernels/vp9enc/vp9enc_v3_tile.h` | ours |  | 700 | 5 | VP9 encoder superblock, motion search, loop filter, and tile encoding |
 | `kernels/vp9enc/vp9enc_v5_tables.h` | derived from FFmpeg (LGPL-2.1-or-later) | FFmpeg libavcodec/vp9dsp.c; libvpx vp9/common/vp9_filter.c | 26 | 0 | VP9 subpixel filter taps and high-precision motion vector probability tables |
-| `kernels/vp9enc/vp9enc_v5_tile.h` | ours |  | 775 | 1 | VP9 encoder superblock and tile encoding |
-| `kernels/vp9enc/writer.cpp` | ours |  | 225 | 2 | VP9 encoder bitstream and reconstruction writer kernel |
+| `kernels/vp9enc/writer.cpp` | ours |  | 257 | 2 | VP9 encoder bitstream and reconstruction writer kernel |
 | `libtensixvideo/Makefile` | ours |  | 27 | 1 | C library build |
 | `libtensixvideo/README.md` | ours |  | 6 | 1 | documentation |
 | `libtensixvideo/include/tensix_video.h` | ours |  | 146 | 1 | C API header |
@@ -271,18 +273,18 @@ Except for the copied lockup files, no file follows or is adapted from a file of
 | `tensix_video/__init__.py` | ours |  | 21 | 4 | Python decoder and encoder exports |
 | `tensix_video/__main__.py` | ours |  | 263 | 5 | decode and encode command line |
 | `tensix_video/av1_decoder.py` | ours |  | 222 | 13 | AV1 multi-core decoder host wrapper |
-| `tensix_video/av1_encoder.py` | ours |  | 220 | 20 | AV1 multi-core encoder host wrapper |
+| `tensix_video/av1_encoder.py` | ours |  | 223 | 20 | AV1 multi-core encoder host wrapper |
 | `tensix_video/containers.py` | ours |  | 166 | 1 | IVF, WebM, VP9 superframes, and Annex B access units |
 | `tensix_video/decoder.py` | ours |  | 120 | 2 | buffer allocation, kernel dispatch, and display output |
 | `tensix_video/encoder.py` | ours |  | 130 | 5 | encoder buffer allocation, reference swap, kernel dispatch, and Annex B output |
-| `tensix_video/h264_decoder_grid.py` | ours |  | 221 | 6 | H.264 multi-core decoder host wrapper |
+| `tensix_video/h264_decoder_grid.py` | ours |  | 222 | 6 | H.264 multi-core decoder host wrapper |
 | `tensix_video/h264_encoder_e5.py` | ours |  | 258 | 6 | H.264 multi-core encoder host wrapper |
 | `tensix_video/hevc_decoder.py` | ours |  | 202 | 14 | HEVC multi-core decoder host wrapper |
 | `tensix_video/hevc_encoder.py` | ours |  | 245 | 6 | HEVC multi-core encoder host wrapper |
 | `tensix_video/lane_math.py` | ours |  | 24 | 1 | integer prediction and filter expressions |
 | `tensix_video/sfpu.py` | ours |  | 85 | 3 | vector instruction assembly |
 | `tensix_video/vp9_decoder_streamed.py` | ours |  | 169 | 13 | VP9 streamed multi-core decoder host wrapper |
-| `tensix_video/vp9_encoder.py` | ours |  | 236 | 20 | VP9 multi-core encoder host wrapper |
+| `tensix_video/vp9_encoder.py` | ours |  | 237 | 20 | VP9 multi-core encoder host wrapper |
 | `tensix_video/y4m.py` | ours |  | 23 | 2 | progressive 8-bit 4:2:0 YUV4MPEG2 reader |
 | `tests/conftest.py` | ours |  | 24 | 3 | simulator fixture and conformance suite selection |
 | `tests/fixtures.cpp` | ours |  | 97 | 1 | host checks for intra/inter prediction, search, deblocking, and Annex B escaping |

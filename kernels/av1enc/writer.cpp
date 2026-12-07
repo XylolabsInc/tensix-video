@@ -1,27 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Xylolabs
 
-/* AV1 Main 8-bit writer kernel (multi-worker and parallel entropy coding, 2D tiles). */
+/* AV1 Main 8-bit multi-core writer kernel (parallel entropy coding and persistent CDFs). */
 #include <cstdint>
 #include <cstddef>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 
 #ifdef AV1ENC_ROLE_EC
-// AV1ENC_INCLUDE_TABLES
-// AV1ENC_INCLUDE_EC
 #define AV1ENC_NO_MC_ME
+#else
+#define AV1ENC_NO_MC_ME
+#define AV1ENC_NO_EC
+#endif
+
+// AV1ENC_INCLUDE_TABLES
+// AV1ENC_INCLUDE_V3_TABLES
+// AV1ENC_INCLUDE_EC
 // AV1ENC_INCLUDE_MATH
 // AV1ENC_INCLUDE_LOOP
-// AV1ENC_INCLUDE_TILE
-#else
-// AV1ENC_INCLUDE_TABLES
-// AV1ENC_INCLUDE_EC
-#define AV1ENC_NO_MC_ME
-#define AV1ENC_NO_EC_FUNCS
-// AV1ENC_INCLUDE_MATH
-// AV1ENC_INCLUDE_TILE
-#endif
+// AV1ENC_INCLUDE_V3_TILE
 // AV1ENC_INCLUDE_COMMON
 
 namespace {
@@ -52,9 +50,9 @@ static void run_worker_writer() {
     const uint32_t u_off = y_stride * height;
     const uint32_t v_off = u_off + uv_stride * ch;
 
-    const auto rec_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(2)>(),
+    const auto rec_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_RECORDS_ARGS)>(),
                                         get_arg_val<uint32_t>(ARG_RECORDS_ADDR), PAGE_BYTES);
-    const auto unfilt_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(7)>(),
+    const auto unfilt_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_UNFILT_ARGS)>(),
                                            get_arg_val<uint32_t>(ARG_UNFILT_ADDR), PAGE_BYTES);
 
     cb_reserve_back(10, 1);
@@ -96,7 +94,7 @@ static void run_worker_writer() {
                     cb_wait_front(8, 1);
                     invalidate_l1_cache();
                     uint32_t src_addr = get_read_ptr(8);
-                    auto *rec = reinterpret_cast<Av1SbRecord *>(src_addr);
+                    auto *rec = reinterpret_cast<Av1V3SbRecord *>(src_addr);
 
                     if (rec->ready == STATUS_TIMEOUT) {
                         cb_pop_front(8, 1);
@@ -119,9 +117,9 @@ static void run_worker_writer() {
                     uint32_t half = sbx & 1u;
                     if (half == 1u && sbx > sx0) {
                         uint32_t left_off = (sb_idx - 1u) * SB_SLOT_BYTES;
-                        read_dram_bytes(rec_acc, left_off + static_cast<uint32_t>(offsetof(Av1SbRecord, recon_u)),
+                        read_dram_bytes(rec_acc, left_off + static_cast<uint32_t>(offsetof(Av1V3SbRecord, recon_u)),
                                         ws->prev_u, sizeof(ws->prev_u));
-                        read_dram_bytes(rec_acc, left_off + static_cast<uint32_t>(offsetof(Av1SbRecord, recon_v)),
+                        read_dram_bytes(rec_acc, left_off + static_cast<uint32_t>(offsetof(Av1V3SbRecord, recon_v)),
                                         ws->prev_v, sizeof(ws->prev_v));
                         noc_async_read_barrier();
                         invalidate_l1_cache();
@@ -176,15 +174,20 @@ static void run_worker_writer() {
 
 #ifdef AV1ENC_ROLE_EC
 struct alignas(64) EcWriterScratch {
-    Av1TileCtx tctx;
+    Av1V3TileCtx tctx;
+    alignas(64) Av1V3CdfState cstate;
+    alignas(64) Av1V3Cdf saved_cdf;
     alignas(64) uint32_t ready_line[16];
     alignas(64) uint32_t hdr_line[16];
     alignas(64) Av1RateControl rc;
     alignas(64) uint8_t out_page[PAGE_BYTES];
     alignas(64) uint8_t read_chunk[PAGE_BYTES];
     alignas(64) uint32_t completion[PAGE_BYTES / sizeof(uint32_t)];
+    alignas(64) uint8_t fhdr[64];
+    alignas(64) uint8_t prefix[64];
 };
-static_assert(sizeof(EcWriterScratch) <= 16384u, "EcWriterScratch exceeds CB 10 (16 KiB)");
+static_assert(sizeof(EcWriterScratch) <= 32768u, "EcWriterScratch exceeds CB 10 (32 KiB)");
+static_assert(sizeof(Av1V3CdfState) == CDF_PAGES * PAGE_BYTES, "Av1V3CdfState must equal 6 pages");
 
 template <class Access>
 struct DramByteSink {
@@ -196,12 +199,12 @@ struct DramByteSink {
 };
 
 template <class Access>
-static inline void dram_sink_put(DramByteSink<Access> *s, uint8_t v) {
+static inline void dram_sink_put(DramByteSink<Access> *s, uint8_t b) {
     if (s->bytes >= s->cap) { s->overflow = true; return; }
-    uint32_t pos = s->bytes % PAGE_BYTES;
-    s->page[pos] = v;
+    uint32_t off = s->bytes % PAGE_BYTES;
+    s->page[off] = b;
     s->bytes++;
-    if (pos + 1u == PAGE_BYTES) {
+    if (off + 1u == PAGE_BYTES) {
         fence_memory();
         noc_async_write_page((s->bytes - 1u) / PAGE_BYTES, *s->acc, l1_addr(s->page));
         noc_async_write_barrier();
@@ -216,7 +219,6 @@ static void run_ec_writer() {
     const uint32_t rank = get_arg_val<uint32_t>(ARG_RANK);
     const uint32_t num_workers = get_arg_val<uint32_t>(ARG_NUM_WORKERS);
     const uint32_t num_ec = get_arg_val<uint32_t>(ARG_NUM_EC);
-    const uint32_t ec_rank = rank - num_workers;
     const uint32_t output_pages = get_arg_val<uint32_t>(ARG_OUTPUT_PAGES);
     const uint32_t wait_unit = get_arg_val<uint32_t>(ARG_WAIT_UNIT);
     const uint32_t flags = get_arg_val<uint32_t>(ARG_FLAGS);
@@ -225,22 +227,30 @@ static void run_ec_writer() {
     const uint32_t fps_num = get_arg_val<uint32_t>(ARG_FPS_NUM);
     const uint32_t fps_den = get_arg_val<uint32_t>(ARG_FPS_DEN);
     const uint32_t frame_tag = get_arg_val<uint32_t>(ARG_FRAME_TAG);
-
     const uint32_t allow_hp = (flags & FLAG_ALLOW_HP) ? 1u : 0u;
+    const uint32_t ec_rank = rank - num_workers;
+
     const uint32_t sb_cols = ((width >> 4) + 3u) >> 2;
     const uint32_t sb_rows = ((height >> 4) + 3u) >> 2;
     const uint32_t total_sbs = sb_cols * sb_rows;
+    const uint32_t t_cols = av1enc_tile_cols(sb_cols);
+    const uint32_t t_rows = av1enc_tile_rows(sb_rows);
+    const uint32_t tw_sb = (sb_cols + t_cols - 1u) / t_cols;
+    const uint32_t th_sb = (sb_rows + t_rows - 1u) / t_rows;
+    const uint32_t num_tiles = t_cols * t_rows;
 
-    const auto rec_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(2)>(),
+    const auto rec_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_RECORDS_ARGS)>(),
                                         get_arg_val<uint32_t>(ARG_RECORDS_ADDR), PAGE_BYTES);
-    const auto out_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(4)>(),
+    const auto out_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_OUTPUT_ARGS)>(),
                                         get_arg_val<uint32_t>(ARG_OUTPUT_ADDR), PAGE_BYTES);
-    const auto done_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(5)>(),
+    const auto done_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_COMPLETION_ARGS)>(),
                                          get_arg_val<uint32_t>(ARG_COMPLETION_ADDR), PAGE_BYTES);
-    const auto rc_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(8)>(),
+    const auto rc_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_RC_ARGS)>(),
                                        get_arg_val<uint32_t>(ARG_RC_ADDR), PAGE_BYTES);
-    const auto tile_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(9)>(),
+    const auto tile_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_TILE_STAGE_ARGS)>(),
                                          get_arg_val<uint32_t>(ARG_TILE_STAGE_ADDR), PAGE_BYTES);
+    const auto cdf_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_CDF_ARGS)>(),
+                                        get_arg_val<uint32_t>(ARG_CDF_ADDR), PAGE_BYTES);
 
     const uint32_t frame_start = wall_units();
 
@@ -259,11 +269,16 @@ static void run_ec_writer() {
         av1enc_rc_init(&bs->rc, base_q);
     }
 
-    const uint32_t t_cols = av1enc_tile_cols(sb_cols);
-    const uint32_t t_rows = av1enc_tile_rows(sb_rows);
-    const uint32_t tw_sb = (sb_cols + t_cols - 1u) / t_cols;
-    const uint32_t th_sb = (sb_rows + t_rows - 1u) / t_rows;
-    const uint32_t num_tiles = t_cols * t_rows;
+    /* Load previous frame's persisted CDFs (read-only during tile loop; EC0 updates after all tiles finish). */
+    const Av1V3Cdf *init_cdf = nullptr;
+    if (is_inter) {
+        for (uint32_t p = 0u; p < CDF_PAGES; ++p) {
+            noc_async_read_page(p, cdf_acc, l1_addr(&bs->cstate) + p * PAGE_BYTES);
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        if (bs->cstate.valid) init_cdf = &bs->cstate.cdf;
+    }
 
     for (uint32_t tidx = ec_rank; tidx < num_tiles; tidx += num_ec) {
         uint32_t tr = tidx / t_cols;
@@ -271,20 +286,10 @@ static void run_ec_writer() {
         uint32_t sy0 = tr * th_sb, sy1 = min_u32(sy0 + th_sb, sb_rows);
         uint32_t sx0 = tc * tw_sb, sx1 = min_u32(sx0 + tw_sb, sb_cols);
 
-        av1enc_tile_init(&bs->tctx, width, height, base_q, is_inter, allow_hp);
-        bs->tctx.sb_y0 = sy0;
-        bs->tctx.sb_x0 = sx0;
-        bs->tctx.mi_r0 = sy0 * 16u;
-        bs->tctx.mi_r1 = min_u32(sy1 * 16u, bs->tctx.mi_rows);
-        bs->tctx.mi_c0 = sx0 * 16u;
-        bs->tctx.mi_c1 = min_u32(sx1 * 16u, bs->tctx.mi_cols);
-        bs->tctx.b16_r0 = sy0 * 4u;
-        bs->tctx.b16_r1 = min_u32(sy1 * 4u, bs->tctx.b16_rows);
-        bs->tctx.b16_c0 = sx0 * 4u;
-        bs->tctx.b16_c1 = min_u32(sx1 * 4u, bs->tctx.b16_cols);
-
-        Av1RangeEnc ec;
-        av1_ec_init(&ec, tile_buf, EC_BODY_BYTES - DMA_ALIGN, 1u);
+        av1v3_tile_init(&bs->tctx, tile_buf, EC_BODY_BYTES, width, height, base_q,
+                        static_cast<int>(is_inter), static_cast<int>(allow_hp),
+                        static_cast<int>(sy0), static_cast<int>(sy1),
+                        static_cast<int>(sx0), static_cast<int>(sx1), init_cdf);
 
         uint32_t t_status = STATUS_OK;
         uint32_t t_site = SITE_NONE;
@@ -292,38 +297,40 @@ static void run_ec_writer() {
             for (uint32_t sbx = sx0; sbx < sx1; ++sbx) {
                 cb_wait_front(8, 1);
                 invalidate_l1_cache();
-                const auto *rec = reinterpret_cast<const Av1SbRecord *>(get_read_ptr(8));
+                const auto *rec = reinterpret_cast<const Av1V3SbRecord *>(get_read_ptr(8));
                 if (rec->ready == STATUS_TIMEOUT) {
-                    if (t_status == STATUS_OK) {
-                        t_status = STATUS_TIMEOUT;
-                        t_site = rec->reserved[0];
-                    }
+                    if (t_status == STATUS_OK) { t_status = STATUS_TIMEOUT; t_site = rec->pad_hdr[0]; }
                 } else if (t_status == STATUS_OK) {
-                    av1enc_encode_sb(&bs->tctx, &ec, rec);
+                    av1v3_tile_write_sb(&bs->tctx, rec, static_cast<int>(sby), static_cast<int>(sbx));
                 }
                 cb_pop_front(8, 1);
             }
         }
-        uint32_t t_bytes = 0u;
+
+        uint32_t tile_bytes = 0u;
         if (t_status == STATUS_OK) {
-            t_bytes = av1_ec_finish(&ec);
-            if (ec.overflow || t_bytes + DMA_ALIGN > TILE_STAGE_BYTES) {
+            tile_bytes = av1_ec_finish(&bs->tctx.enc);
+            if (bs->tctx.enc.overflow || tile_bytes > (TILE_STAGE_BYTES - DMA_ALIGN)) {
                 t_status = STATUS_NEED_CAPACITY;
-                t_bytes = 0u;
             }
         }
 
+        /* Context update tile (tid == 0) saves its post-tile CDFs in CB 10 (zero stack!). */
+        if (tidx == 0u && t_status == STATUS_OK) {
+            bs->saved_cdf = bs->tctx.cdf;
+        }
+
         uint32_t slot_off = tidx * TILE_STAGE_BYTES;
-        if (t_status == STATUS_OK && t_bytes > 0u) {
-            uint32_t wr_len = align_up(t_bytes, DMA_ALIGN);
+        if (t_status == STATUS_OK && tile_bytes > 0u) {
+            uint32_t wr_len = align_up(tile_bytes, DMA_ALIGN);
             fence_memory();
             write_dram_bytes(tile_acc, slot_off + DMA_ALIGN, tile_buf, wr_len);
             noc_async_write_barrier();
         }
         for (uint32_t i = 0u; i < 16u; ++i) bs->hdr_line[i] = 0u;
-        bs->hdr_line[0] = tag;
+        bs->hdr_line[0] = (t_status == STATUS_OK) ? tag : STATUS_TIMEOUT;
         bs->hdr_line[1] = t_status;
-        bs->hdr_line[2] = t_bytes;
+        bs->hdr_line[2] = tile_bytes;
         bs->hdr_line[3] = t_site;
         fence_memory();
         write_dram_bytes(tile_acc, slot_off, bs->hdr_line, DMA_ALIGN);
@@ -332,29 +339,43 @@ static void run_ec_writer() {
 
     if (ec_rank != 0u) return;
 
-    constexpr uint32_t MAX_TILES = 16u;
     uint32_t status = STATUS_OK;
     uint32_t timeout_site = SITE_NONE;
-    uint32_t tile_sizes[MAX_TILES];
+    uint32_t tile_sizes[16];
     uint32_t tg_len = (num_tiles > 1u) ? 1u : 0u;
 
-    if (num_tiles > MAX_TILES) {
-        status = STATUS_NEED_CAPACITY;
-    } else {
-        for (uint32_t tidx = 0u; tidx < num_tiles; ++tidx) {
+    for (uint32_t tidx = 0u; tidx < num_tiles; ++tidx) {
+        WaitStatus ws_t = wait_dram_tag_status(tile_acc, tidx * TILE_STAGE_BYTES, tag,
+                                               bs->ready_line, frame_start, wait_unit);
+        if (ws_t != WAIT_OK) {
+            if (status == STATUS_OK) {
+                status = (ws_t == WAIT_PEER_TIMEOUT && bs->ready_line[1] != STATUS_OK)
+                       ? bs->ready_line[1] : STATUS_TIMEOUT;
+                timeout_site = (ws_t == WAIT_PEER_TIMEOUT && bs->ready_line[3] != SITE_NONE)
+                             ? bs->ready_line[3] : SITE_EC_TILE;
+            }
             tile_sizes[tidx] = 0u;
-            uint32_t slot_off = tidx * TILE_STAGE_BYTES;
-            if (!wait_dram_tag(tile_acc, slot_off, tag, bs->ready_line, frame_start, wait_unit)) {
-                if (status == STATUS_OK) { status = STATUS_TIMEOUT; timeout_site = SITE_EC_TILE; }
-                continue;
-            }
-            if (bs->ready_line[1] != STATUS_OK) {
-                if (status == STATUS_OK) { status = bs->ready_line[1]; timeout_site = bs->ready_line[3]; }
-                continue;
-            }
-            tile_sizes[tidx] = bs->ready_line[2];
-            tg_len += tile_sizes[tidx] + ((tidx + 1u < num_tiles) ? 4u : 0u);
+            continue;
         }
+        if (bs->ready_line[1] != STATUS_OK) {
+            if (status == STATUS_OK) { status = bs->ready_line[1]; timeout_site = bs->ready_line[3]; }
+            tile_sizes[tidx] = 0u;
+            continue;
+        }
+        tile_sizes[tidx] = bs->ready_line[2];
+        tg_len += tile_sizes[tidx] + ((tidx + 1u < num_tiles) ? 4u : 0u);
+    }
+
+    /* All peer EC cores have finished reading previous cdf_state; safe to persist tid=0's CDFs now! */
+    if (status == STATUS_OK) {
+        memset(&bs->cstate, 0, sizeof(bs->cstate));
+        bs->cstate.valid = 1u;
+        bs->cstate.cdf = bs->saved_cdf;
+        fence_memory();
+        for (uint32_t p = 0u; p < CDF_PAGES; ++p) {
+            noc_async_write_page(p, cdf_acc, l1_addr(&bs->cstate) + p * PAGE_BYTES);
+        }
+        noc_async_write_barrier();
     }
 
     uint32_t total_bytes = 0u;
@@ -369,20 +390,18 @@ static void run_ec_writer() {
                          ? bs->ready_line[3] : SITE_LF_CHOICE;
         } else {
             best_lf = bs->ready_line[2];
-            uint8_t fhdr[64];
-            hdr_len = av1enc_write_frame_header(fhdr, sizeof(fhdr), width, height,
+            hdr_len = av1enc_write_frame_header(bs->fhdr, sizeof(bs->fhdr), width, height,
                                                 base_q, is_inter, best_lf, allow_hp);
             uint32_t body_len = hdr_len + tg_len;
-            uint8_t prefix[48];
             uint32_t plen = 0u;
-            plen += av1enc_write_td_obu(prefix + plen);
-            if (!is_inter) plen += av1enc_write_seq_obu(prefix + plen, width, height);
-            prefix[plen++] = 0x32u; /* OBU_FRAME=6, has_size=1 */
-            plen += av1_leb128_write(prefix + plen, body_len);
+            plen += av1enc_write_td_obu(bs->prefix + plen);
+            if (!is_inter) plen += av1enc_write_seq_obu(bs->prefix + plen, width, height);
+            bs->prefix[plen++] = 0x32u; /* OBU_FRAME=6, has_size=1 */
+            plen += av1_leb128_write(bs->prefix + plen, body_len);
 
             DramByteSink<decltype(out_acc)> sink{ &out_acc, bs->out_page, output_pages * PAGE_BYTES, 0u, false };
-            for (uint32_t i = 0u; i < plen; ++i) dram_sink_put(&sink, prefix[i]);
-            for (uint32_t i = 0u; i < hdr_len; ++i) dram_sink_put(&sink, fhdr[i]);
+            for (uint32_t i = 0u; i < plen; ++i) dram_sink_put(&sink, bs->prefix[i]);
+            for (uint32_t i = 0u; i < hdr_len; ++i) dram_sink_put(&sink, bs->fhdr[i]);
             if (num_tiles > 1u) dram_sink_put(&sink, 0x00u);
 
             for (uint32_t tidx = 0u; tidx < num_tiles && !sink.overflow; ++tidx) {

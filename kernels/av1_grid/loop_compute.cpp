@@ -4,6 +4,7 @@
 #include "api/compute/common.h"
 
 #ifdef TRISC_MATH
+#include "internal/tt-1xx/cache.h"
 #include "internal/tt-1xx/blackhole/stream_io_map.h"
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
@@ -83,11 +84,11 @@ extern "C" __attribute__((naked, noinline)) void av1_filter_on_stack(Control*, u
 void kernel_main() {
 #ifdef TRISC_MATH
     const uint32_t budget = get_arg_val<uint32_t>(0);
-    const auto& start = av1_wait::control_address();
-    if (!av1_wait::until(av1_wait::cycles64(), budget, [&] {
-            return start == av1_wait::aborted || (start && av1_wait::front_ready(control_cb, 1));
+    if (!av1_wait::until(av1_wait::cycles64(), budget, [] {
+            return av1_wait::front_ready(control_cb, 1);
         })) return;
-    const uint32_t address = start;
+    invalidate_l1_cache();
+    const uint32_t address = av1_wait::control_address();
     if (address == av1_wait::aborted) return;
     auto* job = reinterpret_cast<Control*>(address);
     av1_filter_on_stack(job, job->stack_top);

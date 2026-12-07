@@ -30,7 +30,8 @@ enum CtxBase : unsigned {
     ctx_sig = 65,         // 42
     ctx_greater1 = 107,   // 24
     ctx_greater2 = 131,   // 6
-    num_contexts = 137
+    ctx_part_mode1 = 137, // 1 (bin 1: PART_2NxN vs PART_Nx2N)
+    num_contexts = 138
 };
 
 constexpr uint8_t init_table[2][num_contexts] = {
@@ -62,6 +63,7 @@ constexpr uint8_t init_table[2][num_contexts] = {
         140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92,       // greater1 (24)
         139, 107, 122, 152, 140, 179, 166, 182, 140, 227, 122, 197,
         138, 153, 136, 167, 152, 152,                                  // greater2 (6)
+        154,                                                           // part_mode1 (1)
     },
     // [1] P-slice (initType = 1)
     {
@@ -91,6 +93,7 @@ constexpr uint8_t init_table[2][num_contexts] = {
         154, 196, 196, 167, 154, 152, 167, 182, 182, 134, 149, 136,    // greater1 (24)
         153, 121, 136, 137, 169, 194, 166, 167, 154, 167, 137, 182,
         107, 167, 91, 122, 107, 167,                                   // greater2 (6)
+        139,                                                           // part_mode1 (1)
     },
 };
 

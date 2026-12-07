@@ -207,8 +207,9 @@ class H264Decoder:
             state_pages = _pages(stream)
             l1_limit = int(ttnn.get_max_worker_l1_unreserved_size()) - L1_MARGIN
             parser_l1 = (state_pages + sync_pages + self._parser_arena_pages) * PAGE
+            # Shared sync storage follows the parser state allocation.
             worker_l1 = (
-                (sync_pages + self._comm_pages + self._worker_arena_pages) * PAGE
+                (state_pages + sync_pages + self._comm_pages + self._worker_arena_pages) * PAGE
                 + (5 + self._code_pages) * TILE
                 + 2048
                 + 64

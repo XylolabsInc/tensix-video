@@ -54,12 +54,31 @@ inline int32_t hevc_quant_32(int v, int qs, int qoff, int qbits) {
 }
 
 // Exact H.265 4x4/8x8 dequantization: ds = 16 * inv_scale[q_rem], so (ds >> 4) = inv_scale[q_rem] <= 72.
-// Max |lv * is << 7| = 32767 * 72 * 128 = 301M < 2^31, so int32_t suffices.
+// Max |lv * is << 7| = 32767 * 72 * 128 = 301M < 2^31 -> never overflows int32_t, zero int64_t cost!
 inline int32_t hevc_dequant_4x4(int lv, int ds, int q_div) {
     const int is = ds >> 4;
     if (q_div >= 1) return clip_s16((lv * is) << (q_div - 1));
     return clip_s16((lv * is + 1) >> 1);
 }
+
+constexpr uint32_t rdo_lambda[52] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 2, 2, 2, 3, 4,
+    5, 6, 7, 9, 11, 14, 18, 22, 28, 35,
+    44, 56, 70, 88, 111, 140, 177, 223, 281, 354,
+    446, 562, 708, 892, 1124, 1416, 1784, 2248, 2832, 3568,
+    4496, 5664
+};
+
+// SAD-domain lambda (~sqrt(rdo_lambda)) for integer ME cost.
+constexpr uint32_t sad_lambda[52] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
+    3, 3, 4, 4, 5, 5, 6, 7, 7, 8,
+    9, 10, 12, 13, 15, 16, 19, 21, 23, 26,
+    29, 33, 37, 42, 47, 52, 59, 66, 74, 83,
+    93, 105
+};
 
 inline int32_t hevc_dequant_8x8(int lv, int ds, int q_div) {
     const int is = ds >> 4;
@@ -67,12 +86,77 @@ inline int32_t hevc_dequant_8x8(int lv, int ds, int q_div) {
     return clip_s16((((lv * is) << q_div) + 2) >> 2);
 }
 
+// Pure 32-bit Parseval trellis RDOQ for HEVC 4x4 and 8x8 luma transform blocks.
+__attribute__((noinline))
+inline unsigned hevc_rdoq_quant_dequant(const int *coeff, int16_t *level, int32_t *deq,
+                                        unsigned side, int qp, bool is_inter, bool do_rdoq,
+                                        bool) {
+    static constexpr uint8_t diag4[16] = {
+        0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15
+    };
+    static constexpr uint8_t cg_order[4] = {0, 2, 1, 3};
+    const int q_div = qp / 6;
+    const int q_rem = qp % 6;
+    const int qbits = (side == 8 ? 18 : 19) + q_div;
+    const unsigned fshift = unsigned(qbits - 8);
+    const int qs = fwd_scale[q_rem];
+    const int ds = 16 * inv_scale[q_rem];
+    const int dz = do_rdoq ? (is_inter ? 140 : 210) : (is_inter ? 85 : 171);
+    const uint32_t qoff = uint32_t(dz) << (qbits - 9);
+    const uint32_t is2 = uint32_t(inv_scale[q_rem]) * uint32_t(inv_scale[q_rem]);
+    const uint32_t qstep2 = (2 * q_div >= 12) ? (is2 << (2 * q_div - 12)) : (is2 >> (12 - 2 * q_div));
+    const uint32_t lam = rdo_lambda[clamp_int(qp, 0, 51)];
+
+    unsigned nz = 0;
+    int last_pos_rank = -1;
+    const unsigned n_cg = (side == 8) ? 4u : 1u;
+    for (int cg_i = int(n_cg) - 1; cg_i >= 0; --cg_i) {
+        const unsigned grp = (side == 8) ? cg_order[cg_i] : 0u;
+        const unsigned gx = (grp & 1u) * 4u, gy = (grp >> 1u) * 4u;
+        for (int k = 15; k >= 0; --k) {
+            const unsigned d = diag4[k];
+            const unsigned sx = gx + (d & 3u), sy = gy + (d >> 2u);
+            const unsigned idx = sy * side + sx;
+            const int c = coeff[idx];
+            const uint32_t ac = uint32_t(c < 0 ? -c : c);
+            const uint32_t prod = ac * uint32_t(qs);
+            int lv = int((prod + qoff) >> qbits);
+            if (lv > 32767) lv = 32767;
+            if (do_rdoq && lv > 0) {
+                const int f256 = int(prod >> fshift);
+                const int diff256 = (f256 << 1) - ((2 * lv - 1) << 8);
+                uint32_t d_bits = 1u;
+                if (lv == 1) {
+                    const unsigned pos_w = (sx + sy >= 4u) ? 5u : 4u;
+                    d_bits = (last_pos_rank < 0) ? (pos_w + 1u) : 3u;
+                } else if (lv == 2) {
+                    d_bits = 2u;
+                }
+                if (diff256 <= 0 || uint32_t(diff256) * qstep2 <= ((lam * d_bits) << 8))
+                    --lv;
+            }
+            if (lv > 0) {
+                if (last_pos_rank < 0) last_pos_rank = int(sx + sy);
+                const int slv = c < 0 ? -lv : lv;
+                level[idx] = int16_t(slv);
+                deq[idx] = (side == 8) ? hevc_dequant_8x8(slv, ds, q_div) : hevc_dequant_4x4(slv, ds, q_div);
+                ++nz;
+            } else {
+                level[idx] = 0;
+                deq[idx] = 0;
+            }
+        }
+    }
+    return nz;
+}
+
 struct ScalarMath {
+    __attribute__((noinline))
     unsigned tx_quant_inv_4x4(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_dst, bool is_inter = false) const {
         int tmp[16], coeff[16];
         if (!is_dst) {
-            // Exact H.265 4x4 DCT-II even/odd butterfly.
+            // Exact H.265 4x4 DCT-II even/odd butterfly (4 muls/line instead of 16).
             for (int r = 0; r < 4; ++r) {
                 const int x0 = res[r * 4 + 0], x1 = res[r * 4 + 1];
                 const int x2 = res[r * 4 + 2], x3 = res[r * 4 + 3];
@@ -112,23 +196,30 @@ struct ScalarMath {
                 coeff[12 + c] = (55 * x0 - 84 * x1 + 74 * x2 - 29 * x3 + 128) >> 8;
             }
         }
-        const int q_div = qp / 6;
-        const int q_rem = qp % 6;
-        const int qbits = 19 + q_div;
-        const int qoff = (is_inter ? 85 : 171) << (qbits - 9);
-        const int qs = fwd_scale[q_rem];
-        const int ds = 16 * inv_scale[q_rem];
-        int deq[16];
+        int32_t deq[16];
         unsigned nz = 0, col_mask = 0;
-        for (int i = 0; i < 16; ++i) {
-            const int lv = hevc_quant_32(coeff[i], qs, qoff, qbits);
-            level[i] = int16_t(lv);
-            if (lv != 0) {
-                ++nz;
-                col_mask |= (1u << (i & 3));
-                deq[i] = hevc_dequant_4x4(lv, ds, q_div);
-            } else {
-                deq[i] = 0;
+        if (is_dst) {
+            nz = hevc_rdoq_quant_dequant(coeff, level, deq, 4, qp, is_inter,
+                                         true,
+                                         false);
+            for (int i = 0; i < 16; ++i) if (deq[i]) col_mask |= (1u << (i & 3));
+        } else {
+            const int q_div = qp / 6;
+            const int q_rem = qp % 6;
+            const int qbits = 19 + q_div;
+            const int qoff = (is_inter ? 145 : 171) << (qbits - 9);
+            const int qs = fwd_scale[q_rem];
+            const int ds = 16 * inv_scale[q_rem];
+            for (int i = 0; i < 16; ++i) {
+                const int lv = hevc_quant_32(coeff[i], qs, qoff, qbits);
+                level[i] = int16_t(lv);
+                if (lv != 0) {
+                    ++nz;
+                    col_mask |= (1u << (i & 3));
+                    deq[i] = hevc_dequant_4x4(lv, ds, q_div);
+                } else {
+                    deq[i] = 0;
+                }
             }
         }
         if (nz == 0) {
@@ -210,9 +301,10 @@ struct ScalarMath {
             nz[q] = tx_quant_inv_8x8(res[q], lv[q], rec[q], qp, is_inter);
     }
 
+    __attribute__((noinline))
     unsigned tx_quant_inv_8x8(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_inter = false) const {
-        // Exact H.265 8x8 DCT-II even/odd butterfly.
+        // Exact H.265 8x8 DCT-II even/odd butterfly decomposition.
         int tmp[64], coeff[64];
         for (int r = 0; r < 8; ++r) {
             const int16_t *x = res + r * 8;
@@ -246,24 +338,13 @@ struct ScalarMath {
             coeff[40 + c] = (o0 * 50 - o1 * 89 + o2 * 18 + o3 * 75 + 256) >> 9;
             coeff[56 + c] = (o0 * 18 - o1 * 50 + o2 * 75 - o3 * 89 + 256) >> 9;
         }
-        const int q_div = qp / 6;
-        const int q_rem = qp % 6;
-        const int qbits = 18 + q_div;
-        const int qoff = (is_inter ? 85 : 171) << (qbits - 9);
-        const int qs = fwd_scale[q_rem];
-        const int ds = 16 * inv_scale[q_rem];
-        int deq[64];
-        unsigned nz = 0, col_mask = 0;
-        for (int i = 0; i < 64; ++i) {
-            const int lv = hevc_quant_32(coeff[i], qs, qoff, qbits);
-            level[i] = int16_t(lv);
-            if (lv != 0) {
-                ++nz;
-                col_mask |= (1u << (i & 7));
-                deq[i] = hevc_dequant_8x8(lv, ds, q_div);
-            } else {
-                deq[i] = 0;
-            }
+        int32_t deq[64];
+        unsigned nz = hevc_rdoq_quant_dequant(coeff, level, deq, 8, qp, is_inter,
+                                              true,
+                                              false);
+        unsigned col_mask = 0;
+        if (nz) {
+            for (int i = 0; i < 64; ++i) if (deq[i]) col_mask |= (1u << (i & 7));
         }
         if (nz == 0) {
             for (int i = 0; i < 64; ++i) rec_res[i] = 0;
@@ -325,23 +406,6 @@ struct ScalarMath {
     void finish() const {}
 };
 
-constexpr uint32_t rdo_lambda[52] = {
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 2, 2, 3, 3, 4, 5, 7,
-    8, 11, 13, 17, 21, 27, 34, 43, 54, 68,
-    86, 108, 136, 171, 216, 272, 343, 432, 544, 686,
-    864, 1089, 1372, 1728, 2178, 2744, 3457, 4356, 5488, 6914,
-    8712, 10976
-};
 
-// SAD-domain lambda (~sqrt(rdo_lambda)) for integer ME cost.
-constexpr uint32_t sad_lambda[52] = {
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
-    3, 3, 4, 4, 5, 5, 6, 7, 7, 8,
-    9, 10, 12, 13, 15, 16, 19, 21, 23, 26,
-    29, 33, 37, 42, 47, 52, 59, 66, 74, 83,
-    93, 105
-};
 
 }  // namespace hevcenc

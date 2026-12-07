@@ -114,89 +114,52 @@ public:
     }
 
     void scale_ac(Record &record, int blocks[24][16], int luma, int chroma) {
-        const unsigned s_luma = 15 + unsigned(luma) / 6;
         const unsigned s_chroma = 15 + unsigned(chroma) / 6;
-        const int luma_bias = 1 << (s_luma - 1);
-        const int chroma_bias = 1 << (s_chroma - 1);
-        const int luma_fac = 1 << (luma / 6);
         const int chroma_fac = 1 << (chroma / 6);
-        int lm[16], ld[16], cm[16], cd[16];
+        int cm[16], cd[16];
         for (unsigned i = 0; i < 16; ++i) {
             const unsigned c = cls_lut[i];
-            lm[i] = multiplier[luma % 6][c];
-            ld[i] = inverse_multiplier[luma % 6][c] * luma_fac;
             cm[i] = multiplier[chroma % 6][c];
             cd[i] = inverse_multiplier[chroma % 6][c] * chroma_fac;
         }
-        for (unsigned b = 0; b < 24; ++b) {
-            const bool is_y = b < 16;
-            const unsigned shift = is_y ? s_luma : s_chroma;
-            const int bias = is_y ? luma_bias : chroma_bias;
-            const int *m_row = is_y ? lm : cm;
-            const int *deq_row = is_y ? ld : cd;
+        for (unsigned b = 0; b < 16; ++b)
+            rdoq_block_luma(record.ac[b], blocks[b], record.nz[b], 1, luma, 341u);
+        for (unsigned b = 16; b < 24; ++b) {
             int *blk = blocks[b];
             int16_t *ac = record.ac[b];
             ac[0] = 0;
             unsigned nz = 0;
             for (unsigned i = 1; i < 16; ++i) {
-                const int v = blk[i];
-                const int mv = v >> 31;
-                const int av = (v ^ mv) - mv;
-                const int a = (av * m_row[i] + bias) >> shift;
-                if (a) {
-                    const int level = level_bound((a ^ mv) - mv);
-                    ac[i] = int16_t(level);
-                    ++nz;
-                    blk[i] = level * deq_row[i];
-                } else {
-                    ac[i] = 0;
-                    blk[i] = 0;
-                }
+                const int level = quantize(blk[i], cm[i], s_chroma);
+                ac[i] = int16_t(level);
+                nz += level != 0;
+                blk[i] = level * cd[i];
             }
             record.nz[b] = uint8_t(nz);
         }
     }
 
     void scale_inter(Record &record, int blocks[24][16], int luma, int chroma) {
-        const unsigned s_luma = 15 + unsigned(luma) / 6;
         const unsigned s_chroma = 15 + unsigned(chroma) / 6;
-        const int luma_bias = 1 << (s_luma - 1);
-        const int chroma_bias = 1 << (s_chroma - 1);
-        const int luma_fac = 1 << (luma / 6);
         const int chroma_fac = 1 << (chroma / 6);
-        int lm[16], ld[16], cm[16], cd[16];
+        int cm[16], cd[16];
         for (unsigned i = 0; i < 16; ++i) {
             const unsigned c = cls_lut[i];
-            lm[i] = multiplier[luma % 6][c];
-            ld[i] = inverse_multiplier[luma % 6][c] * luma_fac;
             cm[i] = multiplier[chroma % 6][c];
             cd[i] = inverse_multiplier[chroma % 6][c] * chroma_fac;
         }
-        for (unsigned b = 0; b < 24; ++b) {
-            const bool is_y = b < 16;
-            const unsigned shift = is_y ? s_luma : s_chroma;
-            const int bias = is_y ? luma_bias : chroma_bias;
-            const int *m_row = is_y ? lm : cm;
-            const int *deq_row = is_y ? ld : cd;
-            const unsigned start = is_y ? 0 : 1;
+        for (unsigned b = 0; b < 16; ++b)
+            rdoq_block_luma(record.ac[b], blocks[b], record.nz[b], 0, luma, 256u);
+        for (unsigned b = 16; b < 24; ++b) {
             int *blk = blocks[b];
             int16_t *ac = record.ac[b];
-            if (start) ac[0] = 0;
+            ac[0] = 0;
             unsigned nz = 0;
-            for (unsigned i = start; i < 16; ++i) {
-                const int v = blk[i];
-                const int mv = v >> 31;
-                const int av = (v ^ mv) - mv;
-                const int a = (av * m_row[i] + bias) >> shift;
-                if (a) {
-                    const int level = level_bound((a ^ mv) - mv);
-                    ac[i] = int16_t(level);
-                    ++nz;
-                    blk[i] = level * deq_row[i];
-                } else {
-                    ac[i] = 0;
-                    blk[i] = 0;
-                }
+            for (unsigned i = 1; i < 16; ++i) {
+                const int level = quantize_chroma_inter(blk[i], cm[i], s_chroma);
+                ac[i] = int16_t(level);
+                nz += level != 0;
+                blk[i] = level * cd[i];
             }
             record.nz[b] = uint8_t(nz);
         }

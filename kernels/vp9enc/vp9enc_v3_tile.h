@@ -1,0 +1,1169 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Xylolabs
+
+/* Freestanding VP9 Profile 0 shared structures, MV refs, MC/ME, LF edge, and tile writer.
+ * Compatible with both C (hosted reference) and C++ (Tensix RV32 kernels). */
+#ifndef VP9ENC_V3_TILE_H
+#define VP9ENC_V3_TILE_H
+
+#include <stdint.h>
+#include <string.h>
+
+#ifndef VP9ENC_NO_TILE_WRITER
+#include "vp9enc_v3_tables.h"
+#endif
+
+/* Reuse Vp9V5Mv, Vp9V5SbMiMeta, Vp9V5SbSource, Vp9V5RefWindow, tile_col_bounds, and clamp/prec helpers from vp9enc_v5_tile.h?
+ * Keep VP9 completely self-contained on top of vp9enc_tables.h, vp9enc_bool.h, vp9enc_math.h, vp9enc_v2_tables.h, vp9enc_v5_tables.h, vp9enc_v5_loop.h. */
+
+enum {
+    VP9V3_MAX_SB_COLS = 32,
+    VP9V3_MAX_PAD_COLS = 256,
+    VP9V3_REF_INTRA = 0,
+    VP9V3_REF_LAST = 1,
+    VP9V3_MODE_NEAREST = 10,
+    VP9V3_MODE_NEAR = 11,
+    VP9V3_MODE_ZERO = 12,
+    VP9V3_MODE_NEW = 13,
+    VP9V3_B8 = 0,
+    VP9V3_B16 = 1,
+    VP9V3_B32 = 2,
+    VP9V3_B64 = 3,
+    VP9V3_TX4 = 0,
+    VP9V3_TX8 = 1,
+    VP9V3_PART8_TH = 350,
+};
+
+/* 64-bit integer debt rate control state (64B aligned, identical to VP9). */
+typedef struct __attribute__((aligned(64))) {
+    int64_t debt;
+    int64_t rem;
+    uint32_t cur_qindex;
+    uint32_t last_committed_tag;
+    uint32_t pad[10];
+} Vp9V3RateControl;
+
+static inline void vp9v3_rc_init(Vp9V3RateControl *rc, uint32_t init_q)
+{
+    rc->debt = 0; rc->rem = 0;
+    rc->cur_qindex = init_q < 4u ? 4u : (init_q > 255u ? 255u : init_q);
+    rc->last_committed_tag = 0u;
+    for (int i = 0; i < 10; ++i) rc->pad[i] = 0u;
+}
+
+static inline void vp9v3_rc_commit(
+    Vp9V3RateControl *rc, uint32_t frame_tag, uint32_t committed_payload_bytes,
+    uint64_t target_bit_s, uint32_t cadence_num, uint32_t cadence_den)
+{
+    if (target_bit_s == 0ULL || frame_tag == rc->last_committed_tag) return;
+    int64_t num = rc->rem + (int64_t)target_bit_s * (int64_t)cadence_den;
+    int64_t T = num / (int64_t)cadence_num;
+    int64_t rem = num % (int64_t)cadence_num;
+    int64_t debt = rc->debt + (int64_t)committed_payload_bytes * 8LL - T;
+    int64_t max_debt = 8LL * T;
+    if (debt > max_debt) debt = max_debt;
+    if (debt < -max_debt) debt = -max_debt;
+    int32_t next_q = (int32_t)rc->cur_qindex;
+    if (debt > 2LL * T) next_q += 4;
+    else if (debt < -2LL * T) next_q -= 4;
+    if (next_q < 4) next_q = 4;
+    if (next_q > 255) next_q = 255;
+    rc->debt = debt; rc->rem = rem; rc->cur_qindex = (uint32_t)next_q; rc->last_committed_tag = frame_tag;
+}
+
+typedef struct {
+    int16_t row;
+    int16_t col;
+} Vp9V3Mv;
+
+/* 384 B per-SB MI metadata (64B aligned, fits in MI_SLOT_BYTES = 512 B). */
+typedef struct __attribute__((aligned(64))) {
+    uint8_t mode[64];
+    uint8_t ref[64];
+    int16_t mv_row[64];
+    int16_t mv_col[64];
+} Vp9V3SbMiMeta;
+
+/* 20,480 B (20 * 1024 B) per-SB DRAM record: Page 0 = header + border pixels + MI/block meta,
+ * Pages 1..12 = levels, Pages 13..18 = recon, Page 19 = LF sync. */
+typedef struct __attribute__((aligned(64))) {
+    /* Page 0 (bytes 0..1023) */
+    uint32_t ready;
+    uint32_t sby;
+    uint32_t sbx;
+    uint32_t pad_hdr[13];           /* 64 B */
+    uint8_t bottom_y[64];           /* 64 B (offset 64) */
+    uint8_t bottom_u[32];           /* 32 B */
+    uint8_t bottom_v[32];           /* 32 B */
+    uint8_t right_y[64];            /* 64 B (offset 192) */
+    uint8_t right_u[32];            /* 32 B */
+    uint8_t right_v[32];            /* 32 B */
+    Vp9V3SbMiMeta mi;               /* 384 B (offset 320, 64B aligned) */
+    uint8_t bsize[64];              /* 64 B (offset 704): VP9V3_B8/B16/B32/B64 */
+    uint8_t skip[64];               /* 64 B (offset 768) */
+    uint8_t tx_size[64];            /* 64 B (offset 832): VP9V3_TX4/TX8 */
+    uint8_t uv_mode[64];            /* 64 B (offset 896) */
+    uint8_t pad_p0[64];             /* 64 B (offset 960 -> 1024 B) */
+    /* Pages 1..12 (bytes 1024..13311) */
+    int16_t levels_y[8][8][64];     /* 8192 B (offset 1024) */
+    int16_t levels_u[4][4][64];     /* 2048 B (offset 9216): 8x8 or 4x 4x4 packed */
+    int16_t levels_v[4][4][64];     /* 2048 B (offset 11264) */
+    /* Pages 13..18 (bytes 13312..19455) */
+    uint8_t recon_y[64 * 64];       /* 4096 B (offset 13312) */
+    uint8_t recon_u[32 * 32];       /* 1024 B (offset 17408) */
+    uint8_t recon_v[32 * 32];       /* 1024 B (offset 18432) */
+    /* Page 19 (bytes 19456..20479) */
+    uint8_t lf_page[1024];          /* 1024 B (offset 19456) */
+} Vp9V3SbRecord;
+
+typedef struct __attribute__((aligned(64))) {
+    uint8_t y[64 * 64];
+    uint8_t u[32 * 32];
+    uint8_t v[32 * 32];
+} Vp9V3SbSource;
+
+/* Padded ref window around one 64x64 SB: Y [-19..+84] (104x104), UV [-11..+44] (56x56). */
+typedef struct __attribute__((aligned(64))) {
+    uint8_t y[104 * 104];
+    uint8_t u[56 * 56];
+    uint8_t v[56 * 56];
+} Vp9V3RefWindow;
+
+/* Multi-tile column partition (VP9 §6.2.15, up to 4 tile cols on 720p/1080p, 1 on CIF). */
+static inline unsigned vp9v3_log2_tile_cols(unsigned sb_cols)
+{
+    unsigned min_l2 = 0u, max_l2 = 0u;
+    while ((64u << min_l2) < sb_cols) ++min_l2;
+    while ((sb_cols >> (max_l2 + 1u)) >= 4u) ++max_l2;
+    unsigned want = (sb_cols >= 16u) ? 2u : (sb_cols >= 8u) ? 1u : 0u;
+    if (want < min_l2) want = min_l2;
+    if (want > max_l2) want = max_l2;
+    return want;
+}
+
+static inline void vp9v3_tile_col_bounds(unsigned sb_cols, unsigned l2tc, unsigned tc,
+                                         unsigned *sb_x0, unsigned *sb_x1)
+{
+    unsigned shift = l2tc;
+    *sb_x0 = (tc * sb_cols) >> shift;
+    *sb_x1 = ((tc + 1u) * sb_cols) >> shift;
+}
+
+static inline unsigned vp9v3_mode_tx_type(unsigned mode)
+{
+    if (mode == 1u) return 1u; /* V_PRED -> ADST_DCT */
+    if (mode == 2u) return 2u; /* H_PRED -> DCT_ADST */
+    if (mode == 9u) return 3u; /* TM_PRED -> ADST_ADST */
+    return 0u;                 /* DC_PRED / inter -> DCT_DCT */
+}
+
+static inline int32_t vp9v3_clamp_i32(int32_t v, int32_t lo, int32_t hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline Vp9V3Mv vp9v3_clamp_mv(unsigned mi_rows, unsigned mi_cols,
+                                     unsigned r, unsigned c, unsigned bh_mi, unsigned bw_mi,
+                                     Vp9V3Mv mv, int border_q3)
+{
+    int min_r = -((int)((r + bh_mi) * 8u) * 8 + border_q3);
+    int max_r = ((int)((mi_rows - r) * 8u) * 8 + border_q3);
+    int min_c = -((int)((c + bw_mi) * 8u) * 8 + border_q3);
+    int max_c = ((int)((mi_cols - c) * 8u) * 8 + border_q3);
+    Vp9V3Mv out;
+    out.row = (int16_t)vp9v3_clamp_i32(mv.row, min_r, max_r);
+    out.col = (int16_t)vp9v3_clamp_i32(mv.col, min_c, max_c);
+    return out;
+}
+
+static inline Vp9V3Mv vp9v3_best_prec(unsigned mi_rows, unsigned mi_cols,
+                                      unsigned r, unsigned c, unsigned bh_mi, unsigned bw_mi,
+                                      int allow_hp, Vp9V3Mv mv)
+{
+    Vp9V3Mv out = vp9v3_clamp_mv(mi_rows, mi_cols, r, c, bh_mi, bw_mi, mv, 128);
+    if (!allow_hp || (out.row <= -64 || out.row >= 64 || out.col <= -64 || out.col >= 64)) {
+        out.row = (int16_t)((out.row / 2) * 2);
+        out.col = (int16_t)((out.col / 2) * 2);
+    }
+    return out;
+}
+
+/* VP9 Section 6.5.1 exact mv_ref_blocks offsets for 8x8, 16x16, 32x32, 64x64. */
+static const int8_t vp9v3_mv_off[4][8][2] = {
+    {{-1,0},{0,-1},{-1,-1},{-2,0},{0,-2},{-2,-1},{-1,-2},{-2,-2}},   /* 8x8 */
+    {{-1,0},{0,-1},{-1,1},{1,-1},{-1,-1},{-3,0},{0,-3},{-3,-3}},     /* 16x16 */
+    {{-1,1},{1,-1},{-1,2},{2,-1},{-1,-1},{-3,0},{0,-3},{-3,-3}},     /* 32x32 */
+    {{-1,3},{3,-1},{-1,4},{4,-1},{-1,-1},{-1,0},{0,-1},{-1,6}}       /* 64x64 */
+};
+
+/* Worker-side exact MV candidate finder using current SB + above/left/above-left/prev SB MI metas. */
+static __attribute__((noinline, unused)) unsigned vp9v3_find_mv_cands_sb(
+    const Vp9V3SbMiMeta *cur_mi, const Vp9V3SbMiMeta *above_mi,
+    const Vp9V3SbMiMeta *left_mi, const Vp9V3SbMiMeta *above_left_mi,
+    const Vp9V3SbMiMeta *prev_mi, int use_prev_mvs, int allow_hp,
+    unsigned mi_rows, unsigned mi_cols, unsigned t_sbx0, unsigned t_sbx1,
+    unsigned sb_x, unsigned sb_y,
+    unsigned bx_mi, unsigned by_mi, unsigned bw_mi, unsigned bh_mi,
+    Vp9V3Mv out_base[2])
+{
+    static const uint8_t mode_weight[14] = {9,9,9,9,9,9,9,9,9,9,0,0,3,1};
+    static const uint8_t inter_ctx[19] = {2,3,4,1,3,0,0,0,0,5,5,0,5,0,0,0,0,0,6};
+    unsigned oi = (bw_mi == 1u) ? 0u : (bw_mi == 2u) ? 1u : (bw_mi == 4u) ? 2u : 3u;
+    const int8_t (*offs)[2] = vp9v3_mv_off[oi];
+    int t_c0 = (int)(t_sbx0 * 8u);
+    int t_c1 = (int)(t_sbx1 * 8u < mi_cols ? t_sbx1 * 8u : mi_cols);
+    int gr = (int)(sb_y * 8u + by_mi), gc = (int)(sb_x * 8u + bx_mi);
+    Vp9V3Mv list[2] = {{0, 0}, {0, 0}};
+    unsigned count = 0u, mode_sum = 0u;
+
+    for (int i = 0; i < 8; ++i) {
+        int nr = gr + offs[i][0], nc = gc + offs[i][1];
+        if (nr < 0 || nc < t_c0 || nr >= (int)mi_rows || nc >= t_c1) continue;
+        int lr = nr - (int)(sb_y * 8u), lc = nc - (int)(sb_x * 8u);
+        const Vp9V3SbMiMeta *src = 0;
+        int fr = lr, fc = lc;
+        if (lr >= 0 && lc >= 0) { src = cur_mi; }
+        else if (lr < 0 && lc >= 0) { src = above_mi; fr = lr + 8; }
+        else if (lr >= 0 && lc < 0) { src = left_mi; fc = lc + 8; }
+        else { src = above_left_mi; fr = lr + 8; fc = lc + 8; }
+        if (!src || fr < 0 || fr >= 8 || fc < 0 || fc >= 8) continue;
+        unsigned idx = (unsigned)fr * 8u + (unsigned)fc;
+        if (i < 2) mode_sum += mode_weight[src->mode[idx]];
+        if (src->ref[idx] == VP9V3_REF_LAST && count < 2u) {
+            Vp9V3Mv nmv = { src->mv_row[idx], src->mv_col[idx] };
+            if (count == 0u || list[0].row != nmv.row || list[0].col != nmv.col)
+                list[count++] = nmv;
+        }
+    }
+    if (use_prev_mvs && prev_mi && count < 2u) {
+        unsigned idx = by_mi * 8u + bx_mi;
+        if (prev_mi->ref[idx] == VP9V3_REF_LAST) {
+            Vp9V3Mv pmv = { prev_mi->mv_row[idx], prev_mi->mv_col[idx] };
+            if (count == 0u || list[0].row != pmv.row || list[0].col != pmv.col)
+                list[count++] = pmv;
+        }
+    }
+    for (unsigned i = 0u; i < 2u; ++i) {
+        list[i] = vp9v3_clamp_mv(mi_rows, mi_cols, (unsigned)gr, (unsigned)gc, bh_mi, bw_mi, list[i], 128);
+        out_base[i] = vp9v3_best_prec(mi_rows, mi_cols, (unsigned)gr, (unsigned)gc, bh_mi, bw_mi, allow_hp, list[i]);
+    }
+    return inter_ctx[mode_sum];
+}
+
+/* ==================== WORKER MC / ME / LF HELPERS ==================== */
+#ifndef VP9ENC_NO_MC_ME
+
+static inline uint32_t vp9v3_est_mv_comp_bits(int diff, int allow_hp)
+{
+    if (diff == 0) return 0u;
+    uint32_t mag = (uint32_t)(diff < 0 ? -diff : diff);
+    uint32_t m = (mag - 1u) >> 3;
+    uint32_t hb = allow_hp ? 1u : 0u;
+    if (m < 2u) return 5u + hb;
+    uint32_t cls = 0u, t = m;
+    while (t >= 2u) { t >>= 1; ++cls; }
+    return 6u + hb + 2u * cls;
+}
+
+static inline uint32_t vp9v3_est_mv_diff_bits(Vp9V3Mv mv, Vp9V3Mv pred, int allow_hp)
+{
+    return 2u + vp9v3_est_mv_comp_bits(mv.row - pred.row, allow_hp)
+              + vp9v3_est_mv_comp_bits(mv.col - pred.col, allow_hp);
+}
+
+/* Exact VP9 8-tap regular MC for arbitrary WxH block inside padded ref window (Y: 104x104 off=19, UV: 56x56 off=11). */
+static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_luma_win(
+    uint8_t *dst, unsigned W, unsigned H, const uint8_t ref_y[104 * 104],
+    unsigned lx0, unsigned ly0, int mv_row_q3, int mv_col_q3, uint8_t *im)
+{
+    int dy = mv_row_q3 >> 3, fy = (mv_row_q3 & 7) << 1;
+    int dx = mv_col_q3 >> 3, fx = (mv_col_q3 & 7) << 1;
+    int by = (int)ly0 + 19 + dy, bx = (int)lx0 + 19 + dx;
+    if (fx == 0 && fy == 0) {
+        for (unsigned r = 0u; r < H; ++r) {
+            memcpy(dst + r * W, ref_y + (by + (int)r) * 104 + bx, W);
+        }
+        return;
+    }
+    const int16_t *tx = vp9enc_v5_subpel_taps[fx];
+    const int16_t *ty = vp9enc_v5_subpel_taps[fy];
+    int r0 = fy ? -3 : 0, r1 = fy ? (int)H + 4 : (int)H;
+    if (fx == 0) {
+        for (int r = r0; r < r1; ++r) {
+            memcpy(im + (r - r0) * (int)W, ref_y + (by + r) * 104 + bx, W);
+        }
+    } else {
+        int t0 = tx[0], t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6], t7 = tx[7];
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t *sr = ref_y + (by + r) * 104 + bx - 3;
+            uint8_t *ir = im + (r - r0) * (int)W;
+            for (unsigned c = 0u; c < W; ++c) {
+                int s = sr[c] * t0 + sr[c + 1u] * t1 + sr[c + 2u] * t2 + sr[c + 3u] * t3
+                      + sr[c + 4u] * t4 + sr[c + 5u] * t5 + sr[c + 6u] * t6 + sr[c + 7u] * t7;
+                int v = (s + 64) >> 7;
+                ir[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+    }
+    if (fy == 0) {
+        memcpy(dst, im, W * H);
+    } else {
+        int t0 = ty[0], t1 = ty[1], t2 = ty[2], t3 = ty[3], t4 = ty[4], t5 = ty[5], t6 = ty[6], t7 = ty[7];
+        for (unsigned r = 0u; r < H; ++r) {
+            const uint8_t *i0 = im + r * W;
+            const uint8_t *i1 = i0 + W, *i2 = i1 + W, *i3 = i2 + W;
+            const uint8_t *i4 = i3 + W, *i5 = i4 + W, *i6 = i5 + W, *i7 = i6 + W;
+            uint8_t *dr = dst + r * W;
+            for (unsigned c = 0u; c < W; ++c) {
+                int s = i0[c] * t0 + i1[c] * t1 + i2[c] * t2 + i3[c] * t3
+                      + i4[c] * t4 + i5[c] * t5 + i6[c] * t6 + i7[c] * t7;
+                int v = (s + 64) >> 7;
+                dr[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+    }
+}
+
+static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_chroma_win(
+    uint8_t *dst, unsigned W, unsigned H, const uint8_t ref_c[56 * 56],
+    unsigned clx0, unsigned cly0, int mv_row_q3, int mv_col_q3, uint8_t *im)
+{
+    int dy = mv_row_q3 >> 4, fy = mv_row_q3 & 15;
+    int dx = mv_col_q3 >> 4, fx = mv_col_q3 & 15;
+    int by = (int)cly0 + 11 + dy, bx = (int)clx0 + 11 + dx;
+    if (fx == 0 && fy == 0) {
+        for (unsigned r = 0u; r < H; ++r) {
+            memcpy(dst + r * W, ref_c + (by + (int)r) * 56 + bx, W);
+        }
+        return;
+    }
+    const int16_t *tx = vp9enc_v5_subpel_taps[fx];
+    const int16_t *ty = vp9enc_v5_subpel_taps[fy];
+    int r0 = fy ? -3 : 0, r1 = fy ? (int)H + 4 : (int)H;
+    if (fx == 0) {
+        for (int r = r0; r < r1; ++r) {
+            memcpy(im + (r - r0) * (int)W, ref_c + (by + r) * 56 + bx, W);
+        }
+    } else {
+        int t0 = tx[0], t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6], t7 = tx[7];
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t *sr = ref_c + (by + r) * 56 + bx - 3;
+            uint8_t *ir = im + (r - r0) * (int)W;
+            for (unsigned c = 0u; c < W; ++c) {
+                int s = sr[c] * t0 + sr[c + 1u] * t1 + sr[c + 2u] * t2 + sr[c + 3u] * t3
+                      + sr[c + 4u] * t4 + sr[c + 5u] * t5 + sr[c + 6u] * t6 + sr[c + 7u] * t7;
+                int v = (s + 64) >> 7;
+                ir[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+    }
+    if (fy == 0) {
+        memcpy(dst, im, W * H);
+    } else {
+        int t0 = ty[0], t1 = ty[1], t2 = ty[2], t3 = ty[3], t4 = ty[4], t5 = ty[5], t6 = ty[6], t7 = ty[7];
+        for (unsigned r = 0u; r < H; ++r) {
+            const uint8_t *i0 = im + r * W;
+            const uint8_t *i1 = i0 + W, *i2 = i1 + W, *i3 = i2 + W;
+            const uint8_t *i4 = i3 + W, *i5 = i4 + W, *i6 = i5 + W, *i7 = i6 + W;
+            uint8_t *dr = dst + r * W;
+            for (unsigned c = 0u; c < W; ++c) {
+                int s = i0[c] * t0 + i1[c] * t1 + i2[c] * t2 + i3[c] * t3
+                      + i4[c] * t4 + i5[c] * t5 + i6[c] * t6 + i7[c] * t7;
+                int v = (s + 64) >> 7;
+                dr[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+    }
+}
+
+static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_int_win(
+    const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
+    unsigned lx0, unsigned ly0, unsigned lw, unsigned lh, int dy, int dx)
+{
+    uint32_t sad = 0u;
+    int by = (int)ly0 + 19 + dy, bx = (int)lx0 + 19 + dx;
+    for (unsigned r = 0u; r < lh; ++r) {
+        const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+        const uint8_t *p = ref_y + (by + (int)r) * 104 + bx;
+        for (unsigned c = 0u; c < lw; ++c) {
+            int d = (int)s[c] - (int)p[c];
+            sad += (uint32_t)(d < 0 ? -d : d);
+        }
+    }
+    return sad;
+}
+
+static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
+    const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
+    unsigned lx0, unsigned ly0, unsigned lw, unsigned lh, int mv_r, int mv_c)
+{
+    int dy = mv_r >> 3, fy = mv_r & 7;
+    int dx = mv_c >> 3, fx = mv_c & 7;
+    if (!fx && !fy) return vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, dy, dx);
+    int w00 = (8 - fx) * (8 - fy), w01 = fx * (8 - fy), w10 = (8 - fx) * fy, w11 = fx * fy;
+    int by = (int)ly0 + 19 + dy, bx = (int)lx0 + 19 + dx;
+    uint32_t sad = 0u;
+    for (unsigned r = 0u; r < lh; ++r) {
+        const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+        const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+        const uint8_t *r1 = r0 + 104;
+        for (unsigned c = 0u; c < lw; ++c) {
+            int p = (w00 * r0[c] + w01 * r0[c + 1u] + w10 * r1[c] + w11 * r1[c + 1u] + 32) >> 6;
+            int d = (int)s[c] - p;
+            sad += (uint32_t)(d < 0 ? -d : d);
+        }
+    }
+    return sad;
+}
+
+/* Fast hierarchical diamond + 4-dir subpel ME (hierarchical diamond and bilinear subpel). */
+static __attribute__((noinline, optimize("Os"))) Vp9V3Mv vp9v3_search_mv_win(
+    const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
+    unsigned lx0, unsigned ly0, unsigned lw, unsigned lh,
+    Vp9V3Mv pred, uint32_t ac_q, int allow_hp, int enable_subpel)
+{
+    uint32_t mv_lam = (ac_q >> 3) + 1u;
+    if (lw == 8u) mv_lam = (mv_lam * 2u) / 3u;
+    int bx = vp9v3_clamp_i32((pred.col + (pred.col >= 0 ? 4 : -4)) / 8, -16, 16);
+    int by = vp9v3_clamp_i32((pred.row + (pred.row >= 0 ? 4 : -4)) / 8, -16, 16);
+    Vp9V3Mv cand = { (int16_t)(by * 8), (int16_t)(bx * 8) };
+    uint32_t best_c = vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, by, bx)
+                    + mv_lam * vp9v3_est_mv_diff_bits(cand, pred, allow_hp);
+    Vp9V3Mv z = {0, 0};
+    uint32_t zc = vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, 0, 0)
+                + mv_lam * vp9v3_est_mv_diff_bits(z, pred, allow_hp);
+    if (zc < best_c) { best_c = zc; bx = 0; by = 0; }
+
+    static const int8_t d4[4][2] = {{-1,0},{1,0},{0,-1},{0,1}};
+    int s0 = (lw >= 16u) ? 4 : 2;
+    for (int step = s0; step >= 1; step >>= 1) {
+        int max_it = (step == 1) ? 3 : 2;
+        for (int it = 0; it < max_it; ++it) {
+            int imp = 0, cx = bx, cy = by;
+            for (int d = 0; d < 4; ++d) {
+                int nx = cx + d4[d][0] * step, ny = cy + d4[d][1] * step;
+                if (nx < -16 || nx > 16 || ny < -16 || ny > 16) continue;
+                Vp9V3Mv m = { (int16_t)(ny * 8), (int16_t)(nx * 8) };
+                uint32_t c = vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, ny, nx)
+                           + mv_lam * vp9v3_est_mv_diff_bits(m, pred, allow_hp);
+                if (c < best_c) { best_c = c; bx = nx; by = ny; imp = 1; }
+            }
+            if (!imp) break;
+        }
+    }
+    int best_r = by * 8, best_c_q3 = bx * 8;
+    if (enable_subpel) {
+        int steps[3] = {4, 2, 1};
+        int nst = (allow_hp && lw >= 16u) ? 3 : 2;
+        for (int s = 0; s < nst; ++s) {
+            int st = steps[s], cr = best_r, cc = best_c_q3;
+            for (int d = 0; d < 4; ++d) {
+                int nr = cr + d4[d][1] * st, nc = cc + d4[d][0] * st;
+                if (nr < -128 || nr > 128 || nc < -128 || nc > 128) continue;
+                Vp9V3Mv m = { (int16_t)nr, (int16_t)nc };
+                uint32_t c = vp9v3_sad_bilin_win(src_y, ref_y, lx0, ly0, lw, lh, nr, nc)
+                           + mv_lam * vp9v3_est_mv_diff_bits(m, pred, allow_hp);
+                if (c < best_c) { best_c = c; best_r = nr; best_c_q3 = nc; }
+            }
+        }
+    }
+    Vp9V3Mv out = { (int16_t)best_r, (int16_t)best_c_q3 };
+    return out;
+}
+
+/* Exact VP9 Spec §8.8.1 1D loop filter edge (kind: 0=4-tap, 1=8-tap). */
+static __attribute__((noinline, optimize("Os"))) void vp9v3_filter_edge_1d(
+    uint8_t *q, int step, int limit, int blimit, int thresh, int kind)
+{
+    int p0 = q[-step], q0 = q[0];
+    int p1 = q[-2 * step], q1 = q[step];
+    int p2 = q[-3 * step], q2 = q[2 * step];
+    int p3 = q[-4 * step], q3 = q[3 * step];
+    int a0 = p0 - q0; if (a0 < 0) a0 = -a0;
+    int a1 = p1 - q1; if (a1 < 0) a1 = -a1;
+    if (2 * a0 + (a1 >> 1) > blimit) return;
+    int d32 = p3 - p2; if (d32 < 0) d32 = -d32;
+    int d21 = p2 - p1; if (d21 < 0) d21 = -d21;
+    int d10 = p1 - p0; if (d10 < 0) d10 = -d10;
+    int e10 = q1 - q0; if (e10 < 0) e10 = -e10;
+    int e21 = q2 - q1; if (e21 < 0) e21 = -e21;
+    int e32 = q3 - q2; if (e32 < 0) e32 = -e32;
+    if (d32 > limit || d21 > limit || d10 > limit || e10 > limit || e21 > limit || e32 > limit) return;
+    if (kind >= 1) {
+        int dp2 = p2 - p0; if (dp2 < 0) dp2 = -dp2;
+        int dp3 = p3 - p0; if (dp3 < 0) dp3 = -dp3;
+        int dq2 = q2 - q0; if (dq2 < 0) dq2 = -dq2;
+        int dq3 = q3 - q0; if (dq3 < 0) dq3 = -dq3;
+        if (d10 <= 1 && dp2 <= 1 && dp3 <= 1 && e10 <= 1 && dq2 <= 1 && dq3 <= 1) {
+            q[-3 * step] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+            q[-2 * step] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+            q[-step]     = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+            q[0]         = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+            q[step]      = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
+            q[2 * step]  = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
+            return;
+        }
+    }
+    int hev = (d10 > thresh || e10 > thresh);
+    int diff = p1 - q1;
+    if (diff < -128) diff = -128; else if (diff > 127) diff = 127;
+    int f = (hev ? diff : 0) + 3 * (q0 - p0);
+    if (f < -128) f = -128; else if (f > 127) f = 127;
+    int f1 = (f + 4); if (f1 > 127) f1 = 127; f1 >>= 3;
+    int f2 = (f + 3); if (f2 > 127) f2 = 127; f2 >>= 3;
+    int np0 = p0 + f2; if (np0 < 0) np0 = 0; else if (np0 > 255) np0 = 255;
+    int nq0 = q0 - f1; if (nq0 < 0) nq0 = 0; else if (nq0 > 255) nq0 = 255;
+    q[-step] = (uint8_t)np0;
+    q[0] = (uint8_t)nq0;
+    if (!hev) {
+        int f3 = (f1 + 1) >> 1;
+        int np1 = p1 + f3; if (np1 < 0) np1 = 0; else if (np1 > 255) np1 = 255;
+        int nq1 = q1 - f3; if (nq1 < 0) nq1 = 0; else if (nq1 > 255) nq1 = 255;
+        q[-2 * step] = (uint8_t)np1;
+        q[step] = (uint8_t)nq1;
+    }
+}
+#endif /* VP9ENC_NO_MC_ME */
+
+/* ==================== BOOL CORE PROB ADAPTATION + TILE WRITER ==================== */
+#ifndef VP9ENC_NO_TILE_WRITER
+
+enum {
+    VP9V3_PROBS_COUNT = (int)sizeof(Vp9V3Probs),
+    VP9V3_PROBS_DRAM_BYTES = 3072, /* 3 * 1024 B: probs (2053 B) + saved (unused, probs IS saved) + prev_key */
+};
+
+/* Persistent DRAM probability state (3072 B = 3 pages, 64B aligned). */
+typedef struct __attribute__((aligned(64))) {
+    uint32_t prev_key;
+    uint32_t valid;
+    Vp9V3Probs probs;
+    uint8_t pad_tail[3072 - 8 - sizeof(Vp9V3Probs)];
+} Vp9V3ProbsState;
+
+/* Per-tile count buffer (16,448 B -> 17 pages, or compact uint16_t = 8,256 B = 9 pages). */
+typedef struct __attribute__((aligned(64))) {
+    uint16_t counts[sizeof(Vp9V3Probs)][2];
+    uint8_t pad[64 - ((sizeof(Vp9V3Probs) * 4) & 63)];
+} Vp9V3Counts;
+
+typedef struct {
+    Vp9V3Probs probs;
+    Vp9V3Counts counts;
+    int prev_key;
+} Vp9V3AdaptCtx;
+
+static inline void vp9v3_count_bit(Vp9V3AdaptCtx *ac, const uint8_t *p, unsigned bit, int do_adapt)
+{
+    if (!do_adapt || !ac) return;
+    uintptr_t base = (uintptr_t)&ac->probs;
+    uintptr_t ptr = (uintptr_t)p;
+    if (ptr >= base && ptr < base + sizeof(Vp9V3Probs)) {
+        uint16_t *slot = &ac->counts.counts[ptr - base][bit & 1u];
+        if (*slot < 65535u) ++(*slot);
+    }
+}
+
+static inline void vp9v3_be_write_c(Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, unsigned bit, const uint8_t *p, int do_adapt)
+{
+    vp9_be_write(be, bit, *p);
+    vp9v3_count_bit(ac, p, bit, do_adapt);
+}
+
+static __attribute__((noinline, optimize("Os"))) void vp9v3_adapt_probs(
+    Vp9V3Probs *probs, const uint32_t merged[][2], int is_key, int prev_key)
+{
+    uint8_t *out = (uint8_t *)probs;
+    const uint8_t *pre = is_key ? (const uint8_t *)&vp9enc_v3_defaults : (const uint8_t *)probs;
+    unsigned limit = is_key ? (unsigned)sizeof(probs->coef) : (unsigned)sizeof(Vp9V3Probs);
+    unsigned coef_factor = (!is_key && prev_key) ? 128u : 112u;
+    for (unsigned i = 0u; i < limit; ++i) {
+        uint32_t z = merged[i][0], o = merged[i][1];
+        unsigned sat = (i < sizeof(probs->coef)) ? 24u : 20u;
+        unsigned max_f = (i < sizeof(probs->coef)) ? coef_factor : 128u;
+        uint32_t tot = z + o;
+        unsigned wt = (max_f * (tot < sat ? tot : sat)) / sat;
+        unsigned obs = tot ? (unsigned)(((uint64_t)z * 256ULL + (tot >> 1)) / tot) : 128u;
+        if (obs < 1u) obs = 1u;
+        if (obs > 255u) obs = 255u;
+        out[i] = (uint8_t)(((unsigned)pre[i] * (256u - wt) + obs * wt + 128u) >> 8);
+    }
+}
+
+/* VP9 Section 6.2.1 uncompressed header (refresh_frame_context=1, frame_parallel_decoding_mode=0). */
+static __attribute__((noinline, optimize("Os"))) unsigned vp9v3_write_uncompressed_header(
+    uint8_t *buf, unsigned width, unsigned height, unsigned base_q_idx,
+    int is_key, unsigned lf_level, unsigned log2_tile_cols, int allow_hp_mv, unsigned comp_bytes)
+{
+    Vp9RawWriter bw;
+    vp9_raw_init(&bw, buf);
+    vp9_raw_put(&bw, 2u, 2u);               /* frame_marker */
+    vp9_raw_put(&bw, 0u, 2u);               /* profile 0 */
+    vp9_raw_put(&bw, 0u, 1u);               /* show_existing_frame = 0 */
+    vp9_raw_put(&bw, is_key ? 0u : 1u, 1u); /* frame_type */
+    vp9_raw_put(&bw, 1u, 1u);               /* show_frame = 1 */
+    vp9_raw_put(&bw, 0u, 1u);               /* error_resilient_mode = 0 */
+    if (is_key) {
+        vp9_raw_put(&bw, 0x49u, 8u); vp9_raw_put(&bw, 0x83u, 8u); vp9_raw_put(&bw, 0x42u, 8u);
+        vp9_raw_put(&bw, 0u, 3u);           /* color_space = 0 */
+        vp9_raw_put(&bw, 0u, 1u);           /* color_range = 0 */
+        vp9_raw_put(&bw, (width - 1u) & 0xffffu, 16u);
+        vp9_raw_put(&bw, (height - 1u) & 0xffffu, 16u);
+        vp9_raw_put(&bw, 0u, 1u);           /* render_and_frame_size_different = 0 */
+    } else {
+        vp9_raw_put(&bw, 0u, 2u);           /* reset_frame_context = 0 */
+        vp9_raw_put(&bw, 0x01u, 8u);        /* refresh_frame_flags = slot 0 */
+        for (unsigned i = 0u; i < 3u; ++i) { vp9_raw_put(&bw, i, 3u); vp9_raw_put(&bw, 0u, 1u); }
+        vp9_raw_put(&bw, 1u, 1u);           /* found_ref[0] = 1 (LAST slot 0 size) */
+        vp9_raw_put(&bw, 0u, 1u);           /* render_and_frame_size_different = 0 */
+        vp9_raw_put(&bw, allow_hp_mv ? 1u : 0u, 1u); /* allow_high_precision_mv */
+        vp9_raw_put(&bw, 0u, 1u);           /* is_filter_switchable = 0 */
+        vp9_raw_put(&bw, 1u, 2u);           /* raw_interpolation_filter = 1 (EIGHTTAP) */
+    }
+    vp9_raw_put(&bw, 1u, 1u);               /* refresh_frame_context = 1 */
+    vp9_raw_put(&bw, 0u, 1u);               /* frame_parallel_decoding_mode = 0 */
+    vp9_raw_put(&bw, 0u, 2u);               /* frame_context_idx = 0 */
+    /* loop_filter_params */
+    vp9_raw_put(&bw, lf_level & 63u, 6u);
+    vp9_raw_put(&bw, 0u, 3u);               /* sharpness = 0 */
+    vp9_raw_put(&bw, 0u, 1u);               /* mode_ref_delta_enabled = 0 */
+    /* quantization_params + segmentation_params */
+    vp9_raw_put(&bw, base_q_idx & 255u, 8u);
+    vp9_raw_put(&bw, 0u, 1u); vp9_raw_put(&bw, 0u, 1u); vp9_raw_put(&bw, 0u, 1u); vp9_raw_put(&bw, 0u, 1u);
+    /* tile_info */
+    unsigned sb_cols = (((width + 7u) >> 3) + 7u) >> 3;
+    unsigned min_l2 = 0u, max_l2 = 0u;
+    while ((64u << min_l2) < sb_cols) ++min_l2;
+    while ((sb_cols >> (max_l2 + 1u)) >= 4u) ++max_l2;
+    for (unsigned k = min_l2; k < log2_tile_cols; ++k) vp9_raw_put(&bw, 1u, 1u);
+    if (log2_tile_cols < max_l2) vp9_raw_put(&bw, 0u, 1u);
+    vp9_raw_put(&bw, 0u, 1u);               /* tile_rows_log2 = 0 */
+    /* header_size_in_bytes (16 bits) */
+    vp9_raw_put(&bw, comp_bytes & 0xffffu, 16u);
+    return vp9_raw_finish(&bw);
+}
+
+static __attribute__((noinline, optimize("Os"))) unsigned vp9v3_write_compressed_header(
+    uint8_t *buf, int is_key, int allow_hp_mv)
+{
+    Vp9BoolEnc be;
+    vp9_be_init_buf(&be, buf, 128u);
+    /* tx_mode = ALLOW_8X8 (1 -> 2-bit literal 0, 1) */
+    vp9_be_literal(&be, 1u, 2u);
+    /* coef_probs: 2 tx sizes (4x4, 8x8) -> 0 update each */
+    vp9_be_write(&be, 0u, 128u);
+    vp9_be_write(&be, 0u, 128u);
+    /* skip probs: 3 flags (on BOTH key and inter frames!) */
+    for (int i = 0; i < 3; ++i) vp9_be_write(&be, 0u, 252u);
+    if (!is_key) {
+        /* 21 inter_mode + 4 is_inter + 10 single_ref + 36 y_mode + 48 partition + 3 mv_joint + 62/66 mv_comp = 184/188 */
+        unsigned rem = allow_hp_mv ? 188u : 184u;
+        for (unsigned i = 0u; i < rem; ++i) vp9_be_write(&be, 0u, 252u);
+    }
+    vp9_be_finish(&be, 0);
+    return be.bytes;
+}
+
+static inline void vp9v3_be_intra_mode_c(Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, unsigned mode, const uint8_t p[9], int adapt)
+{
+    if (mode == 0u) { vp9v3_be_write_c(be, ac, 0u, &p[0], adapt); return; }
+    vp9v3_be_write_c(be, ac, 1u, &p[0], adapt);
+    if (mode == 9u) { vp9v3_be_write_c(be, ac, 0u, &p[1], adapt); return; }
+    vp9v3_be_write_c(be, ac, 1u, &p[1], adapt);
+    if (mode == 1u) { vp9v3_be_write_c(be, ac, 0u, &p[2], adapt); return; }
+    vp9v3_be_write_c(be, ac, 1u, &p[2], adapt);
+    vp9v3_be_write_c(be, ac, 0u, &p[3], adapt);
+    vp9v3_be_write_c(be, ac, 0u, &p[4], adapt);
+}
+
+static inline void vp9v3_be_partition_c(Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, unsigned part, const uint8_t p[3],
+                                        int rows, int cols, int adapt)
+{
+    if (!rows && !cols) {
+        if (adapt) {
+            vp9v3_count_bit(ac, &p[0], 1u, 1);
+            vp9v3_count_bit(ac, &p[1], 1u, 1);
+            vp9v3_count_bit(ac, &p[2], 1u, 1);
+        }
+        return;
+    }
+    if (rows && cols) {
+        if (part == 0u) { vp9v3_be_write_c(be, ac, 0u, &p[0], adapt); return; }
+        vp9v3_be_write_c(be, ac, 1u, &p[0], adapt);
+        if (part == 1u) { vp9v3_be_write_c(be, ac, 0u, &p[1], adapt); return; }
+        vp9v3_be_write_c(be, ac, 1u, &p[1], adapt);
+        vp9v3_be_write_c(be, ac, (part == 3u) ? 1u : 0u, &p[2], adapt);
+        return;
+    }
+    /* Clipped edge (VP9 §6.4.2): rows&&!cols -> VERT vs SPLIT uses p[2]; !rows&&cols -> HORZ vs SPLIT uses p[1]! */
+    unsigned bit = (part == 3u) ? 1u : 0u;
+    vp9_be_write(be, bit, p[rows ? 2 : 1]);
+    if (adapt) {
+        vp9v3_count_bit(ac, &p[0], 1u, 1);
+        if (rows) { vp9v3_count_bit(ac, &p[1], 1u, 1); vp9v3_count_bit(ac, &p[2], bit, 1); }
+        else      { vp9v3_count_bit(ac, &p[1], bit, 1); if (bit) vp9v3_count_bit(ac, &p[2], 1u, 1); }
+    }
+}
+
+static __attribute__((noinline, optimize("Os"))) void vp9v3_be_mv_comp_c(
+    Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, int comp, int diff, int hp, int allow_hp, int adapt)
+{
+    static const int8_t mv_class_tree[20] = {
+        0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10
+    };
+    unsigned sign = diff < 0 ? 1u : 0u;
+    unsigned mag = (unsigned)(sign ? -diff : diff) - 1u;
+    unsigned whole = mag >> 3, fr = (mag >> 1) & 3u, hp_bit = mag & 1u;
+    vp9v3_be_write_c(be, ac, sign, &ac->probs.mv_sign[comp], adapt);
+    unsigned cls = 0u, off = whole;
+    if (whole >= 2u) {
+        cls = 1u;
+        while ((2u << cls) <= whole) ++cls;
+        off = whole - (1u << cls);
+    }
+    int path_node[10], path_bit[10], depth = 0, cur = -(int)cls;
+    while (cur != 0 || depth == 0) {
+        int found = 0;
+        for (int n = 0; n < 20; n += 2) {
+            if (mv_class_tree[n] == cur) { path_node[depth] = n >> 1; path_bit[depth++] = 0; cur = n; found = 1; break; }
+            if (mv_class_tree[n + 1] == cur) { path_node[depth] = n >> 1; path_bit[depth++] = 1; cur = n; found = 1; break; }
+        }
+        if (!found || cur == 0) break;
+    }
+    for (int i = depth - 1; i >= 0; --i)
+        vp9v3_be_write_c(be, ac, (unsigned)path_bit[i], &ac->probs.mv_class[comp][path_node[i]], adapt);
+
+    const uint8_t *fp, *hp_p;
+    if (cls == 0u) {
+        vp9v3_be_write_c(be, ac, whole & 1u, &ac->probs.mv_class0[comp], adapt);
+        fp = ac->probs.mv_class0_fr[comp][whole & 1u];
+        hp_p = &ac->probs.mv_class0_hp[comp];
+    } else {
+        for (unsigned i = 0u; i < cls; ++i)
+            vp9v3_be_write_c(be, ac, (off >> i) & 1u, &ac->probs.mv_bits[comp][i], adapt);
+        fp = ac->probs.mv_fr[comp];
+        hp_p = &ac->probs.mv_hp[comp];
+    }
+    vp9v3_be_partition_c(be, ac, fr, fp, 1, 1, adapt);
+    if (hp) vp9v3_be_write_c(be, ac, hp_bit, hp_p, adapt);
+    else if (allow_hp) vp9v3_count_bit(ac, hp_p, 1u, adapt);
+}
+
+static __attribute__((noinline, optimize("Os"))) unsigned vp9v3_be_block_tx_c(
+    Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, const int16_t *levels,
+    unsigned tx_size, unsigned plane_type, unsigned is_inter, unsigned tx_type,
+    unsigned init_ctx, int adapt)
+{
+    static const uint8_t band4[16] = {0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5};
+    static const uint8_t band_large[21] = {0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4};
+    unsigned n = 4u << tx_size, nn = n * n;
+    const uint8_t *sc = (tx_size == VP9V3_TX4)
+        ? vp9enc_scan_4x4[tx_type == 3u ? 0u : tx_type]
+        : (tx_type == 1u ? row_scan_8x8 : tx_type == 2u ? col_scan_8x8 : default_scan_8x8);
+    int eob = 0;
+    for (int i = (int)nn - 1; i >= 0; --i) {
+        if (levels[sc[i]] != 0) { eob = i + 1; break; }
+    }
+    uint8_t energy[64];
+    for (unsigned i = 0u; i < nn; ++i) energy[i] = 0u;
+    int check_eob = 1;
+    for (unsigned c = 0u; c < nn; ++c) {
+        unsigned pos = sc[c];
+        unsigned band = (tx_size == VP9V3_TX4) ? band4[c] : (c < 21u ? band_large[c] : 5u);
+        unsigned ctx;
+        if (c == 0u) {
+            ctx = init_ctx;
+        } else {
+            unsigned x = pos & (n - 1u);
+            if (pos < n || (x && tx_type == 1u)) ctx = energy[pos - 1u];
+            else if (!x || tx_type == 2u) ctx = energy[pos - n];
+            else ctx = (1u + energy[pos - 1u] + energy[pos - n]) >> 1;
+        }
+        const uint8_t *p = ac->probs.coef[tx_size][plane_type][is_inter][band][ctx];
+        if ((int)c >= eob) {
+            vp9v3_be_write_c(be, ac, 0u, &p[0], adapt);
+            break;
+        }
+        if (check_eob) vp9v3_be_write_c(be, ac, 1u, &p[0], adapt);
+        int16_t val = levels[pos];
+        if (val == 0) {
+            vp9v3_be_write_c(be, ac, 0u, &p[1], adapt);
+            energy[pos] = 0u;
+            check_eob = 0;
+        } else {
+            vp9v3_be_write_c(be, ac, 1u, &p[1], adapt);
+            unsigned mag = (unsigned)(val < 0 ? -val : val);
+            if (mag == 1u) {
+                vp9v3_be_write_c(be, ac, 0u, &p[2], adapt);
+                vp9_be_write(be, val < 0 ? 1u : 0u, 128u);
+                energy[pos] = 1u;
+            } else {
+                vp9v3_count_bit(ac, &p[2], 1u, adapt);
+                vp9_be_coef_token_and_value(be, val, p);
+                energy[pos] = (mag == 2u) ? 2u : (mag <= 4u) ? 3u : (mag <= 10u) ? 4u : 5u;
+            }
+            check_eob = 1;
+        }
+    }
+    return eob > 0 ? 1u : 0u;
+}
+
+/* Compact bool-core tile context (fits easily inside 32 KiB BoolWriterScratch). */
+typedef struct {
+    unsigned width, height, mi_cols, mi_rows, sb_cols, sb_rows;
+    unsigned sb_x0, sb_x1;
+    int is_key, use_prev_mvs, allow_hp;
+    uint8_t above_partition[VP9V3_MAX_PAD_COLS];
+    uint8_t left_partition[8];
+    uint8_t above_skip[VP9V3_MAX_PAD_COLS];
+    uint8_t left_skip[8];
+    uint8_t above_nz_y[VP9V3_MAX_PAD_COLS * 2u];
+    uint8_t above_nz_u[VP9V3_MAX_PAD_COLS];
+    uint8_t above_nz_v[VP9V3_MAX_PAD_COLS];
+    uint8_t left_nz_y[16];
+    uint8_t left_nz_u[8];
+    uint8_t left_nz_v[8];
+    /* Store bottom 3 MI rows per SB col for above MV refs + 8x8 left SB MI */
+    uint8_t abv_mode[VP9V3_MAX_SB_COLS][3][8];
+    uint8_t abv_ref[VP9V3_MAX_SB_COLS][3][8];
+    int16_t abv_mvr[VP9V3_MAX_SB_COLS][3][8];
+    int16_t abv_mvc[VP9V3_MAX_SB_COLS][3][8];
+    uint8_t pend_mode[3][8], pend_ref[3][8];
+    int16_t pend_mvr[3][8], pend_mvc[3][8];
+    uint8_t left_mode[8][8], left_ref[8][8];
+    int16_t left_mvr[8][8], left_mvc[8][8];
+    Vp9V3SbMiMeta cur_mi;
+    Vp9V3SbMiMeta prev_sb_mi;
+} Vp9V3TileCtx;
+
+static inline void vp9v3_tile_ctx_init_col(Vp9V3TileCtx *ctx, unsigned w, unsigned h,
+                                           unsigned sb_x0, unsigned sb_x1,
+                                           int is_key, int use_prev_mvs, int allow_hp)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->width = w; ctx->height = h;
+    ctx->mi_cols = (w + 7u) >> 3; ctx->mi_rows = (h + 7u) >> 3;
+    ctx->sb_cols = (ctx->mi_cols + 7u) >> 3; ctx->sb_rows = (ctx->mi_rows + 7u) >> 3;
+    ctx->sb_x0 = sb_x0; ctx->sb_x1 = sb_x1;
+    ctx->is_key = is_key; ctx->use_prev_mvs = use_prev_mvs; ctx->allow_hp = allow_hp;
+}
+
+static inline void vp9v3_tile_begin_row(Vp9V3TileCtx *ctx)
+{
+    memset(ctx->left_partition, 0, sizeof(ctx->left_partition));
+    memset(ctx->left_skip, 0, sizeof(ctx->left_skip));
+    memset(ctx->left_nz_y, 0, sizeof(ctx->left_nz_y));
+    memset(ctx->left_nz_u, 0, sizeof(ctx->left_nz_u));
+    memset(ctx->left_nz_v, 0, sizeof(ctx->left_nz_v));
+    memset(ctx->left_mode, 0, sizeof(ctx->left_mode));
+    memset(ctx->left_ref, 0, sizeof(ctx->left_ref));
+    memset(ctx->left_mvr, 0, sizeof(ctx->left_mvr));
+    memset(ctx->left_mvc, 0, sizeof(ctx->left_mvc));
+}
+
+static inline int vp9v3_tile_fetch_mi(const Vp9V3TileCtx *ctx, unsigned cur_sbx, unsigned cur_sby,
+                                      int r, int c, uint8_t *ref, Vp9V3Mv *mv, uint8_t *mode)
+{
+    int min_c = (int)(ctx->sb_x0 * 8u);
+    if (r < 0 || c < min_c || r >= (int)ctx->mi_rows || c >= (int)ctx->mi_cols) return 0;
+    unsigned sbx = (unsigned)c >> 3, sby = (unsigned)r >> 3;
+    unsigned rr = (unsigned)r & 7u, cc = (unsigned)c & 7u;
+    if (sby == cur_sby && sbx == cur_sbx) {
+        unsigned idx = rr * 8u + cc;
+        *ref = ctx->cur_mi.ref[idx]; mv->row = ctx->cur_mi.mv_row[idx]; mv->col = ctx->cur_mi.mv_col[idx]; *mode = ctx->cur_mi.mode[idx];
+        return 1;
+    }
+    if (sby == cur_sby && sbx + 1u == cur_sbx) {
+        *ref = ctx->left_ref[rr][cc]; mv->row = ctx->left_mvr[rr][cc]; mv->col = ctx->left_mvc[rr][cc]; *mode = ctx->left_mode[rr][cc];
+        return 1;
+    }
+    if (sby + 1u == cur_sby && rr >= 5u) {
+        unsigned ar = rr - 5u;
+        *ref = ctx->abv_ref[sbx][ar][cc]; mv->row = ctx->abv_mvr[sbx][ar][cc]; mv->col = ctx->abv_mvc[sbx][ar][cc]; *mode = ctx->abv_mode[sbx][ar][cc];
+        return 1;
+    }
+    return 0;
+}
+
+static __attribute__((noinline, optimize("Os"))) unsigned vp9v3_tile_mv_cands(
+    const Vp9V3TileCtx *ctx, unsigned sbx, unsigned sby,
+    unsigned r, unsigned c, unsigned bw_mi, unsigned bh_mi, Vp9V3Mv out[2])
+{
+    static const uint8_t mode_weight[14] = {9,9,9,9,9,9,9,9,9,9,0,0,3,1};
+    static const uint8_t inter_ctx[19] = {2,3,4,1,3,0,0,0,0,5,5,0,5,0,0,0,0,0,6};
+    unsigned oi = (bw_mi == 1u) ? 0u : (bw_mi == 2u) ? 1u : (bw_mi == 4u) ? 2u : 3u;
+    const int8_t (*offs)[2] = vp9v3_mv_off[oi];
+    Vp9V3Mv list[2] = {{0, 0}, {0, 0}};
+    unsigned count = 0u, mode_sum = 0u;
+    int t_c1 = (int)(ctx->sb_x1 * 8u < ctx->mi_cols ? ctx->sb_x1 * 8u : ctx->mi_cols);
+    for (int i = 0; i < 8; ++i) {
+        int nr = (int)r + offs[i][0], nc = (int)c + offs[i][1];
+        if (nc >= t_c1) continue;
+        uint8_t nref, nmode; Vp9V3Mv nmv;
+        if (!vp9v3_tile_fetch_mi(ctx, sbx, sby, nr, nc, &nref, &nmv, &nmode)) continue;
+        if (i < 2) mode_sum += mode_weight[nmode];
+        if (nref == VP9V3_REF_LAST && count < 2u) {
+            if (count == 0u || list[0].row != nmv.row || list[0].col != nmv.col)
+                list[count++] = nmv;
+        }
+    }
+    if (ctx->use_prev_mvs && count < 2u) {
+        unsigned idx = (r & 7u) * 8u + (c & 7u);
+        if (ctx->prev_sb_mi.ref[idx] == VP9V3_REF_LAST) {
+            Vp9V3Mv pmv = { ctx->prev_sb_mi.mv_row[idx], ctx->prev_sb_mi.mv_col[idx] };
+            if (count == 0u || list[0].row != pmv.row || list[0].col != pmv.col)
+                list[count++] = pmv;
+        }
+    }
+    for (unsigned i = 0u; i < 2u; ++i) {
+        list[i] = vp9v3_clamp_mv(ctx->mi_rows, ctx->mi_cols, r, c, bh_mi, bw_mi, list[i], 128);
+        out[i] = vp9v3_best_prec(ctx->mi_rows, ctx->mi_cols, r, c, bh_mi, bw_mi, ctx->allow_hp, list[i]);
+    }
+    return inter_ctx[mode_sum];
+}
+
+static __attribute__((noinline, optimize("Os"))) void vp9v3_tile_write_block(
+    Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, Vp9V3TileCtx *ctx,
+    const Vp9V3SbRecord *rec, unsigned sbx, unsigned sby,
+    unsigned r, unsigned c, unsigned bw_mi, unsigned bh_mi)
+{
+    unsigned r_sb = r & 7u, c_sb = c & 7u, idx = r_sb * 8u + c_sb;
+    unsigned mode = rec->mi.mode[idx];
+    unsigned ref = rec->mi.ref[idx];
+    unsigned uv_mode = rec->uv_mode[idx];
+    unsigned skip = rec->skip[idx];
+    unsigned tx_size = rec->tx_size[idx];
+    Vp9V3Mv mv = { rec->mi.mv_row[idx], rec->mi.mv_col[idx] };
+    int adapt = !ctx->is_key;
+
+    /* 1. skip */
+    unsigned sk_abv = (r > 0u) ? ctx->above_skip[c] : 0u;
+    unsigned sk_lft = (c > ctx->sb_x0 * 8u) ? ctx->left_skip[r_sb] : 0u;
+    vp9v3_be_write_c(be, ac, skip, &ac->probs.skip[sk_abv + sk_lft], adapt);
+
+    /* 2. is_inter + mode + mv */
+    if (!ctx->is_key) {
+        uint8_t ar = 0u, lr = 0u, am = 0u, lm = 0u; Vp9V3Mv amv, lmv;
+        int ha = vp9v3_tile_fetch_mi(ctx, sbx, sby, (int)r - 1, (int)c, &ar, &amv, &am);
+        int hl = vp9v3_tile_fetch_mi(ctx, sbx, sby, (int)r, (int)c - 1, &lr, &lmv, &lm);
+        unsigned ai = (ha && ar == VP9V3_REF_INTRA) ? 1u : 0u;
+        unsigned li = (hl && lr == VP9V3_REF_INTRA) ? 1u : 0u;
+        unsigned ictx = (!ha && !hl) ? 0u : (!ha || !hl) ? ((ai || li) ? 2u : 0u) : ((ai && li) ? 3u : ((ai || li) ? 1u : 0u));
+        vp9v3_be_write_c(be, ac, ref != VP9V3_REF_INTRA ? 1u : 0u, &ac->probs.is_inter[ictx], 1);
+        if (ref != VP9V3_REF_INTRA) {
+            unsigned a_inter = (ha && ar != VP9V3_REF_INTRA) ? 1u : 0u;
+            unsigned l_inter = (hl && lr != VP9V3_REF_INTRA) ? 1u : 0u;
+            unsigned sctx = (!a_inter && !l_inter) ? 2u : 4u;
+            vp9v3_be_write_c(be, ac, 0u, &ac->probs.single_ref[sctx][0], 1);
+            Vp9V3Mv base[2];
+            unsigned mctx = vp9v3_tile_mv_cands(ctx, sbx, sby, r, c, bw_mi, bh_mi, base);
+            const uint8_t *mp = ac->probs.inter_mode[mctx];
+            if (mode == VP9V3_MODE_ZERO) {
+                vp9v3_be_write_c(be, ac, 0u, &mp[0], 1);
+            } else {
+                vp9v3_be_write_c(be, ac, 1u, &mp[0], 1);
+                if (mode == VP9V3_MODE_NEAREST) {
+                    vp9v3_be_write_c(be, ac, 0u, &mp[1], 1);
+                } else {
+                    vp9v3_be_write_c(be, ac, 1u, &mp[1], 1);
+                    vp9v3_be_write_c(be, ac, mode == VP9V3_MODE_NEW ? 1u : 0u, &mp[2], 1);
+                }
+            }
+            if (mode == VP9V3_MODE_NEW) {
+                int hp = ctx->allow_hp && (base[0].row > -64 && base[0].row < 64 && base[0].col > -64 && base[0].col < 64);
+                int dr = (int)mv.row - (int)base[0].row;
+                int dc = (int)mv.col - (int)base[0].col;
+                unsigned j = ((dr != 0) ? 2u : 0u) + ((dc != 0) ? 1u : 0u);
+                const uint8_t *jp = ac->probs.mv_joint;
+                if (j == 0u) { vp9v3_be_write_c(be, ac, 0u, &jp[0], 1); }
+                else {
+                    vp9v3_be_write_c(be, ac, 1u, &jp[0], 1);
+                    if (j == 1u) { vp9v3_be_write_c(be, ac, 0u, &jp[1], 1); }
+                    else { vp9v3_be_write_c(be, ac, 1u, &jp[1], 1); vp9v3_be_write_c(be, ac, j == 3u ? 1u : 0u, &jp[2], 1); }
+                }
+                if (dr != 0) vp9v3_be_mv_comp_c(be, ac, 0, dr, hp, ctx->allow_hp, 1);
+                if (dc != 0) vp9v3_be_mv_comp_c(be, ac, 1, dc, hp, ctx->allow_hp, 1);
+            }
+        } else {
+            unsigned yg = (bw_mi == 1u) ? 1u : (bw_mi == 2u) ? 2u : 3u;
+            vp9v3_be_intra_mode_c(be, ac, mode, ac->probs.y_mode[yg], 1);
+            vp9v3_be_intra_mode_c(be, ac, uv_mode, ac->probs.uv_mode[mode], 1);
+        }
+    } else {
+        uint8_t ar = 0u, lr = 0u, am = 0u, lm = 0u; Vp9V3Mv amv, lmv;
+        int ha = vp9v3_tile_fetch_mi(ctx, sbx, sby, (int)r - 1, (int)c, &ar, &amv, &am);
+        int hl = vp9v3_tile_fetch_mi(ctx, sbx, sby, (int)r, (int)c - 1, &lr, &lmv, &lm);
+        unsigned up_m = ha ? am : 0u;
+        unsigned lf_m = hl ? lm : 0u;
+        vp9v3_be_intra_mode_c(be, ac, mode, vp9enc_v3_intra_y[up_m][lf_m], 0);
+        vp9v3_be_intra_mode_c(be, ac, uv_mode, vp9enc_v3_intra_uv[mode], 0);
+    }
+
+    /* Update MI grid + skip context */
+    for (unsigned dr = 0u; dr < bh_mi && r + dr < ctx->mi_rows; ++dr) {
+        ctx->left_skip[r_sb + dr] = (uint8_t)skip;
+        for (unsigned dc = 0u; dc < bw_mi && c + dc < ctx->mi_cols; ++dc) {
+            unsigned ii = (r_sb + dr) * 8u + (c_sb + dc);
+            ctx->cur_mi.mode[ii] = (uint8_t)mode;
+            ctx->cur_mi.ref[ii] = (uint8_t)ref;
+            ctx->cur_mi.mv_row[ii] = mv.row;
+            ctx->cur_mi.mv_col[ii] = mv.col;
+            ctx->above_skip[c + dc] = (uint8_t)skip;
+        }
+    }
+
+    /* 3. Coeff tokens (note: under ALLOW_8X8, luma is always TX_8X8; chroma is TX_4X4 for 8x8 block else TX_8X8!) */
+    unsigned y4_0 = r_sb * 2u, x4_0 = c * 2u;
+    unsigned uv4_0 = r_sb, ux4_0 = c;
+    unsigned y_w4 = bw_mi * 2u, y_h4 = bh_mi * 2u;
+    unsigned uv_w4 = bw_mi, uv_h4 = bh_mi;
+    if (skip) {
+        for (unsigned i = 0u; i < y_w4 && x4_0 + i < ctx->mi_cols * 2u; ++i) ctx->above_nz_y[x4_0 + i] = 0u;
+        for (unsigned i = 0u; i < y_h4 && y4_0 + i < 16u; ++i) ctx->left_nz_y[y4_0 + i] = 0u;
+        for (unsigned i = 0u; i < uv_w4 && ux4_0 + i < ctx->mi_cols; ++i) { ctx->above_nz_u[ux4_0 + i] = 0u; ctx->above_nz_v[ux4_0 + i] = 0u; }
+        for (unsigned i = 0u; i < uv_h4 && uv4_0 + i < 8u; ++i) { ctx->left_nz_u[uv4_0 + i] = 0u; ctx->left_nz_v[uv4_0 + i] = 0u; }
+        return;
+    }
+
+    unsigned is_inter_flag = (ref != VP9V3_REF_INTRA) ? 1u : 0u;
+    unsigned y_tx_type = is_inter_flag ? 0u : vp9v3_mode_tx_type(mode);
+    /* Y plane: TX_8X8 blocks */
+    for (unsigned dr = 0u; dr < bh_mi; ++dr) {
+        if (r + dr >= ctx->mi_rows) break;
+        for (unsigned dc = 0u; dc < bw_mi; ++dc) {
+            if (c + dc >= ctx->mi_cols) break;
+            unsigned ay = ctx->above_nz_y[x4_0 + dc * 2u] | ctx->above_nz_y[x4_0 + dc * 2u + 1u];
+            unsigned ly = ctx->left_nz_y[y4_0 + dr * 2u] | ctx->left_nz_y[y4_0 + dr * 2u + 1u];
+            unsigned nz = vp9v3_be_block_tx_c(be, ac, rec->levels_y[r_sb + dr][c_sb + dc],
+                                              VP9V3_TX8, 0u, is_inter_flag, y_tx_type, ay + ly, 1);
+            ctx->above_nz_y[x4_0 + dc * 2u] = ctx->above_nz_y[x4_0 + dc * 2u + 1u] = (uint8_t)nz;
+            ctx->left_nz_y[y4_0 + dr * 2u] = ctx->left_nz_y[y4_0 + dr * 2u + 1u] = (uint8_t)nz;
+        }
+    }
+    /* U & V planes */
+    if (bw_mi == 1u) {
+        /* 8x8 luma -> 4x4 chroma (TX_4X4, packed inside levels_u[r_sb>>1][c_sb>>1] + sub*16) */
+        unsigned sub = ((r_sb & 1u) * 2u) + (c_sb & 1u);
+        const int16_t *lu = rec->levels_u[r_sb >> 1][c_sb >> 1] + sub * 16u;
+        const int16_t *lv = rec->levels_v[r_sb >> 1][c_sb >> 1] + sub * 16u;
+        unsigned nzu = vp9v3_be_block_tx_c(be, ac, lu, VP9V3_TX4, 1u, is_inter_flag, 0u,
+                                           ctx->above_nz_u[ux4_0] + ctx->left_nz_u[uv4_0], 1);
+        ctx->above_nz_u[ux4_0] = ctx->left_nz_u[uv4_0] = (uint8_t)nzu;
+        unsigned nzv = vp9v3_be_block_tx_c(be, ac, lv, VP9V3_TX4, 1u, is_inter_flag, 0u,
+                                           ctx->above_nz_v[ux4_0] + ctx->left_nz_v[uv4_0], 1);
+        ctx->above_nz_v[ux4_0] = ctx->left_nz_v[uv4_0] = (uint8_t)nzv;
+    } else {
+        /* 16x16/32x32/64x64 luma -> 8x8 chroma TX_8X8 blocks */
+        for (unsigned dr = 0u; dr < bh_mi; dr += 2u) {
+            if (r + dr >= ctx->mi_rows) break;
+            for (unsigned dc = 0u; dc < bw_mi; dc += 2u) {
+                if (c + dc >= ctx->mi_cols) break;
+                unsigned ayu = ctx->above_nz_u[ux4_0 + dc] | ctx->above_nz_u[ux4_0 + dc + 1u];
+                unsigned lyu = ctx->left_nz_u[uv4_0 + dr] | ctx->left_nz_u[uv4_0 + dr + 1u];
+                unsigned nzu = vp9v3_be_block_tx_c(be, ac, rec->levels_u[(r_sb + dr) >> 1][(c_sb + dc) >> 1],
+                                                   VP9V3_TX8, 1u, is_inter_flag, 0u, ayu + lyu, 1);
+                ctx->above_nz_u[ux4_0 + dc] = ctx->above_nz_u[ux4_0 + dc + 1u] = (uint8_t)nzu;
+                ctx->left_nz_u[uv4_0 + dr] = ctx->left_nz_u[uv4_0 + dr + 1u] = (uint8_t)nzu;
+            }
+        }
+        for (unsigned dr = 0u; dr < bh_mi; dr += 2u) {
+            if (r + dr >= ctx->mi_rows) break;
+            for (unsigned dc = 0u; dc < bw_mi; dc += 2u) {
+                if (c + dc >= ctx->mi_cols) break;
+                unsigned ayv = ctx->above_nz_v[ux4_0 + dc] | ctx->above_nz_v[ux4_0 + dc + 1u];
+                unsigned lyv = ctx->left_nz_v[uv4_0 + dr] | ctx->left_nz_v[uv4_0 + dr + 1u];
+                unsigned nzv = vp9v3_be_block_tx_c(be, ac, rec->levels_v[(r_sb + dr) >> 1][(c_sb + dc) >> 1],
+                                                   VP9V3_TX8, 1u, is_inter_flag, 0u, ayv + lyv, 1);
+                ctx->above_nz_v[ux4_0 + dc] = ctx->above_nz_v[ux4_0 + dc + 1u] = (uint8_t)nzv;
+                ctx->left_nz_v[uv4_0 + dr] = ctx->left_nz_v[uv4_0 + dr + 1u] = (uint8_t)nzv;
+            }
+        }
+    }
+    (void)tx_size;
+}
+
+static __attribute__((noinline, optimize("Os"))) void vp9v3_tile_write_part(
+    Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, Vp9V3TileCtx *ctx,
+    const Vp9V3SbRecord *rec, unsigned sbx, unsigned sby,
+    unsigned r, unsigned c, unsigned log_size)
+{
+    if (r >= ctx->mi_rows || c >= ctx->mi_cols) return;
+    unsigned count = 1u << log_size, half = count >> 1, r_sb = r & 7u, c_sb = c & 7u;
+    unsigned above = 0u, left = 0u;
+    for (unsigned i = 0u; i < count; ++i) {
+        if (c + i < ctx->mi_cols) above |= ctx->above_partition[c + i];
+        if (r + i < ctx->mi_rows) left |= ctx->left_partition[r_sb + i];
+    }
+    unsigned mask = 1u << (3u - log_size);
+    unsigned pctx = 4u * log_size + 2u * ((left & mask) != 0u) + ((above & mask) != 0u);
+    int rows = (r + half < ctx->mi_rows), cols = (c + half < ctx->mi_cols);
+    const uint8_t *pp = ctx->is_key ? vp9enc_intra_partition[pctx] : ac->probs.partition[pctx];
+    int adapt = !ctx->is_key;
+
+    unsigned actual = rec->bsize[r_sb * 8u + c_sb];
+    int do_none = (log_size == 0u) || (rows && cols && actual == log_size);
+    if (do_none) {
+        vp9v3_be_partition_c(be, ac, 0u, pp, 1, 1, adapt);
+        vp9v3_tile_write_block(be, ac, ctx, rec, sbx, sby, r, c, count, count);
+        unsigned pv = 15u >> (log_size + 1u);
+        for (unsigned i = 0u; i < count; ++i) {
+            if (c + i < ctx->mi_cols) ctx->above_partition[c + i] = (uint8_t)pv;
+            if (r + i < ctx->mi_rows) ctx->left_partition[r_sb + i] = (uint8_t)pv;
+        }
+        return;
+    }
+    vp9v3_be_partition_c(be, ac, 3u, pp, rows, cols, adapt);
+    vp9v3_tile_write_part(be, ac, ctx, rec, sbx, sby, r,        c,        log_size - 1u);
+    vp9v3_tile_write_part(be, ac, ctx, rec, sbx, sby, r,        c + half, log_size - 1u);
+    vp9v3_tile_write_part(be, ac, ctx, rec, sbx, sby, r + half, c,        log_size - 1u);
+    vp9v3_tile_write_part(be, ac, ctx, rec, sbx, sby, r + half, c + half, log_size - 1u);
+}
+
+static __attribute__((noinline, optimize("Os"))) void vp9v3_tile_write_sb(
+    Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, Vp9V3TileCtx *ctx,
+    const Vp9V3SbRecord *rec, unsigned sbx, unsigned sby)
+{
+    if (sbx == ctx->sb_x0) vp9v3_tile_begin_row(ctx);
+    memset(&ctx->cur_mi, 0, sizeof(ctx->cur_mi));
+    vp9v3_tile_write_part(be, ac, ctx, rec, sbx, sby, sby * 8u, sbx * 8u, VP9V3_B64);
+
+    /* Shift left & above MI caches */
+    if (sbx > ctx->sb_x0) {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 8; ++c) {
+                ctx->abv_mode[sbx - 1u][r][c] = ctx->pend_mode[r][c];
+                ctx->abv_ref[sbx - 1u][r][c] = ctx->pend_ref[r][c];
+                ctx->abv_mvr[sbx - 1u][r][c] = ctx->pend_mvr[r][c];
+                ctx->abv_mvc[sbx - 1u][r][c] = ctx->pend_mvc[r][c];
+            }
+    }
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 8; ++c) {
+            unsigned idx = (unsigned)(r + 5) * 8u + (unsigned)c;
+            ctx->pend_mode[r][c] = ctx->cur_mi.mode[idx];
+            ctx->pend_ref[r][c] = ctx->cur_mi.ref[idx];
+            ctx->pend_mvr[r][c] = ctx->cur_mi.mv_row[idx];
+            ctx->pend_mvc[r][c] = ctx->cur_mi.mv_col[idx];
+        }
+    if (sbx + 1u == ctx->sb_x1) {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 8; ++c) {
+                ctx->abv_mode[sbx][r][c] = ctx->pend_mode[r][c];
+                ctx->abv_ref[sbx][r][c] = ctx->pend_ref[r][c];
+                ctx->abv_mvr[sbx][r][c] = ctx->pend_mvr[r][c];
+                ctx->abv_mvc[sbx][r][c] = ctx->pend_mvc[r][c];
+            }
+    }
+    for (int r = 0; r < 8; ++r)
+        for (int c = 0; c < 8; ++c) {
+            unsigned idx = (unsigned)r * 8u + (unsigned)c;
+            ctx->left_mode[r][c] = ctx->cur_mi.mode[idx];
+            ctx->left_ref[r][c] = ctx->cur_mi.ref[idx];
+            ctx->left_mvr[r][c] = ctx->cur_mi.mv_row[idx];
+            ctx->left_mvc[r][c] = ctx->cur_mi.mv_col[idx];
+        }
+}
+
+#endif /* VP9ENC_NO_TILE_WRITER */
+
+#endif /* VP9ENC_V3_TILE_H */

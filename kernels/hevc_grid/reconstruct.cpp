@@ -62,8 +62,8 @@ extern "C" __attribute__((used, noinline)) void reconstruct_picture(Work* work, 
         return;
     }
     if (*semaphore(ParseDone) >= 2) return;
-    read_pages<Scratch>(w.scratch_address, grid_base(w), 1, w.loop[0].pixels);
-    finish_reads(w);
+    read_pages<Scratch>(w.scratch_address, final_result_page(w), 1, w.loop[0].pixels);
+    if (!drain_reads(w.result)) return;
     const auto& final_r = *reinterpret_cast<const Result*>(w.loop[0].pixels);
     if (final_r.status || !final_r.pictures) return;
     r.filters = final_r.filters;
@@ -112,28 +112,27 @@ void kernel_main() {
     w->result = reinterpret_cast<Result*>(header);
     configure_storage(*w);
     unsigned rank = get_arg_val<uint32_t>(33), page = grid_base(*w);
-    if (!code_ok) {
-        clear_page(header);
+    clear_page(header);
+    const int ready = code_ok ? wait_or_abort(PictureReady, 1, PICTURE_WAIT_TICKS) : 0;
+    if (ready == 0) {
         w->result->status = HEVC_TIMEOUT;
-    } else if (wait_signal(PictureReady, 1, PICTURE_WAIT_TICKS)) {
+    } else if (ready > 0) {
         uint64_t w_start = get_timestamp();
         read_pages<Scratch>(w->scratch_address, page, 1, w->result);
-        finish_reads(*w);
-        if (w->result->pictures && !w->result->status) {
+        if (drain_reads(w->result) && w->result->pictures && !w->result->status) {
             read_pages<Scratch>(w->scratch_address, page + 1, pages(sizeof(ReconConfig)), &w->config);
-            finish_reads(*w);
-            prepare_stack(stack);
-            on_stack(w, rank, work_base);
-            w->result->stack_used = stack_peak(stack);
-            w->result->worker_ticks = get_timestamp() - w_start;
+            if (drain_reads(w->result)) {
+                prepare_stack(stack);
+                on_stack(w, rank, work_base);
+                w->result->stack_used = stack_peak(stack);
+                w->result->worker_ticks = get_timestamp() - w_start;
+            }
         }
-    } else {
-        clear_page(header);
-        w->result->status = HEVC_TIMEOUT;
     }
     write_pages<Scratch>(w->scratch_address, page + pages(sizeof(ReconConfig)) + rank, 1, w->result);
-    finish_writes(*w);
+    const bool sent = drain_writes(w->result);
     Tiles::signal(0xffffffff);
+    if (!sent) return;
     notify(0, PictureDone);
     finish_atomics(*w);
 }

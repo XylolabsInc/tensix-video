@@ -226,8 +226,10 @@ struct CabacMbState {
     uint8_t dc_mask;      // bit 0: luma DC nz, bit 1: U DC nz, bit 2: V DC nz
     uint8_t nz_bottom[8]; // bottom 4 luma + 2 U + 2 V 4x4 block nonzero flags
     uint8_t nz_right[8];  // right 4 luma + 2 U + 2 V 4x4 block nonzero flags
-    uint16_t abs_mvd_x;
-    uint16_t abs_mvd_y;
+    uint16_t abs_mvd_x_bot[2];
+    uint16_t abs_mvd_y_bot[2];
+    uint16_t abs_mvd_x_rgt[2];
+    uint16_t abs_mvd_y_rgt[2];
 };
 
 class CabacContext {
@@ -431,8 +433,26 @@ class CabacContext {
         st.luma_cbp = st.is_intra ? (m.luma_cbp ? 15u : 0u) : (st.is_skip ? 0u : m.luma_cbp);
         st.chroma_cbp = st.is_skip ? 0u : m.chroma_cbp;
         st.dc_mask = st.is_skip ? 0u : dc_mask;
-        st.abs_mvd_x = m.mb_kind == mb_p16 ? uint16_t(magnitude(m.mvd_x)) : 0u;
-        st.abs_mvd_y = m.mb_kind == mb_p16 ? uint16_t(magnitude(m.mvd_y)) : 0u;
+        if (m.mb_kind == mb_p16) {
+            const uint16_t ax = uint16_t(magnitude(m.mvd_x));
+            const uint16_t ay = uint16_t(magnitude(m.mvd_y));
+            st.abs_mvd_x_bot[0] = st.abs_mvd_x_bot[1] = st.abs_mvd_x_rgt[0] = st.abs_mvd_x_rgt[1] = ax;
+            st.abs_mvd_y_bot[0] = st.abs_mvd_y_bot[1] = st.abs_mvd_y_rgt[0] = st.abs_mvd_y_rgt[1] = ay;
+        } else if (m.mb_kind == mb_p16x8) {
+            const uint16_t ax0 = uint16_t(magnitude(m.mvd_x)), ay0 = uint16_t(magnitude(m.mvd_y));
+            const uint16_t ax1 = uint16_t(magnitude(m.mvd2_x)), ay1 = uint16_t(magnitude(m.mvd2_y));
+            st.abs_mvd_x_rgt[0] = ax0; st.abs_mvd_y_rgt[0] = ay0;
+            st.abs_mvd_x_rgt[1] = ax1; st.abs_mvd_y_rgt[1] = ay1;
+            st.abs_mvd_x_bot[0] = st.abs_mvd_x_bot[1] = ax1;
+            st.abs_mvd_y_bot[0] = st.abs_mvd_y_bot[1] = ay1;
+        } else if (m.mb_kind == mb_p8x16) {
+            const uint16_t ax0 = uint16_t(magnitude(m.mvd_x)), ay0 = uint16_t(magnitude(m.mvd_y));
+            const uint16_t ax1 = uint16_t(magnitude(m.mvd2_x)), ay1 = uint16_t(magnitude(m.mvd2_y));
+            st.abs_mvd_x_bot[0] = ax0; st.abs_mvd_y_bot[0] = ay0;
+            st.abs_mvd_x_bot[1] = ax1; st.abs_mvd_y_bot[1] = ay1;
+            st.abs_mvd_x_rgt[0] = st.abs_mvd_x_rgt[1] = ax1;
+            st.abs_mvd_y_rgt[0] = st.abs_mvd_y_rgt[1] = ay1;
+        }
         if (!st.is_skip) {
             for (unsigned p = 0; p < 3; ++p) {
                 const unsigned span = p ? 2u : 4u, blk = block_offset(p);
@@ -504,12 +524,29 @@ public:
                 }
             }
         } else {
-            // P_L0_16x16: prefix "000" at ctx 14, 15, 16
-            c.decision(14, 0);
-            c.decision(15, 0);
-            c.decision(16, 0);
-            encode_mvd(c, 40, m.mvd_x, x ? left.abs_mvd_x : 0u, y ? top[x].abs_mvd_x : 0u);
-            encode_mvd(c, 47, m.mvd_y, x ? left.abs_mvd_y : 0u, y ? top[x].abs_mvd_y : 0u);
+            if (m.mb_kind == mb_p16) {
+                c.decision(14, 0);
+                c.decision(15, 0);
+                c.decision(16, 0);
+                encode_mvd(c, 40, m.mvd_x, x ? left.abs_mvd_x_rgt[0] : 0u, y ? top[x].abs_mvd_x_bot[0] : 0u);
+                encode_mvd(c, 47, m.mvd_y, x ? left.abs_mvd_y_rgt[0] : 0u, y ? top[x].abs_mvd_y_bot[0] : 0u);
+            } else if (m.mb_kind == mb_p16x8) {
+                c.decision(14, 0);
+                c.decision(15, 1);
+                c.decision(17, 1);
+                encode_mvd(c, 40, m.mvd_x, x ? left.abs_mvd_x_rgt[0] : 0u, y ? top[x].abs_mvd_x_bot[0] : 0u);
+                encode_mvd(c, 47, m.mvd_y, x ? left.abs_mvd_y_rgt[0] : 0u, y ? top[x].abs_mvd_y_bot[0] : 0u);
+                encode_mvd(c, 40, m.mvd2_x, x ? left.abs_mvd_x_rgt[1] : 0u, unsigned(magnitude(m.mvd_x)));
+                encode_mvd(c, 47, m.mvd2_y, x ? left.abs_mvd_y_rgt[1] : 0u, unsigned(magnitude(m.mvd_y)));
+            } else {
+                c.decision(14, 0);
+                c.decision(15, 1);
+                c.decision(17, 0);
+                encode_mvd(c, 40, m.mvd_x, x ? left.abs_mvd_x_rgt[0] : 0u, y ? top[x].abs_mvd_x_bot[0] : 0u);
+                encode_mvd(c, 47, m.mvd_y, x ? left.abs_mvd_y_rgt[0] : 0u, y ? top[x].abs_mvd_y_bot[0] : 0u);
+                encode_mvd(c, 40, m.mvd2_x, unsigned(magnitude(m.mvd_x)), y ? top[x].abs_mvd_x_bot[1] : 0u);
+                encode_mvd(c, 47, m.mvd2_y, unsigned(magnitude(m.mvd_y)), y ? top[x].abs_mvd_y_bot[1] : 0u);
+            }
             encode_inter_cbp(c, m, x, y);
             if (m.luma_cbp || m.chroma_cbp) {
                 c.decision(60, 0);  // mb_qp_delta = 0

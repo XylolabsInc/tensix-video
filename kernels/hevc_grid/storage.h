@@ -78,9 +78,10 @@ static unsigned meta_base(const Common& w) { return RAW + 2 * w.pixel_pages; }
 static unsigned grid_base(const Common& w) {
     return meta_base(w) + w.max_ctus * pages(sizeof(FilterMeta));
 }
-static unsigned record_base(const Common& w) {
+static unsigned final_result_page(const Common& w) {
     return grid_base(w) + 1 + pages(sizeof(ReconConfig)) + WORKERS;
 }
+static unsigned record_base(const Common& w) { return final_result_page(w) + 1; }
 static unsigned rbsp_base(const Common& w) {
     return record_base(w) + w.max_ctus * pages(sizeof(CtuRecord));
 }

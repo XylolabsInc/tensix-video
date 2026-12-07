@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Xylolabs
 
-/* Shared Tensix kernel definitions for the VP9 Profile 0 multi-core encoder. */
+/* Shared Tensix kernel definitions for VP9 Profile 0 multi-core encoder. */
 #pragma once
 
 #include <stdint.h>
@@ -13,10 +13,15 @@ constexpr uint32_t CODE_PAGE_BYTES = 4096u;
 constexpr uint32_t DMA_ALIGN = 64u;
 constexpr uint32_t SB_SLOT_BYTES = 20480u;      /* 20 * 1024 B */
 constexpr uint32_t SB_SLOT_PAGES = SB_SLOT_BYTES / PAGE_BYTES;
-constexpr uint32_t MI_SLOT_BYTES = 512u;        /* 384 B Vp9V5SbMiMeta padded to 512 B */
+constexpr uint32_t MI_SLOT_BYTES = 512u;        /* 384 B Vp9V3SbMiMeta padded to 512 B */
 constexpr uint32_t PREV_MI_CB_OFFSET = 19456u;  /* 19 * 1024 B inside 20 KiB CB 8 slot */
 constexpr uint32_t LF_SYNC_OFFSET = 19456u;     /* Page 19 of DRAM SB record slot: +0 LF ready */
 constexpr uint32_t TILE_BUF_BYTES = 131072u;    /* 128 KiB direct L1/DRAM tile buffer per bool core */
+constexpr uint32_t COUNTS_STAGE_BYTES = 16384u; /* 16 KiB counts slot per bool core (>= 8256 B Vp9V3Counts) */
+constexpr uint32_t TILE_STAGE_SLOT_BYTES = TILE_BUF_BYTES + COUNTS_STAGE_BYTES; /* 144 KiB = 144 pages */
+constexpr uint32_t TILE_STAGE_SLOT_PAGES = TILE_STAGE_SLOT_BYTES / PAGE_BYTES;
+constexpr uint32_t COUNTS_STAGE_PAGES = 9u;     /* ceil(8256 / 1024) = 9 pages */
+constexpr uint32_t PROBS_PAGES = 3u;            /* 3072 B Vp9V3ProbsState */
 
 constexpr uint32_t STATUS_OK = 0u;
 constexpr uint32_t STATUS_NEED_CAPACITY = 1u;
@@ -55,6 +60,24 @@ enum ArgIndex : uint32_t {
     ARG_FPS_DEN = 25,
     ARG_FRAME_TAG = 26,
     ARG_TILE_STAGE_ADDR = 27,
+    ARG_PROBS_ADDR = 28,
+};
+
+enum CtIndex : uint32_t {
+    CT_CODE_PAGES = 0,
+    CT_SOURCE_ARGS = 1,
+    CT_RECORDS_ARGS = 2,
+    CT_RECON_ARGS = 3,
+    CT_OUTPUT_ARGS = 4,
+    CT_COMPLETION_ARGS = 5,
+    CT_CODE_ARGS = 6,
+    CT_REF_ARGS = 7,
+    CT_PREV_MI_ARGS = 8,
+    CT_CUR_MI_ARGS = 9,
+    CT_UNFILT_ARGS = 10,
+    CT_RC_ARGS = 11,
+    CT_TILE_STAGE_ARGS = 12,
+    CT_PROBS_ARGS = 13,
 };
 
 enum TimeoutSite : uint32_t {
@@ -131,7 +154,6 @@ static inline void write_dram_bytes(const Access &acc, uint32_t byte_offset, con
     }
 }
 
-/* Bounded wait for a 64B-aligned DRAM tag word: returns 1 on match, -1 on remote STATUS_TIMEOUT, 0 on timeout. */
 template <class Access>
 static inline int wait_dram_tag_status(const Access &records, uint32_t byte_offset, uint32_t expected_tag,
                                        uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {

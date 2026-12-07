@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Xylolabs
 
-/* Shared Tensix kernel definitions for the AV1 Main 8-bit multi-core encoder. */
+/* Shared Tensix kernel definitions for AV1 Main 8-bit multi-core encoder. */
 #pragma once
 
 #include <stdint.h>
@@ -11,11 +11,12 @@ namespace av1enc {
 constexpr uint32_t PAGE_BYTES = 1024u;
 constexpr uint32_t CODE_PAGE_BYTES = 4096u;
 constexpr uint32_t DMA_ALIGN = 64u;
-constexpr uint32_t SB_SLOT_BYTES = 20480u; /* 20 * 1024 B */
+constexpr uint32_t SB_SLOT_BYTES = 20480u;    /* 20 * 1024 B */
 constexpr uint32_t SB_SLOT_PAGES = SB_SLOT_BYTES / PAGE_BYTES;
-constexpr uint32_t SB_DATA_PAGES = 19u;    /* Av1SbRecord payload <= 19,456 B */
-constexpr uint32_t EC_BODY_BYTES = 131072u; /* 128 KiB CB 11 on each EC core */
-constexpr uint32_t TILE_STAGE_BYTES = 131072u; /* 128 KiB DRAM staging slot per tile */
+constexpr uint32_t SB_DATA_PAGES = 19u;       /* Av1V3SbRecord payload <= 19,456 B */
+constexpr uint32_t CDF_PAGES = 6u;            /* Av1V3CdfState = 6 * 1024 B = 6,144 B */
+constexpr uint32_t EC_BODY_BYTES = 131072u;   /* 128 KiB CB 11 on each EC core */
+constexpr uint32_t TILE_STAGE_BYTES = 131072u;/* 128 KiB DRAM staging slot per tile */
 
 constexpr uint32_t STATUS_OK = 0u;
 constexpr uint32_t STATUS_NEED_CAPACITY = 1u;
@@ -24,6 +25,22 @@ constexpr uint32_t STATUS_TIMEOUT = 0x54494D45u; /* 'TIME' */
 constexpr uint32_t FLAG_ALLOW_HP = 1u << 0;
 constexpr uint32_t FLAG_SUBPEL   = 1u << 1;
 constexpr uint32_t FLAG_LOOP_FLT = 1u << 2;
+
+/* Compile-time arg slots: ct = [code_pages, *offsets(0..10), *flat_dram_args] */
+enum CtIndex : uint32_t {
+    CT_CODE_PAGES = 0,
+    CT_SOURCE_ARGS = 1,
+    CT_REF_ARGS = 2,
+    CT_RECORDS_ARGS = 3,
+    CT_RECON_ARGS = 4,
+    CT_OUTPUT_ARGS = 5,
+    CT_COMPLETION_ARGS = 6,
+    CT_CODE_ARGS = 7,
+    CT_UNFILT_ARGS = 8,
+    CT_RC_ARGS = 9,
+    CT_TILE_STAGE_ARGS = 10,
+    CT_CDF_ARGS = 11,
+};
 
 enum ArgIndex : uint32_t {
     ARG_SOURCE_ADDR = 0,
@@ -36,22 +53,23 @@ enum ArgIndex : uint32_t {
     ARG_UNFILT_ADDR = 7,
     ARG_RC_ADDR = 8,
     ARG_TILE_STAGE_ADDR = 9,
-    ARG_WIDTH = 10,
-    ARG_HEIGHT = 11,
-    ARG_BASE_Q = 12,
-    ARG_TAG = 13,
-    ARG_IS_INTER = 14,
-    ARG_RANK = 15,
-    ARG_NUM_WORKERS = 16,
-    ARG_OUTPUT_PAGES = 17,
-    ARG_WAIT_UNIT = 18,
-    ARG_FLAGS = 19,
-    ARG_TARGET_BPS_LO = 20,
-    ARG_TARGET_BPS_HI = 21,
-    ARG_FPS_NUM = 22,
-    ARG_FPS_DEN = 23,
-    ARG_FRAME_TAG = 24,
-    ARG_NUM_EC = 25,
+    ARG_CDF_ADDR = 10,
+    ARG_WIDTH = 11,
+    ARG_HEIGHT = 12,
+    ARG_BASE_Q = 13,
+    ARG_TAG = 14,
+    ARG_IS_INTER = 15,
+    ARG_RANK = 16,
+    ARG_NUM_WORKERS = 17,
+    ARG_OUTPUT_PAGES = 18,
+    ARG_WAIT_UNIT = 19,
+    ARG_FLAGS = 20,
+    ARG_TARGET_BPS_LO = 21,
+    ARG_TARGET_BPS_HI = 22,
+    ARG_FPS_NUM = 23,
+    ARG_FPS_DEN = 24,
+    ARG_FRAME_TAG = 25,
+    ARG_NUM_EC = 26,
 };
 
 enum TimeoutSite : uint32_t {
@@ -72,7 +90,7 @@ enum WaitStatus : uint32_t {
     WAIT_PEER_TIMEOUT = 2,
 };
 
-/* SFPU tile word index for the 4-face 16x16 layout. */
+/* SFPU tile word index matching 4-face 16x16 tile layout. */
 static inline unsigned sfpu_word(unsigned vec, unsigned lane) {
     return 64u * (vec >> 1) + (vec & 1u) + 2u * lane;
 }
@@ -89,12 +107,12 @@ static inline uint32_t min_u32(uint32_t a, uint32_t b) {
     return a < b ? a : b;
 }
 
-/* Hardware memory fence after local L1 writes before cross-core notify or DMA. */
+/* Memory: Hardware memory fence after local L1 writes before any cross-core notify/DMA. */
 static inline void fence_memory() {
     asm volatile("fence" ::: "memory");
 }
 
-/* 64-bit latched wrap-safe wall clock in 256-cycle units. */
+/* Timer: 64-bit latched wrap-safe wall clock in 256-cycle units. */
 static inline uint32_t wall_units() {
     const auto *high = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_H);
     const auto *low = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_L);
@@ -135,7 +153,6 @@ static inline void write_dram_bytes(const Access &acc, uint32_t byte_offset, con
     }
 }
 
-/* Check both expected_tag and STATUS_TIMEOUT so Pass-2 timeouts propagate immediately. */
 template <class Access>
 static inline WaitStatus wait_dram_tag_status(const Access &records, uint32_t byte_offset, uint32_t expected_tag,
                                               uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {
@@ -146,19 +163,13 @@ static inline WaitStatus wait_dram_tag_status(const Access &records, uint32_t by
         noc_async_read_barrier();
         invalidate_l1_cache();
         uint32_t v = *ready_ptr;
-        if (v == expected_tag) {
-            return WAIT_OK;
-        }
-        if (v == STATUS_TIMEOUT) {
-            return WAIT_PEER_TIMEOUT;
-        }
+        if (v == expected_tag) return WAIT_OK;
+        if (v == STATUS_TIMEOUT) return WAIT_PEER_TIMEOUT;
         uint32_t now = wall_units();
         if ((now - start) >= wait_unit || (now - frame_start) >= 4u * wait_unit) {
             return WAIT_LOCAL_TIMEOUT;
         }
-        for (uint32_t k = 0u; k < 128u; ++k) {
-            asm volatile("nop");
-        }
+        for (uint32_t k = 0u; k < 128u; ++k) asm volatile("nop");
     }
 }
 

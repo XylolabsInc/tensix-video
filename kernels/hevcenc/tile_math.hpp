@@ -44,6 +44,7 @@ struct TileMath {
     }
 
     // 8-wide SFPU batch for 8 chroma 4x4 blocks with literal lane offsets and DC-only inverse shortcut.
+    __attribute__((noinline))
     void tx_quant_inv_4x4_batch8(const int16_t res[8][16], int16_t lv[8][16], int16_t rec[8][16],
                                  unsigned nz[8], int qp, bool is_inter = false) const {
         static constexpr uint16_t voff16[16] = {
@@ -61,7 +62,7 @@ struct TileMath {
         const int q_div = qp / 6;
         const int q_rem = qp % 6;
         const int qbits = 19 + q_div;
-        const int qoff = (is_inter ? 85 : 171) << (qbits - 9);
+        const int qoff = (is_inter ? 145 : 171) << (qbits - 9);
         const int qs = fwd_scale[q_rem];
         const int ds = 16 * inv_scale[q_rem];
         int32_t deq[8][16];
@@ -116,6 +117,7 @@ struct TileMath {
     }
 
     // 32-wide SFPU batch for 4x 8x8 luma blocks with direct transpose and DC-only inverse shortcut.
+    __attribute__((noinline))
     void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
                                unsigned nz[4], int qp, bool is_inter = false) const {
         static constexpr uint16_t coff8[8] = {0, 1, 64, 65, 128, 129, 192, 193};
@@ -153,35 +155,23 @@ struct TileMath {
         release_result();
         const int32_t *__restrict__ o1 = run_op(op_fwd_dct8_v);
 
-        const int q_div = qp / 6;
-        const int q_rem = qp % 6;
-        const int qbits = 18 + q_div;
-        const int qoff = (is_inter ? 85 : 171) << (qbits - 9);
-        const int qs = fwd_scale[q_rem];
-        const int ds = 16 * inv_scale[q_rem];
         int32_t deq[4][64];
+        int coeff_q[64];
         unsigned any_nz = 0, any_ac = 0;
         for (unsigned q = 0; q < 4; ++q) {
             const unsigned qb = q * 16;
             int16_t *__restrict__ lq = lv[q];
             int32_t *__restrict__ dq = deq[q];
-            unsigned cnz = 0;
             for (unsigned r = 0; r < 8; ++r) {
                 const unsigned co_r = coff8[r] + qb;
-                for (unsigned c = 0; c < 8; ++c) {
-                    const int l = hevc_quant_32(int(o1[co_r + c * 2]), qs, qoff, qbits);
-                    lq[r * 8 + c] = int16_t(l);
-                    if (l != 0) {
-                        ++cnz;
-                        if (r != 0 || c != 0) any_ac = 1;
-                        dq[r * 8 + c] = hevc_dequant_8x8(l, ds, q_div);
-                    } else {
-                        dq[r * 8 + c] = 0;
-                    }
-                }
+                for (unsigned c = 0; c < 8; ++c)
+                    coeff_q[r * 8 + c] = int(o1[co_r + c * 2]);
             }
+            const unsigned cnz = hevc_rdoq_quant_dequant(coeff_q, lq, dq, 8, qp, is_inter, true, false);
             nz[q] = cnz;
             any_nz |= cnz;
+            if (cnz > 1 || (cnz == 1 && lq[0] == 0))
+                any_ac = 1;
         }
         release_result();
 

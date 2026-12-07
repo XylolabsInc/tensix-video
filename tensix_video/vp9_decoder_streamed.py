@@ -252,7 +252,9 @@ class VP9DecoderStreamed:
             self.state = _upload(initial.reshape(-1, PAGE // 4), device, memory)
             self.refs = _allocate([REF_SLOTS * self.frame_pages, PAGE // 4], ttnn.DRAM_MEMORY_CONFIG, device)
             self.out = _allocate([self.output_pages, PAGE // 4], ttnn.DRAM_MEMORY_CONFIG, device)
-            self.profile = _allocate([self.workers + self.entropy_ranks, PAGE // 4], ttnn.DRAM_MEMORY_CONFIG, device)
+            self.profile = _upload(
+                torch.zeros([self.workers + self.entropy_ranks, PAGE // 4], dtype=torch.uint32), device
+            )
             self.code = _upload(words.reshape(-1, 1024), device)
             self.motion_seg = _allocate([4 * self.sb_count, PAGE // 4], ttnn.DRAM_MEMORY_CONFIG, device)
         except BaseException:

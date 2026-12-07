@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-"""Multi-core VP9 Profile 0 encoder (multi-tile, overlapped wavefront loop filter, and 64-bit rate control)."""
+"""Multi-core VP9 Profile 0 encoder (multi-tile, overlapped wavefront loop filter, adaptive probabilities, and 64-bit rate control)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -21,9 +21,11 @@ DMA_ALIGN = 64
 SB_SLOT_BYTES = 20480
 MI_SLOT_BYTES = 512
 TILE_BUF_BYTES = 131072
+COUNTS_STAGE_BYTES = 16384
+TILE_STAGE_SLOT_BYTES = TILE_BUF_BYTES + COUNTS_STAGE_BYTES
+PROBS_PAGES = 3
 MAX_TILE_COLS = 4
 L1_MARGIN = 16 * 1024
-MAX_HANDSHAKE_WORKERS = SB_SLOT_BYTES // DMA_ALIGN
 
 STATUS_OK = 0
 STATUS_NEED_CAPACITY = 1
@@ -104,20 +106,18 @@ def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
     math_h = (KERNELS / "vp9enc_math.h").read_text().replace('#include "vp9enc_tables.h"', "")
     v2_tables = (KERNELS / "vp9enc_v2_tables.h").read_text()
     v5_tables = (KERNELS / "vp9enc_v5_tables.h").read_text()
-    v5_loop = (KERNELS / "vp9enc_v5_loop.h").read_text()
-    v5_tile = (
-        (KERNELS / "vp9enc_v5_tile.h")
+    v3_tables = (KERNELS / "vp9enc_v3_tables.h").read_text()
+    v3_math = (KERNELS / "vp9enc_v3_math.h").read_text().replace('#include "vp9enc_math.h"', "")
+    v3_tile = (
+        (KERNELS / "vp9enc_v3_tile.h")
         .read_text()
-        .replace('#include "../v1/vp9enc_tables.h"', "")
-        .replace('#include "../v1/vp9enc_bool.h"', "")
-        .replace('#include "../v1/vp9enc_math.h"', "")
-        .replace('#include "../v2/vp9enc_v2_tables.h"', "")
         .replace('#include "vp9enc_tables.h"', "")
         .replace('#include "vp9enc_bool.h"', "")
         .replace('#include "vp9enc_math.h"', "")
         .replace('#include "vp9enc_v2_tables.h"', "")
         .replace('#include "vp9enc_v5_tables.h"', "")
-        .replace('#include "vp9enc_v5_loop.h"', "")
+        .replace('#include "vp9enc_v3_tables.h"', "")
+        .replace('#include "vp9enc_v3_math.h"', "")
     )
     common = (KERNELS / "common.hpp").read_text().replace("#pragma once", "")
 
@@ -128,8 +128,9 @@ def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
         text = text.replace("// VP9ENC_INCLUDE_MATH", math_h)
         text = text.replace("// VP9ENC_INCLUDE_V2_TABLES", v2_tables)
         text = text.replace("// VP9ENC_INCLUDE_V5_TABLES", v5_tables)
-        text = text.replace("// VP9ENC_INCLUDE_V5_LOOP", v5_loop)
-        text = text.replace("// VP9ENC_INCLUDE_V5_TILE", v5_tile)
+        text = text.replace("// VP9ENC_INCLUDE_V3_TABLES", v3_tables)
+        text = text.replace("// VP9ENC_INCLUDE_V3_MATH", v3_math)
+        text = text.replace("// VP9ENC_INCLUDE_V3_TILE", v3_tile)
         text = text.replace("// VP9ENC_INCLUDE_COMMON", common)
         return text
 
@@ -216,12 +217,10 @@ class VP9Encoder:
         )
         self.tag = 0
         self.frame_idx = 0
-        self.last_device_ticks = 0
-
-        self.last_slot = 2
-        self.alt_toggle = 0
-        self.mi_toggle = 0
+        self.last_slot = 0
         self.prev_mi_valid = False
+        self.mi_toggle = 0
+        self.last_device_ticks = 0
 
         self.cw = (width + 1) // 2
         self.ch = (height + 1) // 2
@@ -261,15 +260,11 @@ class VP9Encoder:
         self.worker_coords = [c for c in all_coords if c not in bool_set]
         self.num_workers = len(self.worker_coords)
         self.num_bool = len(self.bool_coords)
-        if self.num_workers > MAX_HANDSHAKE_WORKERS:
-            raise ValueError(
-                f"VP9 encoder worker count {self.num_workers} exceeds handshake slot capacity {MAX_HANDSHAKE_WORKERS}"
-            )
         self.worker_cores = _coords_to_range_set(self.worker_coords)
         self.bool_cores = _coords_to_range_set(self.bool_coords)
         self.all_cores = _coords_to_range_set([*self.worker_coords, *self.bool_coords])
 
-        self.wait_unit = (1 << 26) // 256
+        self.wait_unit = (1 << 28) // 256
         self.code_pages = _ceil_pages(len(code_words) * 4, CODE_PAGE_BYTES)
 
         math_cfg = ttnn.ComputeConfigDescriptor(math_approx_mode=False, fp32_dest_acc_en=True)
@@ -294,37 +289,37 @@ class VP9Encoder:
             _cb(self.worker_cores, 4, ttnn.int32, 64, 64),
             _cb(self.worker_cores, 16, ttnn.int32, 4096, 4096),
             _cb(self.all_cores, 8, ttnn.int32, SB_SLOT_BYTES, 2 * SB_SLOT_BYTES),
-            _cb(self.all_cores, 9, ttnn.int32, 49152, 49152),
-            _cb(self.all_cores, 10, ttnn.int32, 16384, 16384),
+            _cb(self.all_cores, 9, ttnn.int32, 65536, 65536),
+            _cb(self.all_cores, 10, ttnn.int32, 49152, 49152),
             _cb(self.bool_cores, 11, ttnn.int32, TILE_BUF_BYTES, TILE_BUF_BYTES),
         ]
         worker_cb_bytes = (
             4096 + 4096 + self.code_pages * 4096 + 2048 + 64 + 4096
-            + 2 * SB_SLOT_BYTES + 49152 + 16384
+            + 2 * SB_SLOT_BYTES + 65536 + 49152
         )
-        bool_cb_bytes = 2 * SB_SLOT_BYTES + 49152 + 16384 + TILE_BUF_BYTES
+        bool_cb_bytes = 2 * SB_SLOT_BYTES + 65536 + 49152 + TILE_BUF_BYTES
         l1_limit = int(ttnn.get_max_worker_l1_unreserved_size()) - L1_MARGIN
         if max(worker_cb_bytes, bool_cb_bytes) > l1_limit:
             raise ValueError(
                 f"CBs {max(worker_cb_bytes, bool_cb_bytes)} exceed device L1 limit {l1_limit}"
             )
 
-        self.output_pages = _ceil_pages(output_capacity or max(self.visible_bytes, 65536))
-        self.record_pages = (self.total_sbs + 4 + MAX_TILE_COLS) * (SB_SLOT_BYTES // PAGE_BYTES)
-        self.tile_stage_pages = MAX_TILE_COLS * (TILE_BUF_BYTES // PAGE_BYTES)
+        self.output_pages = _ceil_pages(output_capacity or max(self.visible_bytes, 262144))
+        self.record_pages = (self.total_sbs + 8 + self.num_workers) * (SB_SLOT_BYTES // PAGE_BYTES)
+        self.tile_stage_pages = MAX_TILE_COLS * (TILE_STAGE_SLOT_BYTES // PAGE_BYTES)
         self.recon_pages = _ceil_pages(self.picture_bytes)
         self.mi_pages = _ceil_pages(self.total_sbs * MI_SLOT_BYTES)
 
         code_buf = torch.zeros(self.code_pages * (CODE_PAGE_BYTES // 4), dtype=torch.uint32)
-        code_buf[: len(code_words)] = torch.tensor(code_words, dtype=torch.uint32)
+        code_buf[: len(code_words)] = torch.tensor(code_words, dtype=torch.int64).to(torch.uint32)
 
         rc_init_bytes = bytearray(PAGE_BYTES)
-        init_q = 96 if self.target_bit_s > 0 else self.base_q_idx
+        init_q = max(4, min(255, 96 if self.target_bit_s > 0 else self.base_q_idx))
         rc_init_bytes[:24] = pack("<qqII", 0, 0, init_q, 0)
         rc_buf = torch.frombuffer(rc_init_bytes, dtype=torch.uint32).reshape(1, PAGE_BYTES // 4)
 
         self.code = self.records = self.output = self.completion = self.tile_stage = None
-        self.unfilt = self.rc_state = None
+        self.unfilt = self.rc_state = self.probs_state = None
         self.pic_slots = [None, None, None]
         self.mi_slots = [None, None]
         try:
@@ -340,8 +335,11 @@ class VP9Encoder:
             self.unfilt = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
             self.rc_state = _upload_u32(rc_buf, device)
             self.output = _allocate_u32([self.output_pages, PAGE_BYTES // 4], device)
-            self.completion = _allocate_u32([1, PAGE_BYTES // 4], device)
+            self.completion = _upload_u32(torch.zeros([1, PAGE_BYTES // 4], dtype=torch.uint32), device)
             self.tile_stage = _allocate_u32([self.tile_stage_pages, PAGE_BYTES // 4], device)
+            self.probs_state = _upload_u32(
+                torch.zeros([PROBS_PAGES, PAGE_BYTES // 4], dtype=torch.uint32), device
+            )
         except BaseException:
             self.close()
             raise
@@ -385,17 +383,14 @@ class VP9Encoder:
         self.tag += 1
         frame_tag = self.frame_idx + 1
         is_key = bool(force_key or (self.frame_idx % self.gop_size == 0))
-        use_prev_mvs = bool((not is_key) and self.prev_mi_valid)
-
         if is_key:
-            recon_slot = 2
+            recon_slot = 0
             ref_slot = 0
+            use_prev_mvs = False
         else:
-            recon_slot = self.alt_toggle
             ref_slot = self.last_slot
-            if recon_slot == ref_slot:
-                recon_slot = 1 - recon_slot
-
+            recon_slot = (self.last_slot + 1) % 3
+            use_prev_mvs = self.prev_mi_valid
         prev_mi_idx = 1 - self.mi_toggle
         cur_mi_idx = self.mi_toggle
 
@@ -413,14 +408,16 @@ class VP9Encoder:
             self.unfilt,
             self.rc_state,
             self.tile_stage,
+            self.probs_state,
         ]
         try:
             access = [ttnn.TensorAccessorArgs(t).get_compile_time_args() for t in tensors]
             flat, offsets = [], []
+            header_len = 1 + len(tensors)
             for field in access:
-                offsets.append(12 + len(flat))
+                offsets.append(header_len + len(flat))
                 flat.extend(field)
-            ct = [self.code_pages, *offsets[1:], *flat]
+            ct = [self.code_pages, *offsets, *flat]
 
             common_rt = [
                 *(t.buffer_address() for t in tensors[:11]),
@@ -442,6 +439,7 @@ class VP9Encoder:
                 self.fps_den,
                 frame_tag,
                 tensors[11].buffer_address(),
+                tensors[12].buffer_address(),
             ]
 
             def pad32(vals: list[int]) -> list[int]:
@@ -495,31 +493,30 @@ class VP9Encoder:
             if timed:
                 ttnn.synchronize_device(self.device)
                 t0 = perf_counter_ns()
-            ttnn.generic_op(tensors, desc)
-            if timed:
+                ttnn.generic_op(tensors, desc)
                 ttnn.synchronize_device(self.device)
                 elapsed_ns = perf_counter_ns() - t0
             else:
+                ttnn.generic_op(tensors, desc)
                 elapsed_ns = 0
 
             comp = _read_u32(self.completion).tobytes()
             status, frame_bytes, _comp_hdr, timeout_site, done_tag, chosen_q, chosen_lf = unpack_from("<7I", comp)
             self.last_device_ticks = unpack_from("<I", comp, 44)[0]
             if status == STATUS_TIMEOUT:
-                raise RuntimeError(f"VP9 V5 encoder timeout site={timeout_site} tag={self.tag}")
+                raise RuntimeError(f"VP9 encoder timeout site={timeout_site} tag={self.tag}")
             if status != STATUS_OK or done_tag != self.tag:
                 raise RuntimeError(
-                    f"VP9 V5 encoder failed status={status} bytes={frame_bytes} tag={done_tag}/{self.tag}"
+                    f"VP9 encoder failed status={status} bytes={frame_bytes} tag={done_tag}/{self.tag}"
                 )
             payload = _read_u32(self.output).tobytes()[:frame_bytes]
             recon = self._unpack_recon(_read_u32(self.pic_slots[recon_slot])) if self.return_recon else None
 
             self.last_slot = recon_slot
             if is_key:
-                self.alt_toggle = 0
                 self.prev_mi_valid = False
+                self.mi_toggle = 0
             else:
-                self.alt_toggle = 1 - recon_slot
                 self.prev_mi_valid = True
                 self.mi_toggle = 1 - self.mi_toggle
             self.frame_idx += 1
@@ -533,18 +530,32 @@ class VP9Encoder:
                 device_ticks=self.last_device_ticks,
             )
         finally:
-            ttnn.deallocate(source_t)
+            if source_t is not None:
+                try:
+                    ttnn.deallocate(source_t)
+                except Exception:
+                    pass
 
     def close(self) -> None:
-        for name in ("tile_stage", "code", "records", "output", "completion", "unfilt", "rc_state"):
+        for name in (
+            "tile_stage", "probs_state", "code", "records", "output",
+            "completion", "unfilt", "rc_state",
+        ):
             tensor = getattr(self, name, None)
+            setattr(self, name, None)
             if tensor is not None:
-                ttnn.deallocate(tensor)
-                setattr(self, name, None)
+                try:
+                    ttnn.deallocate(tensor)
+                except Exception:
+                    pass
         for attr in ("pic_slots", "mi_slots"):
             lst = getattr(self, attr, None)
             if lst:
-                for i, t in enumerate(lst):
+                for i in range(len(lst)):
+                    t = lst[i]
+                    lst[i] = None
                     if t is not None:
-                        ttnn.deallocate(t)
-                        lst[i] = None
+                        try:
+                            ttnn.deallocate(t)
+                        except Exception:
+                            pass

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-"""Multi-core AV1 Main 8-bit encoder (2D multi-tile, parallel entropy coding, deblocking, and 64-bit rate control)."""
+"""Multi-core AV1 Main 8-bit encoder (2D multi-tile, parallel entropy coding, deblocking, CDEF, adaptive CDFs, and 64-bit rate control)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -19,12 +19,13 @@ PAGE_BYTES = 1024
 CODE_PAGE_BYTES = 4096
 DMA_ALIGN = 64
 SB_SLOT_BYTES = 20480
+CDF_PAGES = 6
 EC_BODY_BYTES = 131072
 TILE_STAGE_BYTES = 131072
 MAX_TILES = 8
-WORKER_SCRATCH_BYTES = 49152
+WORKER_SCRATCH_BYTES = 65536
+EC_SCRATCH_BYTES = 32768
 L1_MARGIN = 16 * 1024
-MAX_HANDSHAKE_WORKERS = SB_SLOT_BYTES // DMA_ALIGN
 
 STATUS_OK = 0
 STATUS_NEED_CAPACITY = 1
@@ -90,27 +91,29 @@ def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
     from kernels.av1enc.sfpu_image import program_image
 
     tables = (KERNELS / "av1enc_tables.h").read_text()
+    v3_tables = (KERNELS / "av1enc_v3_tables.h").read_text()
     ec_h = (KERNELS / "av1enc_ec.h").read_text()
-    log2_helper = "static inline unsigned av1enc_log2(unsigned v) { return (unsigned)(31 - __builtin_clz(v)); }"
     math_h = (KERNELS / "av1enc_math.h").read_text().replace('#include "av1enc_tables.h"', "")
     loop_h = (KERNELS / "av1enc_loop.h").read_text()
-    tile_h = (
-        (KERNELS / "av1enc_tile.h")
+    v3_tile = (
+        (KERNELS / "av1enc_v3_tile.h")
         .read_text()
         .replace('#include "av1enc_tables.h"', "")
+        .replace('#include "av1enc_v3_tables.h"', "")
         .replace('#include "av1enc_ec.h"', "")
         .replace('#include "av1enc_math.h"', "")
+        .replace('#include "av1enc_loop.h"', "")
     )
     common = (KERNELS / "common.hpp").read_text().replace("#pragma once", "")
 
     def expand(path: Path, role_define: str) -> str:
         text = f"#define {role_define}\n" + path.read_text()
         text = text.replace("// AV1ENC_INCLUDE_TABLES", tables)
-        text = text.replace("// AV1ENC_INCLUDE_EC_LOG2", log2_helper)
+        text = text.replace("// AV1ENC_INCLUDE_V3_TABLES", v3_tables)
         text = text.replace("// AV1ENC_INCLUDE_EC", ec_h)
         text = text.replace("// AV1ENC_INCLUDE_MATH", math_h)
         text = text.replace("// AV1ENC_INCLUDE_LOOP", loop_h)
-        text = text.replace("// AV1ENC_INCLUDE_TILE", tile_h)
+        text = text.replace("// AV1ENC_INCLUDE_V3_TILE", v3_tile)
         text = text.replace("// AV1ENC_INCLUDE_COMMON", common)
         return text
 
@@ -167,7 +170,7 @@ class AV1Encoder:
         output_capacity: int | None = None,
     ):
         if not (16 <= width <= 1920 and 16 <= height <= 1088 and width % 16 == 0 and height % 16 == 0):
-            raise ValueError(f"Unsupported A5 dimensions {width}x{height} (must be multiples of 16)")
+            raise ValueError(f"Unsupported AV1 dimensions {width}x{height} (must be multiples of 16)")
         if not (1 <= base_q_idx <= 255):
             raise ValueError(f"base_q_idx must be in 1..255, got {base_q_idx}")
 
@@ -237,15 +240,11 @@ class AV1Encoder:
         self.worker_coords = [c for c in all_coords if c not in ec_set]
         self.num_workers = len(self.worker_coords)
         self.num_ec = len(self.ec_coords)
-        if self.num_workers > MAX_HANDSHAKE_WORKERS:
-            raise ValueError(
-                f"AV1 encoder worker count {self.num_workers} exceeds handshake slot capacity {MAX_HANDSHAKE_WORKERS}"
-            )
         self.worker_cores = _coords_to_range_set(self.worker_coords)
         self.ec_core = _coords_to_range_set(self.ec_coords)
         self.all_cores = _coords_to_range_set([*self.worker_coords, *self.ec_coords])
 
-        self.wait_unit = (1 << 26) // 256
+        self.wait_unit = (1 << 28) // 256
         self.code_pages = _ceil_pages(len(code_words) * 4, CODE_PAGE_BYTES)
 
         math_cfg = ttnn.ComputeConfigDescriptor(math_approx_mode=False, fp32_dest_acc_en=True)
@@ -271,45 +270,51 @@ class AV1Encoder:
             _cb(self.worker_cores, 16, ttnn.int32, 4096, 4096),
             _cb(self.all_cores, 8, ttnn.int32, SB_SLOT_BYTES, 2 * SB_SLOT_BYTES),
             _cb(self.all_cores, 9, ttnn.int32, WORKER_SCRATCH_BYTES, WORKER_SCRATCH_BYTES),
-            _cb(self.all_cores, 10, ttnn.int32, 16384, 16384),
+            _cb(self.all_cores, 10, ttnn.int32, EC_SCRATCH_BYTES, EC_SCRATCH_BYTES),
             _cb(self.ec_core, 11, ttnn.int32, EC_BODY_BYTES, EC_BODY_BYTES),
         ]
         worker_cb_bytes = (
             4096 + 4096 + self.code_pages * 4096 + 2048 + 64 + 4096
-            + 2 * SB_SLOT_BYTES + WORKER_SCRATCH_BYTES + 16384
+            + 2 * SB_SLOT_BYTES + WORKER_SCRATCH_BYTES + EC_SCRATCH_BYTES
         )
-        ec_cb_bytes = 2 * SB_SLOT_BYTES + WORKER_SCRATCH_BYTES + 16384 + EC_BODY_BYTES
+        ec_cb_bytes = 2 * SB_SLOT_BYTES + WORKER_SCRATCH_BYTES + EC_SCRATCH_BYTES + EC_BODY_BYTES
         l1_limit = int(ttnn.get_max_worker_l1_unreserved_size()) - L1_MARGIN
         if max(worker_cb_bytes, ec_cb_bytes) > l1_limit:
             raise ValueError(f"CBs {max(worker_cb_bytes, ec_cb_bytes)} exceed device L1 limit {l1_limit}")
 
-        self.output_pages = _ceil_pages(output_capacity or max(self.visible_bytes, 65536))
-        self.record_pages = (self.total_sbs + 4) * (SB_SLOT_BYTES // PAGE_BYTES)
+        self.output_pages = _ceil_pages(output_capacity or max(self.visible_bytes, 262144))
+        self.record_pages = (self.total_sbs + 8 + self.num_workers) * (SB_SLOT_BYTES // PAGE_BYTES)
         self.recon_pages = _ceil_pages(self.picture_bytes)
 
         code_buf = torch.zeros(self.code_pages * (CODE_PAGE_BYTES // 4), dtype=torch.uint32)
-        code_buf[: len(code_words)] = torch.tensor(code_words, dtype=torch.uint32)
+        code_buf[: len(code_words)] = torch.tensor(code_words, dtype=torch.int64).to(torch.uint32)
 
         rc_init_bytes = bytearray(PAGE_BYTES)
         rc_init_bytes[:24] = pack("<qqII", 0, 0, self.base_q_idx, 0)
         rc_buf = torch.frombuffer(rc_init_bytes, dtype=torch.uint32).reshape(1, PAGE_BYTES // 4)
 
         self.code = self.records = self.ref_buf = self.recon_buf = None
-        self.unfilt = self.rc_state = self.output = self.completion = self.tile_stage = None
+        self.unfilt = self.rc_state = self.output = self.completion = None
+        self.tile_stage = self.cdf_state = None
         try:
             self.code = _upload_u32(code_buf.reshape(-1, CODE_PAGE_BYTES // 4), device)
             self.records = _upload_u32(
                 torch.zeros([self.record_pages, PAGE_BYTES // 4], dtype=torch.uint32), device
             )
-            self.ref_buf = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
+            self.ref_buf = _upload_u32(
+                torch.zeros([self.recon_pages, PAGE_BYTES // 4], dtype=torch.uint32), device
+            )
             self.recon_buf = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
             self.unfilt = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
             self.rc_state = _upload_u32(rc_buf, device)
             self.output = _allocate_u32([self.output_pages, PAGE_BYTES // 4], device)
-            self.completion = _allocate_u32([1, PAGE_BYTES // 4], device)
+            self.completion = _upload_u32(torch.zeros([1, PAGE_BYTES // 4], dtype=torch.uint32), device)
             self.tile_stage = _upload_u32(
                 torch.zeros([MAX_TILES * (TILE_STAGE_BYTES // PAGE_BYTES), PAGE_BYTES // 4], dtype=torch.uint32),
                 device,
+            )
+            self.cdf_state = _upload_u32(
+                torch.zeros([CDF_PAGES, PAGE_BYTES // 4], dtype=torch.uint32), device
             )
         except BaseException:
             self.close()
@@ -366,14 +371,16 @@ class AV1Encoder:
             self.unfilt,
             self.rc_state,
             self.tile_stage,
+            self.cdf_state,
         ]
         try:
             access = [ttnn.TensorAccessorArgs(t).get_compile_time_args() for t in tensors]
             flat, offsets = [], []
+            header_len = 1 + len(tensors)
             for field in access:
-                offsets.append(10 + len(flat))
+                offsets.append(header_len + len(flat))
                 flat.extend(field)
-            ct = [self.code_pages, *offsets[1:], *flat]
+            ct = [self.code_pages, *offsets, *flat]
 
             common_rt = [
                 *(t.buffer_address() for t in tensors),
@@ -447,21 +454,21 @@ class AV1Encoder:
             if timed:
                 ttnn.synchronize_device(self.device)
                 t0 = perf_counter_ns()
-            ttnn.generic_op(tensors, desc)
-            if timed:
+                ttnn.generic_op(tensors, desc)
                 ttnn.synchronize_device(self.device)
                 elapsed_ns = perf_counter_ns() - t0
             else:
+                ttnn.generic_op(tensors, desc)
                 elapsed_ns = 0
 
             comp = _read_u32(self.completion).tobytes()
             status, frame_bytes, _hdr_len, timeout_site, done_tag, chosen_q, chosen_lf = unpack_from("<7I", comp)
             self.last_device_ticks = unpack_from("<I", comp, 44)[0]
             if status == STATUS_TIMEOUT:
-                raise RuntimeError(f"AV1 A5 encoder timeout site={timeout_site} tag={self.tag}")
+                raise RuntimeError(f"AV1 encoder timeout site={timeout_site} tag={self.tag}")
             if status != STATUS_OK or done_tag != self.tag:
                 raise RuntimeError(
-                    f"AV1 A5 encoder failed status={status} bytes={frame_bytes} tag={done_tag}/{self.tag}"
+                    f"AV1 encoder failed status={status} bytes={frame_bytes} tag={done_tag}/{self.tag}"
                 )
             payload = _read_u32(self.output).tobytes()[:frame_bytes]
             recon = self._unpack_recon(_read_u32(self.recon_buf)) if self.return_recon else None
@@ -477,14 +484,21 @@ class AV1Encoder:
                 device_ticks=self.last_device_ticks,
             )
         finally:
-            ttnn.deallocate(source_t)
+            if source_t is not None:
+                try:
+                    ttnn.deallocate(source_t)
+                except Exception:
+                    pass
 
     def close(self) -> None:
         for name in (
-            "tile_stage", "code", "records", "ref_buf", "recon_buf",
+            "tile_stage", "cdf_state", "code", "records", "ref_buf", "recon_buf",
             "unfilt", "rc_state", "output", "completion",
         ):
             tensor = getattr(self, name, None)
+            setattr(self, name, None)
             if tensor is not None:
-                ttnn.deallocate(tensor)
-                setattr(self, name, None)
+                try:
+                    ttnn.deallocate(tensor)
+                except Exception:
+                    pass

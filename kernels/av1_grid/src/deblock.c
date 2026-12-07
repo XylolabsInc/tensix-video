@@ -145,7 +145,7 @@ void av1_deblock_pass_slice(const Av1FilterFrame *metadata, uint8_t *pixels, Av1
         for (unsigned p = 0; p < planes; ++p) {
             unsigned sub = p != 0;
             unsigned stride = layout.stride >> sub;
-            unsigned chunk_w = stride >= 64u ? 64u : stride;
+            unsigned chunk_w = stride % 64u == 0 ? 64u : stride;
             unsigned chunks = stride / chunk_w;
             uint8_t *plane = pixels + filter_plane_offset(layout, p);
             for (unsigned ch = 0; ch < chunks; ++ch) {

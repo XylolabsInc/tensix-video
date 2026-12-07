@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-"""Build fused VP9 4x4 forward+quant+dequant+inverse+recon SFPU instruction images.
+"""Build 8-entry 4-pass 1D 8-point VP9 VP9 DCT8/ADST8 + RDOQ-DZ + dequant + IDCT8/IADST8 + recon SFPU images.
 
-One SFPU lane processes one complete 4x4 block (up to 32 independent 4x4 blocks per tile):
-- INPUT  (Dst 0..15):  src[r*4 + c]
-- INPUT  (Dst 16..31): pred[r*4 + c]
-- PRED   (Dst 32..37): dc_step, ac_step, dc_bias, ac_bias, dc_recip, ac_recip
-- OUTPUT (Dst 64..79): recon[r*4 + c] (clipped 0..255)
-- OUTPUT (Dst 80..95): levels[r*4 + c] (signed quantized int32)
-- TEMP   (Dst 96..127): intermediate transform values and scratch
+Processes up to 4 complete 8x8 blocks in parallel (8 lanes per 8x8 block, 1 row/col per lane):
+- Entry 0 (FDCT8_ROW):       INPUT 0..7=src, 8..15=pred -> (src-pred)<<3 -> FDCT8 -> (v+2)>>2 -> OUTPUT 64..71
+- Entry 1 (FADST8_ROW):      INPUT 0..7=src, 8..15=pred -> (src-pred)<<3 -> FADST8 -> (v+2)>>2 -> OUTPUT 64..71
+- Entry 2 (FDCT8_COL_Q_DQ):  INPUT 0..7=col -> FDCT8 -> recip24 DZ + level-1 RDOQ + dq -> OUTPUT 64..71=lvl, 72..79=dq
+- Entry 3 (FADST8_COL_Q_DQ): INPUT 0..7=col -> FADST8 -> recip24 DZ + level-1 RDOQ + dq -> OUTPUT 64..71=lvl, 72..79=dq
+- Entry 4 (IDCT8_ROW):       INPUT 0..7=dq -> IDCT8 -> OUTPUT 64..71
+- Entry 5 (IADST8_ROW):      INPUT 0..7=dq -> IADST8 -> OUTPUT 64..71
+- Entry 6 (IDCT8_COL_RECON): INPUT 0..7=col, 8..15=pred_T -> IDCT8 -> (v+16)>>5 + pred_T + clip8 -> OUTPUT 64..71
+- Entry 7 (IADST8_COL_RECON):INPUT 0..7=col, 8..15=pred_T -> IADST8 -> (v+16)>>5 + pred_T + clip8 -> OUTPUT 64..71
 """
 from functools import lru_cache
 
@@ -19,7 +21,7 @@ INPUT, PRED, OUTPUT, TEMP = 0, 32, 64, 96
 ZERO = 9  # Hardware LREG containing zero.
 
 
-class EncSFPU(InstructionStream):
+class Vp9V3SFPU(InstructionStream):
     def alu(self, opcode, source, dest, mode, immediate=0):
         self.emit(opcode, ((immediate & 0xfff) << 12) | (source << 8) | (dest << 4) | mode)
 
@@ -52,14 +54,13 @@ class EncSFPU(InstructionStream):
         self.alu(0x7d, source, dest, 0)
 
     def bitand(self, dest, source):
-        """dest &= source (SFPAND mode 0)."""
         self.alu(0x7e, source, dest, 0)
 
     def mul24(self, dest, x, y, high=False):
         self.emit(0x98, (x << 16) | (y << 12) | (ZERO << 8) | (dest << 4) | int(high))
 
     def product(self, vector, constant, dest):
-        """Signed int32 times signed constant (|constant| < 2^16). Clobbers R0..R4."""
+        """Exact signed int32 * signed constant (|constant| < 2^15). Clobbers R0..R4."""
         self.load(0, vector)
         self.immediate(1, abs(constant))
         self.shift(4, 0, -23, signed=False)
@@ -76,236 +77,233 @@ class EncSFPU(InstructionStream):
         self.add(reg, 7)  # R7 holds 8192.
         self.shift(reg, reg, -14, signed=True)
 
-    def fdct4_line(self, v):
-        """In-place 1D 4-point forward DCT on Dst vectors v[0..3]."""
-        s0, s3, s1, s2, sp, sm = TEMP + 16, TEMP + 17, TEMP + 18, TEMP + 19, TEMP + 20, TEMP + 21
-        self.load(0, v[0])
-        self.load(1, v[3])
+    def bfly(self, va, vb, r14=False):
+        """In-place va, vb = va + vb, va - vb (optionally rounded >> 14)."""
+        self.load(0, va)
+        self.load(1, vb)
         self.move(2, 1)
         self.add(1, 0)
         self.subtract_from(2, 0)
-        self.store(1, s0)
-        self.store(2, s3)
+        if r14:
+            self.round14(1)
+            self.round14(2)
+        self.store(1, va)
+        self.store(2, vb)
 
-        self.load(0, v[1])
-        self.load(1, v[2])
-        self.move(2, 1)
-        self.add(1, 0)
-        self.subtract_from(2, 0)
-        self.store(1, s1)
-        self.store(2, s2)
+    def rot_idct(self, va, vb, ca, cb, r14=True):
+        """Exact VP9 inverse pair: td = va*ca - vb*cb, te = va*cb + vb*ca; vb=td, va=te (or caller swaps)."""
+        # Computes: va_new = va*cb + vb*ca (te), vb_new = va*ca - vb*cb (td)
+        t_a, t_b = TEMP + 16, TEMP + 17
+        self.product(va, ca, 5)
+        self.product(vb, cb, 6)
+        self.subtract_from(6, 5)  # R6 = va*ca - vb*cb = td
+        if r14:
+            self.round14(6)
+        self.store(6, t_b)
 
-        self.load(0, s0)
-        self.load(1, s1)
-        self.move(2, 1)
-        self.add(1, 0)
-        self.subtract_from(2, 0)
-        self.store(1, sp)
-        self.store(2, sm)
+        self.product(va, cb, 5)
+        self.product(vb, ca, 6)
+        self.add(5, 6)  # R5 = va*cb + vb*ca = te
+        if r14:
+            self.round14(5)
+        self.store(5, t_a)
 
-        self.product(sp, 11585, 5)
-        self.round14(5)
-        self.store(5, v[0])
+        self.load(0, t_a)
+        self.load(1, t_b)
+        self.store(0, va)
+        self.store(1, vb)
 
-        self.product(sm, 11585, 5)
-        self.round14(5)
-        self.store(5, v[2])
-
-        self.product(s3, 15137, 5)
-        self.product(s2, 6270, 6)
+    def rot_fdct(self, va, vb, ca, cb):
+        """Exact VP9 forward pair: ta = r14(vb*ca + va*cb), tb = r14(va*ca - vb*cb); va=ta, vb=tb."""
+        t_a, t_b = TEMP + 16, TEMP + 17
+        self.product(vb, ca, 5)
+        self.product(va, cb, 6)
         self.add(5, 6)
         self.round14(5)
-        self.store(5, v[1])
+        self.store(5, t_a)
 
-        self.product(s3, 6270, 5)
-        self.product(s2, 15137, 6)
+        self.product(va, ca, 5)
+        self.product(vb, cb, 6)
         self.subtract_from(6, 5)
         self.round14(6)
-        self.store(6, v[3])
+        self.store(6, t_b)
 
-    def fadst4_line(self, v):
-        """In-place 1D 4-point forward ADST on Dst vectors v[0..3]."""
-        t = [TEMP + 16, TEMP + 17, TEMP + 18, TEMP + 19]
-        for i in range(4):
-            self.load(0, v[i])
-            self.store(0, t[i])
+        self.load(0, t_a)
+        self.load(1, t_b)
+        self.store(0, va)
+        self.store(1, vb)
 
-        # out[0] = round14(5283*x0 + 9929*x1 + 13377*x2 + 15212*x3)
-        self.product(t[0], 5283, 5)
-        for src_v, coeff in ((t[1], 9929), (t[2], 13377), (t[3], 15212)):
-            self.product(src_v, coeff, 6)
-            self.add(5, 6)
-        self.round14(5)
-        self.store(5, v[0])
+    def fdct8_inplace(self, x):
+        """Exact VP9 vp9v3_fdct8_1d: expects x[0..7] pre-permuted (x[0]=in0, x[4]=in1, x[2]=in2, x[6]=in3, x[1]=in4, x[5]=in5, x[3]=in6, x[7]=in7)."""
+        self.bfly(x[6], x[1])
+        self.bfly(x[2], x[5])
+        self.bfly(x[4], x[3])
+        self.bfly(x[0], x[7])
+        self.rot_fdct(x[3], x[5], 11585, 11585)
+        self.bfly(x[7], x[3])
+        self.bfly(x[1], x[5])
+        # x[5] = r14(x[5]*13623 + x[3]*9102), x[3] = r14(x[3]*13623 - x[5]*9102)
+        self.rot_fdct(x[3], x[5], 13623, 9102)
+        # swap back: rot_fdct puts ta in first arg, tb in second arg -> we wanted x[5]=ta, x[3]=tb!
+        self.load(0, x[3]); self.load(1, x[5]); self.store(0, x[5]); self.store(1, x[3])
+        # x[1] = r14(x[1]*3196 + x[7]*16069), x[7] = r14(x[7]*3196 - x[1]*16069)
+        self.rot_fdct(x[7], x[1], 3196, 16069)
+        self.load(0, x[7]); self.load(1, x[1]); self.store(0, x[1]); self.store(1, x[7])
+        self.bfly(x[4], x[2])
+        self.bfly(x[0], x[6])
+        # x[2] = r14(x[2]*6270 + x[6]*15137), x[6] = r14(x[6]*6270 - x[2]*15137)
+        self.rot_fdct(x[6], x[2], 6270, 15137)
+        self.load(0, x[6]); self.load(1, x[2]); self.store(0, x[2]); self.store(1, x[6])
+        # x[0] = r14(x[4]*11585 + x[0]*11585), x[4] = r14(x[0]*11585 - x[4]*11585)
+        self.rot_fdct(x[0], x[4], 11585, 11585)
 
-        # out[1] = round14(13377 * (x0 + x1 - x3))
-        self.load(0, t[0])
-        self.load(1, t[1])
-        self.add(0, 1)
-        self.load(1, t[3])
-        self.subtract_from(1, 0)
-        self.store(1, TEMP + 20)
-        self.product(TEMP + 20, 13377, 5)
-        self.round14(5)
-        self.store(5, v[1])
+    def idct8_inplace(self, x):
+        """Exact VP9 vp9v3_idct8_1d on x[0..7]; output order is [x0,x4,x2,x6,x1,x5,x3,x7]."""
+        # td = r14(x[0]*11585 - x[4]*11585), te = r14(x[0]*11585 + x[4]*11585); x[4]=td, x[0]=te
+        self.rot_idct(x[0], x[4], 11585, 11585, r14=True)
+        # td = r14(x[2]*6270 - x[6]*15137), te = r14(x[2]*15137 + x[6]*6270); x[2]=td, x[6]=te
+        self.rot_idct(x[2], x[6], 6270, 15137, r14=True)
+        self.load(0, x[2]); self.load(1, x[6]); self.store(0, x[6]); self.store(1, x[2])
+        self.bfly(x[0], x[6])
+        self.bfly(x[4], x[2])
+        # td = r14(x[1]*3196 - x[7]*16069), te = r14(x[1]*16069 + x[7]*3196); x[1]=td, x[7]=te
+        self.rot_idct(x[1], x[7], 3196, 16069, r14=True)
+        self.load(0, x[1]); self.load(1, x[7]); self.store(0, x[7]); self.store(1, x[1])
+        # td = r14(x[5]*13623 - x[3]*9102), te = r14(x[5]*9102 + x[3]*13623); x[5]=td, x[3]=te
+        self.rot_idct(x[5], x[3], 13623, 9102, r14=True)
+        self.load(0, x[5]); self.load(1, x[3]); self.store(0, x[3]); self.store(1, x[5])
+        self.bfly(x[1], x[5])
+        self.bfly(x[7], x[3])
+        # td = r14(x[3]*11585 - x[5]*11585), te = r14(x[3]*11585 + x[5]*11585); x[5]=td, x[3]=te
+        self.rot_idct(x[3], x[5], 11585, 11585, r14=True)
+        self.bfly(x[0], x[7])
+        self.bfly(x[4], x[3])
+        self.bfly(x[2], x[5])
+        self.bfly(x[6], x[1])
 
-        # out[2] = round14(15212*x0 - 5283*x1 - 13377*x2 + 9929*x3)
-        self.product(t[0], 15212, 5)
-        for src_v, coeff in ((t[1], -5283), (t[2], -13377), (t[3], 9929)):
-            self.product(src_v, coeff, 6)
-            self.add(5, 6)
-        self.round14(5)
-        self.store(5, v[2])
+    def fadst8_inplace(self, x):
+        """Exact VP9 vp9v3_fadst8_1d: expects x pre-loaded with [x7=in0, x3=-in1, x1=in2, x5=-in3, x2=in4, x6=-in5, x4=in6, x0=-in7]."""
+        self.rot_fdct(x[1], x[6], 11585, 11585)
+        self.rot_fdct(x[5], x[2], 11585, 11585)
+        self.bfly(x[0], x[2])
+        self.bfly(x[4], x[6])
+        self.bfly(x[7], x[5])
+        self.bfly(x[3], x[1])
+        # x[6] = r14(x[1]*15137 + x[6]*6270), x[1] = r14(x[6]*15137 - x[1]*6270)
+        self.rot_fdct(x[6], x[1], 15137, 6270)
+        # x[3] = r14(x[4]*6270 + x[3]*15137), x[4] = r14(x[3]*6270 - x[4]*15137)
+        self.rot_fdct(x[3], x[4], 6270, 15137)
+        self.bfly(x[2], x[6])
+        self.bfly(x[5], x[1])
+        self.bfly(x[0], x[4])
+        self.bfly(x[7], x[3])
+        # x[1] = r14(x[6]*15679 + x[1]*4756), x[6] = r14(x[1]*15679 - x[6]*4756)
+        self.rot_fdct(x[1], x[6], 15679, 4756)
+        # x[3] = r14(x[4]*12665 + x[3]*10394), x[4] = r14(x[3]*12665 - x[4]*10394)
+        self.rot_fdct(x[3], x[4], 12665, 10394)
+        # x[5] = r14(x[2]*7723 + x[5]*14449), x[2] = r14(x[5]*7723 - x[2]*14449)
+        self.rot_fdct(x[5], x[2], 7723, 14449)
+        # x[7] = r14(x[0]*1606 + x[7]*16305), x[0] = r14(x[7]*1606 - x[0]*16305)
+        self.rot_fdct(x[7], x[0], 1606, 16305)
 
-        # out[3] = round14(9929*x0 - 15212*x1 + 13377*x2 - 5283*x3)
-        self.product(t[0], 9929, 5)
-        for src_v, coeff in ((t[1], -15212), (t[2], 13377), (t[3], -5283)):
-            self.product(src_v, coeff, 6)
-            self.add(5, 6)
-        self.round14(5)
-        self.store(5, v[3])
+    def iadst8_inplace(self, x):
+        """Exact VP9 vp9v3_iadst8_1d on x[0..7]; output order is [x7,-x3,x1,-x5,x2,-x6,x4,-x0]."""
+        self.rot_idct(x[7], x[0], 1606, 16305, r14=False)
+        self.rot_idct(x[5], x[2], 7723, 14449, r14=False)
+        self.rot_idct(x[3], x[4], 12665, 10394, r14=False)
+        self.rot_idct(x[1], x[6], 15679, 4756, r14=False)
+        self.bfly(x[7], x[3], r14=True)
+        self.bfly(x[0], x[4], r14=True)
+        self.bfly(x[5], x[1], r14=True)
+        self.bfly(x[2], x[6], r14=True)
+        self.rot_idct(x[3], x[4], 6270, 15137, r14=False)
+        self.rot_idct(x[6], x[1], 15137, 6270, r14=False)
+        self.bfly(x[3], x[1], r14=True)
+        self.bfly(x[7], x[5], r14=False)
+        self.bfly(x[4], x[6], r14=True)
+        self.bfly(x[0], x[2], r14=False)
+        self.rot_idct(x[5], x[2], 11585, 11585, r14=True)
+        self.rot_idct(x[1], x[6], 11585, 11585, r14=True)
 
-    def idct4_line(self, v):
-        """In-place 1D 4-point inverse DCT (VP9 §8.7.1.3) on Dst vectors v[0..3]."""
-        s0, s1, s2, s3 = TEMP + 16, TEMP + 17, TEMP + 18, TEMP + 19
-        tp, tm = TEMP + 20, TEMP + 21
-        self.load(0, v[0])
-        self.load(1, v[2])
-        self.move(2, 1)
-        self.add(1, 0)
-        self.subtract_from(2, 0)
-        self.store(1, tp)
-        self.store(2, tm)
-
-        self.product(tp, 11585, 5)
-        self.round14(5)
-        self.store(5, s0)
-
-        self.product(tm, 11585, 5)
-        self.round14(5)
-        self.store(5, s1)
-
-        self.product(v[1], 6270, 5)
-        self.product(v[3], 15137, 6)
-        self.subtract_from(6, 5)
-        self.round14(6)
-        self.store(6, s2)
-
-        self.product(v[1], 15137, 5)
-        self.product(v[3], 6270, 6)
-        self.add(5, 6)
-        self.round14(5)
-        self.store(5, s3)
-
-        self.load(0, s0)
-        self.load(1, s3)
-        self.move(2, 1)
-        self.add(1, 0)
-        self.subtract_from(2, 0)
-        self.store(1, v[0])
-        self.store(2, v[3])
-
-        self.load(0, s1)
-        self.load(1, s2)
-        self.move(2, 1)
-        self.add(1, 0)
-        self.subtract_from(2, 0)
-        self.store(1, v[1])
-        self.store(2, v[2])
-
-    def iadst4_line(self, v):
-        """In-place 1D 4-point inverse ADST (VP9 §8.7.1.6) on Dst vectors v[0..3]."""
-        t = [TEMP + 16, TEMP + 17, TEMP + 18, TEMP + 19]
-        for i in range(4):
-            self.load(0, v[i])
-            self.store(0, t[i])
-
-        # x0 = 5283*in0 + 15212*in2 + 9929*in3 -> TEMP+20
-        self.product(t[0], 5283, 5)
-        for src_v, coeff in ((t[2], 15212), (t[3], 9929)):
-            self.product(src_v, coeff, 6)
-            self.add(5, 6)
-        self.store(5, TEMP + 20)
-
-        # x1 = 9929*in0 - 5283*in2 - 15212*in3 -> TEMP+21
-        self.product(t[0], 9929, 5)
-        for src_v, coeff in ((t[2], -5283), (t[3], -15212)):
-            self.product(src_v, coeff, 6)
-            self.add(5, 6)
-        self.store(5, TEMP + 21)
-
-        # x2 = 13377 * (in0 - in2 + in3) -> out[2]
-        self.load(0, t[0])
-        self.load(1, t[2])
-        self.subtract_from(1, 0)
-        self.load(0, t[3])
-        self.add(1, 0)
-        self.store(1, TEMP + 22)
-        self.product(TEMP + 22, 13377, 5)
-        self.round14(5)
-        self.store(5, v[2])
-
-        # x3 = 13377 * in1 -> R5
-        self.product(t[1], 13377, 5)
-        self.load(0, TEMP + 20)
-        self.load(1, TEMP + 21)
-        self.move(2, 0)
-        self.add(2, 1)          # x0 + x1
-        self.add(0, 5)          # x0 + x3
-        self.add(1, 5)          # x1 + x3
-        self.subtract_from(5, 2) # x0 + x1 - x3
-        for idx, reg in ((0, 0), (1, 1), (3, 5)):
-            self.round14(reg)
-            self.store(reg, v[idx])
-
-    def build_fused_4x4(self, row_adst, col_adst):
-        # Step A: diff[i] = (src[i] - pred[i]) << 4 -> TEMP + i
-        for i in range(16):
-            self.load(0, INPUT + i)
-            self.load(1, INPUT + 16 + i)
-            self.subtract_from(1, 0)
-            self.shift(1, 1, 4, signed=True)
-            self.store(1, TEMP + i)
-
-        # R7 = 8192 shared by all round14 calls
-        self.immediate(7, 8192)
-
-        # Step B: Forward 1D row pass
-        for r in range(4):
-            vecs = [TEMP + 4 * r + c for c in range(4)]
-            if row_adst:
-                self.fadst4_line(vecs)
-            else:
-                self.fdct4_line(vecs)
-
-        # Step C: Forward 1D col pass
-        for c in range(4):
-            vecs = [TEMP + 4 * r + c for r in range(4)]
-            if col_adst:
-                self.fadst4_line(vecs)
-            else:
-                self.fdct4_line(vecs)
-
-        # Step D: round2(..., 2), exact recip quantize, store levels to OUTPUT+16+i, dequant to TEMP+i
-        for i in range(16):
-            is_ac = 1 if i > 0 else 0
-            self.load(0, TEMP + i)
+    def _build_fwd_row(self, is_adst):
+        x = [TEMP + i for i in range(8)]
+        if not is_adst:
+            perm = (0, 4, 2, 6, 1, 5, 3, 7)
+            for i in range(8):
+                self.load(0, INPUT + i)
+                self.load(1, INPUT + 8 + i)
+                self.subtract_from(1, 0)
+                self.shift(1, 1, 3, signed=True)
+                self.store(1, x[perm[i]])
+            self.immediate(7, 8192)
+            self.fdct8_inplace(x)
+        else:
+            # x7=in0, x3=-in1, x1=in2, x5=-in3, x2=in4, x6=-in5, x4=in6, x0=-in7
+            perm = (7, 3, 1, 5, 2, 6, 4, 0)
+            for i in range(8):
+                self.load(0, INPUT + i)
+                self.load(1, INPUT + 8 + i)
+                self.subtract_from(1, 0)
+                self.shift(1, 1, 3, signed=True)
+                if i & 1:
+                    self.subtract_from(1, ZERO)
+                self.store(1, x[perm[i]])
+            self.immediate(7, 8192)
+            self.fadst8_inplace(x)
+        for i in range(8):
+            self.load(0, x[i])
             self.offset(0, 0, 2)
-            self.shift(0, 0, -2, signed=True)       # R0 = coef
-            self.absolute(1, 0)                     # R1 = abs(coef)
-            self.load(2, PRED + 2 + is_ac)          # R2 = bias
-            self.add(1, 2)                          # R1 = abs(coef) + bias
-            self.load(2, PRED + 4 + is_ac)          # R2 = recip (< 2^23)
-            self.mul24(3, 1, 2, high=True)          # R3 = (x * recip) >> 23
-            self.shift(3, 3, -2, signed=False)      # R3 = mag = (x * recip) >> 25
-            self.shift(4, 0, -31, signed=True)      # R4 = sign_mask (0 or -1)
-            self.bitand(4, 3)                       # R4 = mag & sign_mask
-            self.shift(4, 4, 1, signed=True)        # R4 = 2 * (mag & sign_mask)
-            self.subtract_from(4, 3)                # R4 = signed_level
-            self.store(4, OUTPUT + 16 + i)          # Store quantized level
+            self.shift(0, 0, -2, signed=True)
+            self.store(0, OUTPUT + i)
 
-            # Dequantize signed int32 * q_step
-            self.load(1, PRED + is_ac)              # R1 = q_step
+    def _build_fwd_col_q_dq(self, is_adst):
+        x = [TEMP + i for i in range(8)]
+        if not is_adst:
+            perm = (0, 4, 2, 6, 1, 5, 3, 7)
+            for i in range(8):
+                self.load(0, INPUT + i)
+                self.store(0, x[perm[i]])
+            self.immediate(7, 8192)
+            self.fdct8_inplace(x)
+        else:
+            perm = (7, 3, 1, 5, 2, 6, 4, 0)
+            for i in range(8):
+                self.load(0, INPUT + i)
+                if i & 1:
+                    self.subtract_from(0, ZERO)
+                self.store(0, x[perm[i]])
+            self.immediate(7, 8192)
+            self.fadst8_inplace(x)
+
+        # Quant + branchless level-1 RDOQ + dequant:
+        # PRED+0..7 = step, PRED+8..15 = bias, PRED+16..23 = recip24, PRED+24..31 = thresh1
+        for i in range(8):
+            self.load(0, x[i])                      # R0 = coeff
+            self.absolute(5, 0)                     # R5 = |coeff| (kept for thresh1)
+            self.load(2, PRED + 8 + i)              # R2 = bias
+            self.move(1, 5)
+            self.add(1, 2)                          # R1 = |coeff| + bias
+            self.load(2, PRED + 16 + i)             # R2 = recip24
+            self.mul24(3, 1, 2, high=True)          # R3 = (x * recip24) >> 23
+            self.shift(4, 0, -31, signed=True)      # R4 = sign_mask (fills mul24 latency)
+            self.shift(3, 3, -1, signed=False)      # R3 = mag = (x * recip24) >> 24
+            # Branchless level-1 RDOQ: if (mag == 1 && |coeff| < thresh1) mag = 0
+            self.load(6, PRED + 24 + i)             # R6 = thresh1
+            self.subtract_from(6, 5)                # R6 = |coeff| - thresh1 (<0 iff |coeff|<thresh1)
+            self.shift(6, 6, -31, signed=True)      # R6 = -1 iff |coeff|<thresh1 else 0
+            self.offset(2, 3, -2)                   # R2 = mag - 2 (<0 iff mag<=1)
+            self.shift(2, 2, -31, signed=True)      # R2 = -1 iff mag<=1 else 0
+            self.bitand(6, 2)                       # R6 = -1 iff (mag<=1 && |coeff|<thresh1)
+            self.bitand(6, 3)                       # R6 = 1 iff (mag==1 && |coeff|<thresh1) else 0
+            self.subtract_from(6, 3)                # R6 = mag_adj = mag - R6
+            # Apply sign: signed_level = mag_adj - 2*(mag_adj & sign_mask)
+            self.bitand(4, 6)                       # R4 = mag_adj & sign_mask
+            self.shift(4, 4, 1, signed=True)
+            self.subtract_from(4, 6)                # R4 = signed_level
+            self.store(4, OUTPUT + i)
+
+            # Dequant: dq = signed_level * step
+            self.load(1, PRED + i)
             self.shift(0, 4, -23, signed=False)
             self.mul24(2, 4, 1, high=True)
             self.mul24(3, 0, 1, high=False)
@@ -313,30 +311,50 @@ class EncSFPU(InstructionStream):
             self.add(2, 3)
             self.shift(2, 2, 23, signed=False)
             self.add(5, 2)
-            self.store(5, TEMP + i)
+            self.store(5, OUTPUT + 8 + i)
 
-        # Step E: Inverse 1D row pass
-        for r in range(4):
-            vecs = [TEMP + 4 * r + c for c in range(4)]
-            if row_adst:
-                self.iadst4_line(vecs)
-            else:
-                self.idct4_line(vecs)
+    def _build_inv_row(self, is_adst):
+        x = [TEMP + i for i in range(8)]
+        for i in range(8):
+            self.load(0, INPUT + i)
+            self.store(0, x[i])
+        self.immediate(7, 8192)
+        if not is_adst:
+            self.idct8_inplace(x)
+            order = (0, 4, 2, 6, 1, 5, 3, 7)
+            for i in range(8):
+                self.load(0, x[order[i]])
+                self.store(0, OUTPUT + i)
+        else:
+            self.iadst8_inplace(x)
+            order = (7, 3, 1, 5, 2, 6, 4, 0)
+            for i in range(8):
+                self.load(0, x[order[i]])
+                if i & 1:
+                    self.subtract_from(0, ZERO)
+                self.store(0, OUTPUT + i)
 
-        # Step F: Inverse 1D col pass
-        for c in range(4):
-            vecs = [TEMP + 4 * r + c for r in range(4)]
-            if col_adst:
-                self.iadst4_line(vecs)
-            else:
-                self.idct4_line(vecs)
-
-        # Step G: round2(..., 4) + pred + clip [0..255] -> OUTPUT + i
-        for i in range(16):
-            self.load(0, TEMP + i)
-            self.offset(0, 0, 8)
-            self.shift(0, 0, -4, signed=True)
-            self.load(1, INPUT + 16 + i)
+    def _build_inv_col_recon(self, is_adst):
+        x = [TEMP + i for i in range(8)]
+        for i in range(8):
+            self.load(0, INPUT + i)
+            self.store(0, x[i])
+        self.immediate(7, 8192)
+        if not is_adst:
+            self.idct8_inplace(x)
+            order = (0, 4, 2, 6, 1, 5, 3, 7)
+            neg_odd = False
+        else:
+            self.iadst8_inplace(x)
+            order = (7, 3, 1, 5, 2, 6, 4, 0)
+            neg_odd = True
+        for i in range(8):
+            self.load(0, x[order[i]])
+            if neg_odd and (i & 1):
+                self.subtract_from(0, ZERO)
+            self.offset(0, 0, 16)
+            self.shift(0, 0, -5, signed=True)
+            self.load(1, INPUT + 8 + i)
             self.add(0, 1)
             self.offset(1, 0, -255)
             self.absolute(0, 0)
@@ -346,25 +364,35 @@ class EncSFPU(InstructionStream):
             self.shift(1, 1, -1, signed=True)
             self.store(1, OUTPUT + i)
 
+    def build_fdct8_row(self):      self._build_fwd_row(False)
+    def build_fadst8_row(self):     self._build_fwd_row(True)
+    def build_fdct8_col_q_dq(self): self._build_fwd_col_q_dq(False)
+    def build_fadst8_col_q_dq(self):self._build_fwd_col_q_dq(True)
+    def build_idct8_row(self):      self._build_inv_row(False)
+    def build_iadst8_row(self):     self._build_inv_row(True)
+    def build_idct8_col_recon(self):self._build_inv_col_recon(False)
+    def build_iadst8_col_recon(self):self._build_inv_col_recon(True)
+
 
 @lru_cache(maxsize=None)
 def program_image():
-    """Return packed SFPU instruction image with 3 directory entries:
-    0: DCT_DCT (row=DCT, col=DCT)
-    1: ADST_DCT (row=DCT, col=ADST)
-    2: DCT_ADST (row=ADST, col=DCT)
-    """
-    specs = (
-        (False, False),  # 0: DCT_DCT
-        (False, True),   # 1: ADST_DCT
-        (True, False),   # 2: DCT_ADST
+    """Return packed SFPU instruction image with 8 directory entries (0..7)."""
+    builders = (
+        Vp9V3SFPU.build_fdct8_row,
+        Vp9V3SFPU.build_fadst8_row,
+        Vp9V3SFPU.build_fdct8_col_q_dq,
+        Vp9V3SFPU.build_fadst8_col_q_dq,
+        Vp9V3SFPU.build_idct8_row,
+        Vp9V3SFPU.build_iadst8_row,
+        Vp9V3SFPU.build_idct8_col_recon,
+        Vp9V3SFPU.build_iadst8_col_recon,
     )
-    image = [0] * (2 * len(specs))
-    for idx, (row_adst, col_adst) in enumerate(specs):
-        prog = EncSFPU()
-        prog.build_fused_4x4(row_adst, col_adst)
+    image = [0] * (2 * len(builders))
+    for idx, fn in enumerate(builders):
+        prog = Vp9V3SFPU()
+        fn(prog)
         image[2 * idx] = len(image)
         image[2 * idx + 1] = len(prog.words)
         image.extend(prog.words)
-    check_directory(image, 0, len(specs))
+    check_directory(image, 0, len(builders))
     return image

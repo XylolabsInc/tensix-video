@@ -115,6 +115,7 @@ static __attribute__((noinline)) void lf_left_halo(FrameWork* w, unsigned y, uns
     unsigned peer=left_base+(y%g_left);
     uint8_t* peer_sb=right_sb_ptr(w,y,g_left);
     uint64_t base=remote(peer,peer_sb);
+    if (writeback) asm volatile("fence" ::: "memory");
     for (unsigned plane=0; plane<3; ++plane) {
         Planes p(w,plane);
         unsigned side=plane ? 32 : 64;
@@ -148,6 +149,7 @@ static __attribute__((noinline)) void lf_above_halo(FrameWork* w, unsigned y, un
         return;
     }
     uint64_t base=remote(up_owner,up_b3);
+    if (writeback) asm volatile("fence" ::: "memory");
     for (unsigned plane=0; plane<3; ++plane) {
         Planes p(w,plane);
         unsigned side=plane ? 32 : 64;
@@ -429,6 +431,7 @@ void kernel_main() {
     wait_writes(end_waits, NOC_WRITE_DRAIN);
     const auto profile=TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(5)>(),
                                       get_arg_val<uint32_t>(5),PAGE);
+    asm volatile("fence" ::: "memory");
     noc_async_write_page(rank,profile,addr(result));
     noc_async_write_barrier();
 }

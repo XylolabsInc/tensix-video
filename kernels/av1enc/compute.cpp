@@ -3,6 +3,7 @@
 
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
+#include "internal/tt-1xx/cache.h"
 #ifdef TRISC_MATH
 #include "llk_math_eltwise_unary_sfpu_params.h"
 static inline void issue(const volatile uint32_t* image, uint32_t entry) {
@@ -27,9 +28,11 @@ void kernel_main() {
     cb_wait_front(2, code_pages);
     cb_wait_front(1, 1);
     const uint32_t address = get_tile_address(2, 0);
+    MATH((invalidate_l1_cache()));
     const auto* image = reinterpret_cast<const volatile uint32_t*>(address);
     for (;;) {
         cb_wait_front(4, 1);
+        UNPACK((invalidate_l1_cache()));
         asm volatile("fence" ::: "memory");
         const uint32_t command = read_tile_value(4, 0, 0);
         cb_pop_front(4, 1);

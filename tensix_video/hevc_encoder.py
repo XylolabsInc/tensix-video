@@ -208,7 +208,7 @@ class HEVCEncoder:
             self._unfiltered = self._allocate(self._ctu_bytes)
             self._recon = self._allocate(self._ctu_bytes)
             self._ref = self._allocate(self._ctu_bytes)
-            self._dmeta_row_stride = aligned(self._cols * 8, DMA_ALIGNMENT)
+            self._dmeta_row_stride = aligned(self._cols * 16, DMA_ALIGNMENT)
             self._dmeta = self._allocate(max(PAGE, self._rows * self._dmeta_row_stride))
             self._completion = self._upload_bytes(bytes(PAGE))
             total_init_pages = pages(max(16384, self._visible_bytes // 2), PAGE)

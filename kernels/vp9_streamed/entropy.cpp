@@ -29,7 +29,7 @@ extern "C" __attribute__((used,externally_visible)) void send_record(FrameWork* 
     put(owner,&r,dst,offsetof(Record,motion)+r.motions*sizeof(Vp9Block));
     put(owner,r.blocks,dst->blocks,r.used*sizeof(Transform));
     put(owner,r.tokens,dst->tokens,r.samples*sizeof(int16_t));
-    sent(t.waits);
+    if (!wait_writes(t.waits,NOC_WRITE_DRAIN)) return;
     notify_word(owner,&w->rec_ready[k],tag);
     t.transfer+=tick()-begin-(t.waits-waits);
 }
@@ -178,6 +178,7 @@ struct MotionStream {
     __attribute__((noinline)) void write_page(uint32_t page, const void* src, unsigned bytes) {
         const auto ms=TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(6)>(),dram_addr,PAGE);
         put_words(reinterpret_cast<uint32_t*>(stage),reinterpret_cast<const uint32_t*>(src),bytes/4);
+        asm volatile("fence" ::: "memory");
         noc_async_write_page(page,ms,addr(stage));
         sent(*waits);
     }
@@ -336,7 +337,7 @@ static uint32_t parse_frame(FrameWork* w, uint8_t* input, unsigned epoch, unsign
             put(i,&w->entropy_cols,&w->entropy_cols,4);
             if (count>0 && i<cols) put(i,&w->share,&w->share,sizeof(HeaderShare));
         }
-        sent(t.waits);
+        if (!wait_writes(t.waits,NOC_WRITE_DRAIN)) return 0;
         for (unsigned i=0; i<workers; ++i) notify_word(i,&w->ready,epoch);
         for (unsigned i=1; i<parsers; ++i) notify_word(i,&w->launch,epoch);
         sent(t.waits);
@@ -371,7 +372,7 @@ static uint32_t parse_frame(FrameWork* w, uint8_t* input, unsigned epoch, unsign
         if (rank) {
             for (unsigned idx=rank; idx<count; idx+=cols)
                 put(0,&s.tiles[idx],&s.tiles[idx],sizeof(Vp9Tile));
-            sent(t.waits);
+            if (!wait_writes(t.waits,NOC_WRITE_DRAIN)) return 0;
             t.end=tick();
             asm volatile("fence" ::: "memory");
             notify_word(0,&w->column_done[rank],epoch);
@@ -431,6 +432,7 @@ void kernel_main() {
     report[3]=timeout_site;
     const auto profile=TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(5)>(),
                                       get_arg_val<uint32_t>(5),PAGE);
+    asm volatile("fence" ::: "memory");
     noc_async_write_page(get_arg_val<uint32_t>(12)+rank,profile,report_addr,4*sizeof(uint32_t));
     noc_async_write_barrier();
 }

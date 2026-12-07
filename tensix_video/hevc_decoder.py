@@ -264,7 +264,7 @@ class HEVCDecoder:
             _pages(layout["stream"])
             + 2 * pixel_pages
             + ctus * (_pages(layout["meta"]) + _pages(layout["record"]))
-            + 1
+            + 2
             + _pages(layout["config"])
             + self._workers
             + input_pages

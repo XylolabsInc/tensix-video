@@ -32,7 +32,7 @@ static inline uint32_t wall_units() {
 #endif
 }
 
-static inline bool drain_reads() {
+[[nodiscard]] static inline bool drain_reads() {
 #if defined(__riscv)
     if (ncrisc_noc_reads_flushed(noc_index)) {
         invalidate_l1_cache();
@@ -54,7 +54,7 @@ static inline bool drain_reads() {
 #endif
 }
 
-static inline bool drain_writes() {
+[[nodiscard]] static inline bool drain_writes() {
 #if defined(__riscv)
     if (ncrisc_noc_nonposted_writes_flushed(noc_index)) return true;
     const uint32_t start_u = wall_units();
@@ -73,11 +73,11 @@ static __attribute__((noinline)) uint64_t peer_noc_addr(unsigned rank, uint32_t 
     return get_noc_addr(c.x, c.y, l1_addr);
 }
 
-static __attribute__((noinline)) void notify_word(unsigned peer_rank, uint32_t l1_addr, uint32_t value,
+static __attribute__((noinline)) bool notify_word(unsigned peer_rank, uint32_t l1_addr, uint32_t value,
                                                   unsigned grid_x) {
     mem_fence();
     noc_inline_dw_write(peer_noc_addr(peer_rank, l1_addr, grid_x), value);
-    drain_writes();
+    return drain_writes();
 }
 
 static inline void notify_word_posted(uint64_t dst_noc_addr, uint32_t value) {
@@ -85,23 +85,24 @@ static inline void notify_word_posted(uint64_t dst_noc_addr, uint32_t value) {
     noc_inline_dw_write(dst_noc_addr, value);
 }
 
-static __attribute__((noinline)) void peer_write_and_notify_noc(uint64_t dst_noc, uint32_t src_l1,
+static __attribute__((noinline)) bool peer_write_and_notify_noc(uint64_t dst_noc, uint32_t src_l1,
                                                                 uint32_t bytes, uint64_t flag_noc,
                                                                 uint32_t flag_val) {
     mem_fence();
     noc_async_write(src_l1, dst_noc, bytes);
-    drain_writes();
+    if (!drain_writes()) return false;
     noc_inline_dw_write(flag_noc, flag_val);
+    return true;
 }
 
-static __attribute__((noinline)) void broadcast_abort(uint32_t sync_base, uint32_t ep, unsigned self_rank,
+static __attribute__((noinline)) bool broadcast_abort(uint32_t sync_base, uint32_t ep, unsigned self_rank,
                                                       unsigned grid_cores, unsigned grid_x) {
     mem_fence();
     uint32_t off = sync_base + uint32_t(offsetof(SyncPage, abort));
     for (unsigned r = 0; r < grid_cores; ++r) {
         if (r != self_rank) noc_inline_dw_write(peer_noc_addr(r, off, grid_x), ep);
     }
-    drain_writes();
+    return drain_writes();
 }
 
 static __attribute__((noinline)) bool wait_eq(volatile uint32_t* flag, uint32_t expected,

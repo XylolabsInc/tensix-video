@@ -51,7 +51,7 @@ struct Picture {
         return plane ? mb_plane_bytes(0) + (plane == 2 ? mb_plane_bytes(1) : 0) : 0;
     }
     unsigned mb_bytes() const { return mb_plane_bytes(0) + 2 * mb_plane_bytes(1); }
-    unsigned dmeta_row_stride() const { return align_up(cols() * 8u, dma_alignment); }
+    unsigned dmeta_row_stride() const { return align_up(cols() * 16u, dma_alignment); }
 
     bool valid() const {
         return width && height && !(width & 1) && !(height & 1) &&
@@ -72,15 +72,16 @@ constexpr unsigned block_offset(unsigned plane) {
     return plane ? 16 + 4 * (plane - 1) : 0;
 }
 
-enum MbKind : uint8_t { mb_i16 = 0, mb_p16 = 1, mb_pskip = 2 };
+enum MbKind : uint8_t { mb_i16 = 0, mb_p16 = 1, mb_pskip = 2, mb_p16x8 = 3, mb_p8x16 = 4 };
 
 struct Edges {
     uint8_t bottom[32], right[32];
 };
 
 struct MotionInfo {
-    int16_t mv_x, mv_y;   // quarter-luma units; (0,0) for intra
-    uint8_t is_inter;     // 1 for P_L0_16x16 or P_Skip, 0 for Intra_16x16
+    int16_t mv_x[4];      // quarter-luma MVs for 8x8 quadrants (0=TL, 1=TR, 2=BL, 3=BR)
+    int16_t mv_y[4];
+    uint8_t is_inter;     // 1 for inter, 0 for intra
     uint8_t pad[3];
 };
 
@@ -92,7 +93,8 @@ struct Record {
     int16_t dc[3][16];    // I16: luma DC (16) + chroma DC (4 each); P16: chroma DC (4 each)
     uint8_t nz[24];       // nonzero counts for CAVLC nC, CABAC cbf, and deblocking bS
     uint8_t pixels[384];  // unfiltered reconstruction (Y 256, U 64, V 64)
-    int16_t mvd_x, mvd_y; // quarter-luma MVD for P_L0_16x16
+    int16_t mvd_x, mvd_y;   // partition 0 quarter-luma MVD
+    int16_t mvd2_x, mvd2_y; // partition 1 quarter-luma MVD (16x8 / 8x16)
     uint8_t mb_kind;      // MbKind: mb_i16, mb_p16, mb_pskip
     uint8_t luma_mode;    // Intra_16x16 luma mode (0=V, 1=H, 2=DC)
     uint8_t chroma_mode;  // Intra chroma mode (0=DC, 1=H, 2=V)
@@ -112,13 +114,15 @@ static_assert(offsetof(Record, motion) == dma_alignment);
 
 // Compact per-MB metadata for in-loop deblocking.
 struct DeblockMeta {
-    int16_t mv_x, mv_y;
+    int16_t mv_x[2];
+    int16_t mv_y[2];
     uint8_t is_intra;
+    uint8_t part_mode;    // 0 = 16x16/skip/intra, 1 = 16x8, 2 = 8x16
     uint8_t nz_mask_lo;
     uint8_t nz_mask_hi;
-    uint8_t pad;
+    uint8_t pad[4];
 };
-static_assert(sizeof(DeblockMeta) == 8);
+static_assert(sizeof(DeblockMeta) == 16);
 
 // Persistent frame-level rate controller state stored on device (DRAM/L1).
 struct RateControlState {

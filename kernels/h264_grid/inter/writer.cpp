@@ -16,30 +16,33 @@ static unsigned parser_chroma_qp(int value) {
     return high[value > 51 ? 21 : value - 30];
 }
 
-static inline void ensure_in_win(ParserWork& w, uint32_t base_page) {
+static inline bool ensure_in_win(ParserWork& w, uint32_t base_page) {
+    if (w.aborted) return false;
     if (w.in_win_page != base_page) {
         unsigned total = pages(w.input_bytes);
         unsigned count = base_page + IN_WIN_PAGES <= total ? IN_WIN_PAGES : total - base_page;
         unsigned dst = reinterpret_cast<uint32_t>(w.in_win);
-        parser_dram_read(get_arg_val<uint32_t>(P_Input), base_page, count, dst);
+        if (!parser_dram_read(w, get_arg_val<uint32_t>(P_Input), base_page, count, dst)) return false;
         w.in_win_page = base_page;
     }
+    return true;
 }
 
 static inline uint8_t in_byte(ParserWork& w, uint32_t off) {
     uint32_t base_page = (off >> 10) & ~(IN_WIN_PAGES - 1u);
-    ensure_in_win(w, base_page);
+    if (!ensure_in_win(w, base_page)) return 0xff;
     return w.in_win[off - (base_page << 10)];
 }
 
 static uint8_t rbsp_byte(void* ctx, uint32_t off) {
     auto& w = *static_cast<ParserWork*>(ctx);
+    if (w.aborted) return 0;
     uint32_t base_page = (off >> 10) & ~(RBSP_WIN_PAGES - 1u);
     if (w.rbsp_win_page != base_page) {
         unsigned total = pages(w.rbsp_bytes);
         unsigned count = base_page + RBSP_WIN_PAGES <= total ? RBSP_WIN_PAGES : total - base_page;
         unsigned dst = reinterpret_cast<uint32_t>(w.rbsp_win);
-        parser_dram_read(get_arg_val<uint32_t>(P_Rbsp), base_page, count, dst);
+        if (!parser_dram_read(w, get_arg_val<uint32_t>(P_Rbsp), base_page, count, dst)) return 0;
         w.rbsp_win_page = base_page;
     }
     return w.rbsp_win[off - (base_page << 10)];
@@ -50,7 +53,7 @@ static uint32_t start_code_dram(ParserWork& w, uint32_t size, uint32_t pos, uint
     constexpr uint32_t win_bytes = IN_WIN_PAGES * PAGE;
     while (pos < size) {
         uint32_t base_page = (pos >> 10) & ~(IN_WIN_PAGES - 1u);
-        ensure_in_win(w, base_page);
+        if (!ensure_in_win(w, base_page)) return size;
         uint32_t base = base_page << 10;
         uint32_t end = base + win_bytes;
         if (end > size) end = size;
@@ -87,6 +90,7 @@ static H264Status next_nal_dram(ParserWork& w, uint32_t size, uint32_t* pos,
     *pos = next;
     while (next > header + 1 && in_byte(w, next - 1) == 0) --next;
     byte = in_byte(w, header);
+    if (w.aborted) return H264_INVALID;
     nal->ebsp = nullptr;
     *ebsp_off = header + 1;
     nal->size = next - header - 1;
@@ -108,7 +112,7 @@ static __attribute__((noinline)) H264Status rbsp_to_dram(ParserWork& w, uint32_t
     while (i < ebsp_size) {
         uint32_t off = ebsp_off + i;
         uint32_t base_page = (off >> 10) & ~(IN_WIN_PAGES - 1u);
-        ensure_in_win(w, base_page);
+        if (!ensure_in_win(w, base_page)) return H264_INVALID;
         uint32_t base = base_page << 10;
         uint32_t chunk_end = base + in_win_bytes;
         uint32_t lim = ebsp_off + ebsp_size;
@@ -133,7 +137,8 @@ static __attribute__((noinline)) H264Status rbsp_to_dram(ParserWork& w, uint32_t
                 continue;
             }
             if (buf_pos == win_bytes) {
-                parser_dram_write(get_arg_val<uint32_t>(P_Rbsp), written_pages, RBSP_WIN_PAGES, src_addr);
+                if (!parser_dram_write(w, get_arg_val<uint32_t>(P_Rbsp), written_pages,
+                                       RBSP_WIN_PAGES, src_addr)) return H264_INVALID;
                 written_pages += RBSP_WIN_PAGES;
                 in_dram = true;
                 buf_pos = 0;
@@ -145,7 +150,7 @@ static __attribute__((noinline)) H264Status rbsp_to_dram(ParserWork& w, uint32_t
     }
     if (in_dram && buf_pos) {
         unsigned rem = pages(buf_pos);
-        parser_dram_write(get_arg_val<uint32_t>(P_Rbsp), written_pages, rem, src_addr);
+        if (!parser_dram_write(w, get_arg_val<uint32_t>(P_Rbsp), written_pages, rem, src_addr)) return H264_INVALID;
     }
     w.rbsp_bytes = out;
     w.rbsp_win_page = in_dram ? ~0u : 0u;
@@ -153,8 +158,8 @@ static __attribute__((noinline)) H264Status rbsp_to_dram(ParserWork& w, uint32_t
     return H264_OK;
 }
 
-static void wake_workers(ParserWork& w, unsigned active_count) {
-    if (!w.grid_x) return;
+static bool wake_workers(ParserWork& w, unsigned active_count) {
+    if (!w.grid_x) return true;
     mem_fence();
     uint32_t sync_base = reinterpret_cast<uint32_t>(w.sync);
     uint32_t go_off = uint32_t(offsetof(SyncPage, go));
@@ -165,7 +170,9 @@ static void wake_workers(ParserWork& w, unsigned active_count) {
         uint32_t mode = wid < active_count ? 1u : 0u;
         noc_inline_dw_write(s + go_off, (w.epoch << 16) | mode);
     }
-    drain_writes();
+    if (drain_writes()) return true;
+    w.aborted = true;
+    return false;
 }
 
 static inline unsigned emit_luma_raster(unsigned s) {
@@ -183,16 +190,25 @@ static inline void copy_u32_words(void* dst, const void* src, unsigned words) {
     while (words--) *d++ = *s++;
 }
 
-static inline void flush_pending_mb(ParserWork& w) {
-    if (!w.has_pending) return;
-    drain_writes();
+static inline bool flush_pending_mb(ParserWork& w) {
+    if (w.aborted) return false;
+    if (!w.has_pending) return true;
+    if (!drain_writes()) {
+        w.aborted = true;
+        return false;
+    }
     uint64_t flag_noc = w.worker_sync_noc[w.pending_wid] + uint32_t(offsetof(SyncPage, row_parsed)) + 4u * w.pending_slot;
     notify_word_posted(flag_noc, (w.epoch << 16) | w.pending_col);
     w.has_pending = false;
+    return true;
 }
 
 static void emit(void* opaque, uint32_t addr, const H264Mb* mb, const H264Residual* coeff) {
     auto& w = *static_cast<ParserWork*>(opaque);
+    if (w.aborted) {
+        w.state.cabac.bits.error = H264_INVALID;
+        return;
+    }
     auto& stats = *w.result;
     ++stats.macroblocks;
     const auto& slice = w.slice;
@@ -247,7 +263,10 @@ static void emit(void* opaque, uint32_t addr, const H264Mb* mb, const H264Residu
     job.pages_used = uint8_t(pages_used);
 
     // Wait for previous MB async write (overlapped with parsing this MB) and notify its worker
-    flush_pending_mb(w);
+    if (!flush_pending_mb(w)) {
+        w.state.cabac.bits.error = H264_INVALID;
+        return;
+    }
 
     unsigned job_src = reinterpret_cast<uint32_t>(&job);
     unsigned job_page = addr * JOB_PAGES;
@@ -259,9 +278,15 @@ static void emit(void* opaque, uint32_t addr, const H264Mb* mb, const H264Residu
     w.mb_job_idx ^= 1u;
 
     if (mx + 1u == width) {
-        flush_pending_mb(w);
-        parser_write_mb_row(w, w.dst_slot, my);
+        if (!flush_pending_mb(w) || !parser_write_mb_row(w, w.dst_slot, my)) {
+            w.state.cabac.bits.error = H264_INVALID;
+            return;
+        }
         if (my + 1u < w.picture.height) ensure_col_row(w, my + 1u);
+        if (w.aborted) {
+            w.state.cabac.bits.error = H264_INVALID;
+            return;
+        }
         w.emit_mx = 0u;
         ++w.emit_my;
         if (++w.emit_wid == w.active_workers) {
@@ -299,8 +324,7 @@ static __attribute__((noinline)) bool write_slice_job(ParserWork& w) {
 
     unsigned src = reinterpret_cast<uint32_t>(&sj);
     unsigned base = w.cur_slice_idx * SLICE_PAGES;
-    parser_dram_write(get_arg_val<uint32_t>(P_Slices), base, SLICE_PAGES, src);
-    return true;
+    return parser_dram_write(w, get_arg_val<uint32_t>(P_Slices), base, SLICE_PAGES, src);
 }
 
 extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_t bytes) {
@@ -321,11 +345,12 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
     w.cur_slice_idx = 0;
     if (!w.grid_x || !w.num_workers || w.num_workers > MAX_WORKERS_CAP ||
         !w.row_slots || w.row_slots > MAX_ROW_SLOTS) {
-        wake_workers(w, 0);
-        out.status = H264_SPACE;
+        out.status = wake_workers(w, 0) ? uint32_t(H264_SPACE) : H264_TIMEOUT;
         out.total_ticks = wall_ticks() - pic_start;
         return;
     }
+    const auto sync_base = reinterpret_cast<uint32_t>(w.sync);
+    const unsigned grid_cores = w.num_workers + 1u;
     if (get_arg_val<uint32_t>(P_Initialize)) {
         h264_params_init(&state.params);
         h264_dpb_init(&state.dpb);
@@ -333,8 +358,13 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
         state.next_id = 1;
     }
     if (!bytes) {
-        wake_workers(w, 0);
-        drain(w, 0, 0);
+        if (wake_workers(w, 0)) {
+            drain(w, 0, 0);
+        } else if (!broadcast_abort(sync_base, w.epoch, w.parser_rank, grid_cores, w.grid_x)) {
+            out.status = H264_TIMEOUT;
+            return;
+        }
+        if (w.aborted) out.status = H264_TIMEOUT;
         out.total_ticks = wall_ticks() - pic_start;
         return;
     }
@@ -369,7 +399,7 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
             H264Bits slice_in = h264_bits_stream(w.rbsp_win, rbsp_byte, &w, len, 0,
                                                  w.rbsp_win_page == ~0u ? 0 : len);
             status = h264_slice_header_bits(&state.params, &nal, slice_in, &w.slice, &bits);
-            if (status) break;
+            if (status || w.aborted) break;
             status = h264_slice_order(expected, &w.slice);
             if (status) break;
             if (!expected) {
@@ -398,6 +428,7 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
                         for (auto& slot : state.slot) slot.pending = false;
                     } else {
                         drain(w, 0, 0);
+                        if (w.aborted) break;
                     }
                 }
                 status = h264_dpb_gaps(&state.dpb, &w.first);
@@ -410,6 +441,11 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
                 w.y_row_pages = pages(256 * s.width_mbs);
                 w.c_row_pages = pages(64 * s.width_mbs);
                 w.row_motion_pages = pages(s.width_mbs * sizeof(H264Mb));
+                if (s.height_mbs * (w.y_row_pages + 2 * w.c_row_pages) > w.pixel_pages ||
+                    s.height_mbs * w.row_motion_pages > w.motion_pages) {
+                    status = H264_SPACE;
+                    break;
+                }
                 status = h264_picture_prepare(&state.dpb, &w.first, &w.picture, state.next_id,
                                               w.mb_rows[0], capacity);
                 if (status) break;
@@ -427,16 +463,16 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
                     w.y_row_pages, w.c_row_pages, w.row_motion_pages,
                     w.pixel_pages, w.motion_pages, w.active_workers, w.picture.poc
                 };
-                parser_dram_write(get_arg_val<uint32_t>(P_Slices), MAX_SLICES * SLICE_PAGES, 1,
-                                  reinterpret_cast<uint32_t>(&w.pic_hdr));
-                wake_workers(w, w.active_workers);
+                if (!parser_dram_write(w, get_arg_val<uint32_t>(P_Slices), MAX_SLICES * SLICE_PAGES, 1,
+                                       reinterpret_cast<uint32_t>(&w.pic_hdr))) break;
                 w.picture_started = true;
+                if (!wake_workers(w, w.active_workers)) break;
             } else if (!h264_same_picture(&w.first, &w.slice)) {
                 status = H264_INVALID;
                 break;
             }
             status = prepare_lists(w);
-            if (status) break;
+            if (status || w.aborted) break;
             if (!write_slice_job(w)) {
                 status = H264_SPACE;
                 break;
@@ -449,9 +485,12 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
             const uint32_t start = wall_ticks();
             status = h264_decode_slice(&w.slice, bits, &w.picture, w.picture.capacity, &w.lists,
                                        &w.state, emit, &w, &stats);
-            flush_pending_mb(w);
-            drain_writes();
+            const bool sent = flush_pending_mb(w) && drain_writes();
             out.ticks.slice_parse += wall_ticks() - start;
+            if (!sent) {
+                w.aborted = true;
+                break;
+            }
             if (status) break;
             expected += stats.macroblocks;
             ++out.slices;
@@ -461,25 +500,35 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
     }
 
     if (!w.picture_started) {
-        wake_workers(w, 0);
-        if (status != H264_END) out.status = status;
+        if (w.aborted || !wake_workers(w, 0)) {
+            out.status = H264_TIMEOUT;
+            if (!broadcast_abort(sync_base, w.epoch, w.parser_rank, grid_cores, w.grid_x)) return;
+        } else if (status != H264_END) {
+            out.status = status;
+        }
         out.total_ticks = wall_ticks() - pic_start;
         return;
     }
 
-    bool parse_ok = (status == H264_END && expected == w.picture.capacity);
+    bool parse_ok = !w.aborted && status == H264_END && expected == w.picture.capacity;
     if (!parse_ok) {
-        out.status = status != H264_END ? status : H264_INVALID;
-        broadcast_abort(reinterpret_cast<uint32_t>(w.sync), w.epoch, w.parser_rank, w.num_workers + 1u, w.grid_x);
+        out.status = w.aborted ? H264_TIMEOUT : uint32_t(status != H264_END ? status : H264_INVALID);
+        if (!broadcast_abort(sync_base, w.epoch, w.parser_rank, grid_cores, w.grid_x)) {
+            out.status = H264_TIMEOUT;
+            return;
+        }
     }
 
     uint32_t wait_unused = 0;
     uint32_t worker_status = 0;
     for (unsigned wid = 0; wid < w.active_workers; ++wid) {
-        bool ok = wait_eq(&w.sync->worker_done[wid], w.epoch, nullptr, w.epoch, wait_unused);
+        bool ok = wait_eq(&w.sync->worker_done[wid], w.epoch, &w.sync->abort, w.epoch, wait_unused);
         if (!ok) {
             worker_status = H264_TIMEOUT;
-            broadcast_abort(reinterpret_cast<uint32_t>(w.sync), w.epoch, w.parser_rank, w.num_workers + 1u, w.grid_x);
+            if (!broadcast_abort(sync_base, w.epoch, w.parser_rank, grid_cores, w.grid_x)) {
+                out.status = H264_TIMEOUT;
+                return;
+            }
             break;
         }
     }
@@ -487,7 +536,10 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
     if (!worker_status) {
         unsigned stage = reinterpret_cast<uint32_t>(w.row_stage);
         for (unsigned wid = 0; wid < w.active_workers; ++wid) {
-            parser_dram_read(get_arg_val<uint32_t>(P_Metadata), 1 + wid, 1, stage);
+            if (!parser_dram_read(w, get_arg_val<uint32_t>(P_Metadata), 1 + wid, 1, stage)) {
+                worker_status = H264_TIMEOUT;
+                break;
+            }
             const auto& ws = *reinterpret_cast<const WorkerStats*>(stage);
             if (ws.status && !worker_status) worker_status = ws.status;
             out.batches += ws.batches;
@@ -528,6 +580,7 @@ extern "C" __attribute__((used, noinline)) void decode(ParserWork* work, uint32_
 
     const uint32_t pub_start = wall_ticks();
     out.status = publish(w, reset);
+    if (w.aborted) out.status = H264_TIMEOUT;
     out.ticks.publish = wall_ticks() - pub_start;
     out.total_ticks = wall_ticks() - pic_start;
 }
@@ -592,5 +645,5 @@ void kernel_main() {
     unsigned parser_stack = STACK_BYTES - 4 * free_words;
     if (parser_stack > result->stack_used) result->stack_used = parser_stack;
 
-    parser_dram_write(get_arg_val<uint32_t>(P_Metadata), 0, 1, output);
+    if (!parser_dram_write(*w, get_arg_val<uint32_t>(P_Metadata), 0, 1, output)) return;
 }

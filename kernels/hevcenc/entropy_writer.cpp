@@ -40,6 +40,7 @@ struct PagedOutput {
     }
 
     __attribute__((noinline)) void flush(unsigned page_idx, const uint8_t *data) {
+        asm volatile("fence" ::: "memory");
         noc_async_write_page(page_idx, out, local(data));
         noc_async_write_barrier();
     }
@@ -72,6 +73,7 @@ void compact_slice(const Access &out, unsigned src_base_page, unsigned slice_byt
             wr_fill += chunk;
             pos += chunk;
             if (wr_fill == page_size) {
+                asm volatile("fence" ::: "memory");
                 noc_async_write_page(dst_off / page_size, out, local(wr_buf));
                 noc_async_write_barrier();
                 dst_off += page_size;
@@ -99,6 +101,7 @@ extern "C" void hevcenc_thread() {
             alignas(dma_alignment) uint32_t completion[page_size / sizeof(uint32_t)]{
                 unsupported_level, 0, 0, rc.next_qp, rc.last_qp, 0, 0, 0
             };
+            asm volatile("fence" ::: "memory");
             noc_async_write_page(0, done, local(completion));
             noc_async_write_barrier();
         }
@@ -167,6 +170,7 @@ extern "C" void hevcenc_thread() {
             }
             if (wr_fill > 0) {
                 for (unsigned i = wr_fill; i < page_size; ++i) output.page[i] = 0;
+                asm volatile("fence" ::: "memory");
                 noc_async_write_page(dst_off / page_size, out, local(output.page));
                 noc_async_write_barrier();
             }
@@ -175,6 +179,7 @@ extern "C" void hevcenc_thread() {
 
     if (status == complete) {
         rc_commit(rc, total_bytes, p.fps_num, p.fps_den);
+        asm volatile("fence" ::: "memory");
         write_bytes(rc_buf, 0, &rc, sizeof(rc));
         noc_async_write_barrier();
     }
@@ -191,6 +196,7 @@ extern "C" void hevcenc_thread() {
         uint32_t(debt_bits >> 32),
         max_slice_bytes,
     };
+    asm volatile("fence" ::: "memory");
     noc_async_write_page(0, done, local(completion));
     noc_async_write_barrier();
 }

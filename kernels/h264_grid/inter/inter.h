@@ -3,18 +3,18 @@
 
 #pragma once
 
-static __attribute__((noinline)) void worker_dram_read(uint32_t base_addr, unsigned page, unsigned count, uint32_t dst) {
+static __attribute__((noinline)) bool worker_dram_read(uint32_t base_addr, unsigned page, unsigned count, uint32_t dst) {
     auto acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(1)>(), base_addr, PAGE);
     for (unsigned i = 0; i < count; ++i)
         noc_async_read_page(page + i, acc, dst + i * PAGE);
-    drain_reads();
+    return drain_reads();
 }
-static __attribute__((noinline)) void worker_dram_write(uint32_t base_addr, unsigned page, unsigned count, uint32_t src) {
+static __attribute__((noinline)) bool worker_dram_write(uint32_t base_addr, unsigned page, unsigned count, uint32_t src) {
     mem_fence();
     auto acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(1)>(), base_addr, PAGE);
     for (unsigned i = 0; i < count; ++i)
         noc_async_write_page(page + i, acc, src + i * PAGE);
-    drain_writes();
+    return drain_writes();
 }
 
 struct ReferencePlane {
@@ -36,7 +36,10 @@ struct ReferencePlane {
         unsigned line = (page ^ (page >> 5)) & (REF_CACHE_PAGES - 1u);
         unsigned cache_address = reinterpret_cast<uint32_t>(w.cache) + (line << 10);
         if (w.cache_page[line] != page) {
-            worker_dram_read(get_arg_val<uint32_t>(W_Pixels), page, 1, cache_address);
+            if (!worker_dram_read(get_arg_val<uint32_t>(W_Pixels), page, 1, cache_address)) {
+                w.result->status = H264_TIMEOUT;
+                return nullptr;
+            }
             w.cache_page[line] = page;
         }
         return reinterpret_cast<const uint8_t*>(cache_address);
@@ -53,7 +56,7 @@ struct ReferencePlane {
         while (n--) *dst++ = *src++;
     }
 
-    inline void row_unclipped(unsigned ux, unsigned uy, unsigned count, uint8_t* dst) const {
+    inline bool row_unclipped(unsigned ux, unsigned uy, unsigned count, uint8_t* dst) const {
         unsigned mb_row = uy >> row_shift;
         unsigned in_row = uy & ((1u << row_shift) - 1u);
         unsigned at = ((plane_base_page + mb_row * row_pages) << 10) + in_row * width + ux;
@@ -61,36 +64,44 @@ struct ReferencePlane {
         unsigned offset = at & 1023u;
         unsigned available = PAGE - offset;
         unsigned first = count < available ? count : available;
-        copy_bytes(dst, cached_page(page) + offset, first);
+        const uint8_t* src = cached_page(page);
+        if (!src) return false;
+        copy_bytes(dst, src + offset, first);
         if (first < count) {
-            copy_bytes(dst + first, cached_page(page + 1u), count - first);
+            src = cached_page(page + 1u);
+            if (!src) return false;
+            copy_bytes(dst + first, src, count - first);
         }
+        return true;
     }
 
-    void row(int x, int y, unsigned count, uint8_t* dst) const {
+    bool row(int x, int y, unsigned count, uint8_t* dst) const {
         unsigned cy = unsigned(clamp(y, 0, int(height) - 1));
         if (x >= 0 && x + int(count) <= int(width)) {
-            row_unclipped(unsigned(x), cy, count, dst);
-            return;
+            return row_unclipped(unsigned(x), cy, count, dst);
         }
         unsigned mb_row = cy >> row_shift;
         unsigned in_row = cy & ((1u << row_shift) - 1u);
         unsigned row_base = ((plane_base_page + mb_row * row_pages) << 10) + in_row * width;
         for (unsigned k = 0; k < count; ++k) {
             unsigned at = row_base + unsigned(clamp(x + int(k), 0, int(width) - 1));
-            dst[k] = cached_page(at >> 10)[at & 1023u];
+            const uint8_t* src = cached_page(at >> 10);
+            if (!src) return false;
+            dst[k] = src[at & 1023u];
         }
+        return true;
     }
 
-    void window_rect(uint8_t* dst, unsigned dst_stride, int x, int y, unsigned w_px, unsigned h_px) const {
+    bool window_rect(uint8_t* dst, unsigned dst_stride, int x, int y, unsigned w_px, unsigned h_px) const {
         if (x >= 0 && x + int(w_px) <= int(width) && y >= 0 && y + int(h_px) <= int(height)) {
             unsigned ux = unsigned(x), uy = unsigned(y);
             for (unsigned j = 0; j < h_px; ++j)
-                row_unclipped(ux, uy + j, w_px, dst + j * dst_stride);
-            return;
+                if (!row_unclipped(ux, uy + j, w_px, dst + j * dst_stride)) return false;
+            return true;
         }
         for (unsigned j = 0; j < h_px; ++j)
-            row(x, y + int(j), w_px, dst + j * dst_stride);
+            if (!row(x, y + int(j), w_px, dst + j * dst_stride)) return false;
+        return true;
     }
 };
 
@@ -231,14 +242,14 @@ static void luma_motion(Work& w, const H264Mb& mb, int mx, int my, bool diagonal
             int x0 = mx + (mv.x >> 2), y0 = my + (mv.y >> 2);
             if (!fx && !fy) {
                 uint8_t win[16][16];
-                ref.window_rect(&win[0][0], 16u, x0, y0, 16u, 16u);
+                if (!ref.window_rect(&win[0][0], 16u, x0, y0, 16u, 16u)) return;
                 int32_t* dst = w.prediction[l][0];
                 const uint8_t* src = &win[0][0];
                 for (unsigned i = 0; i < 256u; ++i) dst[i] = src[i];
                 continue;
             }
             uint8_t win[21][21];
-            ref.window_rect(&win[0][0], 21u, x0 - 2, y0 - 2, 21u, 21u);
+            if (!ref.window_rect(&win[0][0], 21u, x0 - 2, y0 - 2, 21u, 21u)) return;
             bool j = fx && fy && (fx == 2u || fy == 2u);
             bool h = fx && fy != 2u;
             bool v = fy && fx != 2u;
@@ -301,7 +312,7 @@ static void luma_motion(Work& w, const H264Mb& mb, int mx, int my, bool diagonal
                 int x0 = mx + int(qx) + (mv.x >> 2), y0 = my + int(qy) + (mv.y >> 2);
                 if (!fx && !fy) {
                     uint8_t win[8][8];
-                    ref.window_rect(&win[0][0], 8u, x0, y0, 8u, 8u);
+                    if (!ref.window_rect(&win[0][0], 8u, x0, y0, 8u, 8u)) return;
                     for (unsigned y = 0; y < 8u; ++y) {
                         int32_t* dst = &w.prediction[l][0][(qy + y) * 16u + qx];
                         for (unsigned x = 0; x < 8u; ++x) dst[x] = win[y][x];
@@ -309,7 +320,7 @@ static void luma_motion(Work& w, const H264Mb& mb, int mx, int my, bool diagonal
                     continue;
                 }
                 uint8_t win[13][13];
-                ref.window_rect(&win[0][0], 13u, x0 - 2, y0 - 2, 13u, 13u);
+                if (!ref.window_rect(&win[0][0], 13u, x0 - 2, y0 - 2, 13u, 13u)) return;
                 bool j = fx && fy && (fx == 2u || fy == 2u);
                 bool h = fx && fy != 2u;
                 bool v = fy && fx != 2u;
@@ -371,8 +382,9 @@ static void luma_motion(Work& w, const H264Mb& mb, int mx, int my, bool diagonal
                 bool h = fx && fy != 2u;
                 bool v = fy && fx != 2u;
                 uint8_t sample[9][9];
-                if (fx || fy) ref.window_rect(&sample[0][0], 9u, x0 - 2, y0 - 2, 9u, 9u);
-                else ref.window_rect(&sample[0][0], 9u, x0, y0, 4u, 4u);
+                bool fetched = fx || fy ? ref.window_rect(&sample[0][0], 9u, x0 - 2, y0 - 2, 9u, 9u)
+                                        : ref.window_rect(&sample[0][0], 9u, x0, y0, 4u, 4u);
+                if (!fetched) return;
                 if (j) {
                     int32_t* diag = w.diagonal[l][q * 4u + k];
                     for (unsigned y = 0; y < 9u; ++y) {
@@ -488,12 +500,12 @@ static void chroma_motion(Work& w, const H264Mb& mb, int mx, int my, const bool 
                 int32_t* dst = w.prediction[l][0] + plane_offset(p);
                 if (!fx && !fy) {
                     uint8_t win[8][8];
-                    ref.window_rect(&win[0][0], 8u, x0, y0, 8u, 8u);
+                    if (!ref.window_rect(&win[0][0], 8u, x0, y0, 8u, 8u)) return;
                     const uint8_t* src = &win[0][0];
                     for (unsigned i = 0; i < 64u; ++i) dst[i] = src[i];
                 } else {
                     uint8_t win[9][9];
-                    ref.window_rect(&win[0][0], 9u, x0, y0, 9u, 9u);
+                    if (!ref.window_rect(&win[0][0], 9u, x0, y0, 9u, 9u)) return;
                     for (unsigned y = 0; y < 8u; ++y) {
                         const uint8_t* r0 = win[y];
                         const uint8_t* r1 = win[y + 1u];
@@ -523,13 +535,13 @@ static void chroma_motion(Work& w, const H264Mb& mb, int mx, int my, const bool 
                     int32_t* base = w.prediction[l][0] + plane_offset(p);
                     if (!fx && !fy) {
                         uint8_t win[4][4];
-                        ref.window_rect(&win[0][0], 4u, x0, y0, 4u, 4u);
+                        if (!ref.window_rect(&win[0][0], 4u, x0, y0, 4u, 4u)) return;
                         for (unsigned y = 0; y < 4u; ++y)
                             for (unsigned x = 0; x < 4u; ++x)
                                 base[(qy + y) * 8u + qx + x] = win[y][x];
                     } else {
                         uint8_t win[5][5];
-                        ref.window_rect(&win[0][0], 5u, x0, y0, 5u, 5u);
+                        if (!ref.window_rect(&win[0][0], 5u, x0, y0, 5u, 5u)) return;
                         for (unsigned y = 0; y < 4u; ++y) {
                             const uint8_t* r0 = win[y];
                             const uint8_t* r1 = win[y + 1u];
@@ -552,7 +564,8 @@ static void chroma_motion(Work& w, const H264Mb& mb, int mx, int my, const bool 
                     unsigned bx = (b & 3u) << 1, by = (b >> 2) << 1;
                     int x0 = mx + int(bx) + (mv.x >> 3), y0 = my + int(by) + (mv.y >> 3);
                     uint8_t sample[3][3];
-                    ref.window_rect(&sample[0][0], 3u, x0, y0, fx || fy ? 3u : 2u, fx || fy ? 3u : 2u);
+                    const unsigned side = fx || fy ? 3u : 2u;
+                    if (!ref.window_rect(&sample[0][0], 3u, x0, y0, side, side)) return;
                     int w0 = int((8u - fx) * (8u - fy));
                     int w1 = int(fx * (8u - fy));
                     int w2 = int((8u - fx) * fy);
@@ -627,7 +640,7 @@ static __attribute__((noinline)) void interpolate_inter(Work& w, const H264Mb& m
                     int y = int(n * my) + (mv.y >> (p ? 3 : 2));
                     auto* dst = w.plane[p] + 4u * stride + n * mx;
                     const ReferencePlane ref(w, slot, p);
-                    ref.window_rect(dst, stride, x, y, n, n);
+                    if (!ref.window_rect(dst, stride, x, y, n, n)) return;
                 }
                 return;
             }
@@ -661,7 +674,9 @@ static __attribute__((noinline)) void interpolate_inter(Work& w, const H264Mb& m
     w.result->bipred += bipred;
     w.result->weighted += weighted;
     luma_motion(w, mb, int(16u * mx), int(16u * my), diagonal, uniform16);
+    if (w.result->status) return;
     chroma_motion(w, mb, int(8u * mx), int(8u * my), uniform16);
+    if (w.result->status) return;
 
     bool copy = !weighted && !bipred && !quarter && !has_res;
     if (copy) {

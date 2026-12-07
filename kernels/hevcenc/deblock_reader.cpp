@@ -9,30 +9,25 @@ using namespace hevcenc;
 
 constexpr unsigned max_stride_y = max_width;
 constexpr unsigned max_stride_uv = max_width / 2;
-constexpr unsigned meta_per_page = page_size / sizeof(DeblockMeta);
 
 struct alignas(dma_alignment) DeblockScratch {
     alignas(dma_alignment) uint8_t band_y[24 * max_stride_y];
     alignas(dma_alignment) uint8_t band_u[12 * max_stride_uv];
     alignas(dma_alignment) uint8_t band_v[12 * max_stride_uv];
-    DeblockMeta meta_row[3][max_cols];
-    alignas(dma_alignment) DeblockMeta meta_cache[meta_per_page];
+    alignas(dma_alignment) DeblockMeta meta_row[3][max_cols];
     alignas(dma_alignment) RateControlState rc;
-    unsigned cached_page;
 };
 static_assert(sizeof(DeblockScratch) <= 81920);
 
 template<class Access>
 void load_meta_row(const Access &dmeta, const Picture &p, unsigned cy,
-                   DeblockMeta *dst, DeblockScratch &ds) {
+                   DeblockMeta *dst) {
     const unsigned row_stride = p.dmeta_row_stride();
     const unsigned base = cy * row_stride;
     for (unsigned off = 0; off < row_stride; off += dma_alignment)
-        read_bytes(dmeta, base + off, reinterpret_cast<uint8_t *>(ds.meta_cache) + off, dma_alignment);
+        read_bytes(dmeta, base + off, reinterpret_cast<uint8_t *>(dst) + off, dma_alignment);
     noc_async_read_barrier();
     invalidate_l1_cache();
-    const unsigned cols = p.cols();
-    for (unsigned cx = 0; cx < cols; ++cx) dst[cx] = ds.meta_cache[cx];
 }
 
 template<class Access>
@@ -52,6 +47,7 @@ template<class Access>
 void write_plane_rows(const Access &dst, const Picture &p, unsigned plane,
                       unsigned first_row, unsigned count, const uint8_t *src) {
     const unsigned stride = p.ctu_stride(plane), base_off = p.ctu_offset(plane);
+    asm volatile("fence" ::: "memory");
     for (unsigned r = 0; r < count; ++r) {
         for (unsigned col = 0; col < stride; col += dma_alignment)
             write_bytes(dst, base_off + (first_row + r) * stride + col,
@@ -72,7 +68,6 @@ extern "C" void hevcenc_thread() {
 
     cb_reserve_back(scratch_cb, 1);
     auto &ds = *reinterpret_cast<DeblockScratch *>(aligned_slot(get_write_ptr(scratch_cb)));
-    ds.cached_page = ~0u;
     read_bytes(rc_buf, 0, &ds.rc, sizeof(ds.rc));
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -82,12 +77,12 @@ extern "C" void hevcenc_thread() {
     const int qp = int(ds.rc.last_qp);
 
     if (pass == 0) {
-        // Pass 2A: All vertical 8x8 edges across all CTU rows in parallel (strictly independent).
+        // Pass 2A: All vertical 8x8 edges across all CTU rows in parallel (strictly independent, zero waits).
         uint8_t *cur_y = ds.band_y;
         uint8_t *cur_u = ds.band_u;
         uint8_t *cur_v = ds.band_v;
         for (unsigned cy = wid; cy < rows; cy += wcnt) {
-            load_meta_row(dmeta, p, cy, ds.meta_row[0], ds);
+            load_meta_row(dmeta, p, cy, ds.meta_row[0]);
             read_plane_rows(unfilt, p, 0, cy * 16, 16, cur_y);
             read_plane_rows(unfilt, p, 1, cy * 8, 8, cur_u);
             read_plane_rows(unfilt, p, 2, cy * 8, 8, cur_v);
@@ -108,8 +103,9 @@ extern "C" void hevcenc_thread() {
                     deblock_chroma_4(cur_v + 4 * sv + int(cx) * 8, 1, sv, qp, bs_bot);
                 }
                 {
-                    const unsigned bs_top = hevc_bs_edge(cur, 0, cur, 1, false);
-                    const unsigned bs_bot = hevc_bs_edge(cur, 2, cur, 3, false);
+                    const bool v_pu = (cur.part_mode == 2u);
+                    const unsigned bs_top = hevc_bs_edge(cur, 0, cur, 1, v_pu);
+                    const unsigned bs_bot = hevc_bs_edge(cur, 2, cur, 3, v_pu);
                     deblock_luma_4(cur_y + 0 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_top);
                     deblock_luma_4(cur_y + 4 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_top);
                     deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_bot);
@@ -124,7 +120,7 @@ extern "C" void hevcenc_thread() {
         return;
     }
 
-    // Pass 2B: All horizontal 8x8 edges across all CTU rows in parallel (strictly disjoint).
+    // Pass 2B: All horizontal 8x8 edges across all CTU rows in parallel (strictly disjoint, zero waits).
     // Each CTU row cy reads vertically-filtered rows [cy*16-4 .. cy*16+19] (Y) and [cy*8-2 .. cy*8+9] (U/V)
     // read-only from unfilt, filters top (y=cy*16), mid (y=cy*16+8), and bottom (y=(cy+1)*16) edges,
     // and writes ONLY its own finalized rows [cy*16 .. cy*16+15] (Y) and [cy*8 .. cy*8+7] (U/V) to recon.
@@ -133,9 +129,9 @@ extern "C" void hevcenc_thread() {
     uint8_t *cur_v = ds.band_v + 2 * sv;
 
     for (unsigned cy = wid; cy < rows; cy += wcnt) {
-        if (cy > 0) load_meta_row(dmeta, p, cy - 1, ds.meta_row[0], ds);
-        load_meta_row(dmeta, p, cy, ds.meta_row[1], ds);
-        if (cy + 1 < rows) load_meta_row(dmeta, p, cy + 1, ds.meta_row[2], ds);
+        if (cy > 0) load_meta_row(dmeta, p, cy - 1, ds.meta_row[0]);
+        load_meta_row(dmeta, p, cy, ds.meta_row[1]);
+        if (cy + 1 < rows) load_meta_row(dmeta, p, cy + 1, ds.meta_row[2]);
 
         const unsigned y_first = cy > 0 ? (cy * 16 - 4) : 0u;
         const unsigned y_count = 16u + (cy > 0 ? 4u : 0u) + (cy + 1 < rows ? 4u : 0u);
@@ -165,8 +161,9 @@ extern "C" void hevcenc_thread() {
                 deblock_chroma_4(cur_v + int(cx) * 8 + 4, sv, 1, qp, bs_r);
             }
             {
-                const unsigned bs_l = hevc_bs_edge(cur, 0, cur, 2, false);
-                const unsigned bs_r = hevc_bs_edge(cur, 1, cur, 3, false);
+                const bool h_pu = (cur.part_mode == 1u);
+                const unsigned bs_l = hevc_bs_edge(cur, 0, cur, 2, h_pu);
+                const unsigned bs_r = hevc_bs_edge(cur, 1, cur, 3, h_pu);
                 deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 0, sy, 1, qp, bs_l);
                 deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 4, sy, 1, qp, bs_l);
                 deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 8, sy, 1, qp, bs_r);

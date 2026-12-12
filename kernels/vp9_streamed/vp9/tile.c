@@ -51,11 +51,9 @@ static inline void count_bit(TileWork *w, const uint8_t *prob, unsigned bit)
     }
 }
 
-#pragma GCC push_options
-#pragma GCC optimize("O2")
 static __attribute__((noinline)) unsigned model_bit(TileWork *w, const uint8_t *prob)
 {
-    unsigned b = vp9_bool_step(&w->bits, *prob);
+    unsigned b = vp9_read_bool(&w->bits, *prob);
     if (w->counts) {
         uintptr_t offset = (uintptr_t)prob - (uintptr_t)&w->s->probs;
         ++w->counts->branch[offset][b];
@@ -107,7 +105,6 @@ static __attribute__((noinline)) unsigned read_tree(TileWork *w, const int8_t *t
     w->bits.end = end;
     return (unsigned)-node;
 }
-#pragma GCC pop_options
 
 static unsigned mi_extent(unsigned log4)
 {
@@ -120,7 +117,7 @@ static Vp9Neighbor *neighbor(Vp9 *s, unsigned r, unsigned c)
         unsigned row = r + 3 - s->sb_row;
         if (c < s->sb_col)
             return &s->above_left[row][c + 3 - s->sb_col];
-        return &s->above[row][c];
+        return &s->above[row][c - s->above_origin];
     }
     return &s->sb_neighbors[r - s->sb_row][c + 3 - s->sb_col];
 }
@@ -149,9 +146,9 @@ static unsigned read_segment(TileWork *w, Vp9Block *b, unsigned bw, unsigned bh)
         return predicted;
     unsigned left = r & 7;
     b->segment_predicted = vp9_read_bool(&w->bits,
-        f->seg_pred[w->left_seg[left] + s->above_seg[c]]);
+        f->seg_pred[w->left_seg[left] + s->above_seg[c - s->above_origin]]);
     for (unsigned x = 0; x < width; ++x)
-        s->above_seg[c + x] = b->segment_predicted;
+        s->above_seg[c - s->above_origin + x] = b->segment_predicted;
     for (unsigned y = 0; y < height; ++y)
         w->left_seg[left + y] = b->segment_predicted;
     return b->segment_predicted ? predicted : read_tree(w, segment_tree, f->seg_tree, 0);
@@ -656,7 +653,7 @@ static inline unsigned dc_context(const TileWork *w, unsigned plane, unsigned x4
     unsigned mask = 8u * scale - 1u;
     unsigned lim_x = s->frame.mi_cols * scale;
     unsigned lim_y = s->frame.mi_rows * scale;
-    const uint8_t *ab = s->above_nonzero[plane] + x4;
+    const uint8_t *ab = s->above_nonzero[plane] + (x4 - s->above_origin * scale);
     const uint8_t *lf = w->left_nonzero[plane];
     unsigned a = 0, l = 0;
     unsigned nx = x4 + step <= lim_x ? step : (x4 < lim_x ? lim_x - x4 : 0u);
@@ -746,7 +743,7 @@ static unsigned residual(TileWork *w, const Vp9Block *b, unsigned size)
             unsigned bh4 = 1u << (log_h4[dimensions] - sub);
             unsigned x0 = b->mi_col * scale, y0 = b->mi_row * scale;
             unsigned mask = 8u * scale - 1u;
-            uint8_t *ab = w->s->above_nonzero[plane] + x0;
+            uint8_t *ab = w->s->above_nonzero[plane] + (x0 - w->s->above_origin * scale);
             uint8_t *lf = w->left_nonzero[plane];
             for (unsigned i = 0; i < bw4; ++i) ab[i] = 0;
             for (unsigned i = 0; i < bh4; ++i) lf[(y0 + i) & mask] = 0;
@@ -765,6 +762,7 @@ static unsigned residual(TileWork *w, const Vp9Block *b, unsigned size)
         unsigned mask = 8u * scale - 1u;
         uint8_t *ab_plane = w->s->above_nonzero[plane];
         uint8_t *lf_plane = w->left_nonzero[plane];
+        unsigned origin4 = w->s->above_origin * scale;
         for (unsigned y = 0; y < 1u << lh; y += step) {
             unsigned y4 = b->mi_row * scale + y;
             for (unsigned x = 0; x < 1u << lw; x += step) {
@@ -790,7 +788,7 @@ static unsigned residual(TileWork *w, const Vp9Block *b, unsigned size)
 #endif
                 }
                 for (unsigned i = 0; i < step; ++i) {
-                    ab_plane[x4 + i] = nonzero;
+                    ab_plane[x4 - origin4 + i] = nonzero;
                     lf_plane[(y4 + i) & mask] = nonzero;
                 }
             }
@@ -919,7 +917,7 @@ static void decode_partition(TileWork *w, unsigned r, unsigned c, unsigned log_s
     unsigned left_index = r & 7;
     unsigned above = 0, left = 0;
     for (unsigned i = 0; i < count; ++i) {
-        above |= s->above_partition[c + i];
+        above |= s->above_partition[c - s->above_origin + i];
         left |= w->left_partition[left_index + i];
     }
     unsigned mask = 1u << (3 - log_size);
@@ -950,7 +948,7 @@ static void decode_partition(TileWork *w, unsigned r, unsigned c, unsigned log_s
     }
     if (!log_size || part != PART_SPLIT) {
         for (unsigned i = 0; i < count; ++i) {
-            s->above_partition[c + i] = 15u >> log_w4[size];
+            s->above_partition[c - s->above_origin + i] = 15u >> log_w4[size];
             w->left_partition[left_index + i] = 15u >> log_h4[size];
         }
     }
@@ -977,6 +975,13 @@ Vp9Status vp9_decode_tile(Vp9 *s, unsigned index, Vp9Emit emit, void *user)
                               : vp9_bool_init(&w.bits, t->buf, t->size);
     if (init == VP9_OK) {
         unsigned sb_cols = (s->frame.mi_cols + 7) >> 3;
+        s->above_origin = t->col_start;
+        if (t->row_start == 0) {
+            vp9_zero(s->above, sizeof(s->above));
+            vp9_zero(s->above_partition, sizeof(s->above_partition));
+            vp9_zero(s->above_seg, sizeof(s->above_seg));
+            vp9_zero(s->above_nonzero, sizeof(s->above_nonzero));
+        }
         for (unsigned r = t->row_start; r < t->row_end && w.bits.status == VP9_OK; r += 8) {
             vp9_zero(w.left_partition, sizeof(w.left_partition));
             vp9_zero(w.left_seg, sizeof(w.left_seg));
@@ -994,9 +999,9 @@ Vp9Status vp9_decode_tile(Vp9 *s, unsigned index, Vp9Emit emit, void *user)
                     s->motion_io->store_sb(s->motion_io->user, s, sb_id);
                 for (unsigned k = 0; k < 3; ++k) {
                     for (unsigned j = 0; j < 3; ++j)
-                        copy_neighbor(&s->above_left[k][j], &s->above[k][c + 5 + j]);
+                        copy_neighbor(&s->above_left[k][j], &s->above[k][c - s->above_origin + 5 + j]);
                     for (unsigned j = 0; j < 8; ++j)
-                        copy_neighbor(&s->above[k][c + j], &s->sb_neighbors[5 + k][3 + j]);
+                        copy_neighbor(&s->above[k][c - s->above_origin + j], &s->sb_neighbors[5 + k][3 + j]);
                 }
                 for (unsigned y = 0; y < 8; ++y)
                     for (unsigned j = 0; j < 3; ++j)

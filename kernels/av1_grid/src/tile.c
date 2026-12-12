@@ -354,6 +354,7 @@ static void lr_unit(Tile *s, unsigned p, unsigned row, unsigned col) {
         unit->sgr_set = (uint8_t)set;
         for (unsigned i = 0; i < 2; ++i) {
             unit->sgr[i] = (int8_t)s->sgr[p][i];
+            if (p) unit->wiener[i][0] = 0;
             for (unsigned j = p != 0; j < 3; ++j) unit->wiener[i][j] = (int8_t)s->wiener[p][i][j];
         }
     }

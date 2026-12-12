@@ -249,12 +249,11 @@ static void unpack_share(Vp9& s, const HeaderShare& src, unsigned col) {
     s.seg_cleared=src.seg_cleared;
     auto* cwords=reinterpret_cast<uint32_t*>(&s.counts);
     for (unsigned i=0; i<sizeof(s.counts)/4; ++i) cwords[i]=0;
-    unsigned lo=s.tiles[col].col_start, hi=s.tiles[col].col_end;
-    unsigned pad=(hi+7u)&~7u;
-    for (unsigned i=lo; i<pad; ++i) { s.above_partition[i]=0; s.above_seg[i]=0; }
+    unsigned pad=(s.tiles[col].col_end-s.tiles[col].col_start+7u)&~7u;
+    for (unsigned i=0; i<pad; ++i) { s.above_partition[i]=0; s.above_seg[i]=0; }
     for (unsigned p=0; p<3; ++p) {
-        unsigned plo=p ? lo : 2u*lo, phi=p ? pad : 2u*pad;
-        for (unsigned i=plo; i<phi; ++i) s.above_nonzero[p][i]=0;
+        unsigned scale=p ? 1u : 2u;
+        for (unsigned i=0; i<pad*scale; ++i) s.above_nonzero[p][i]=0;
     }
 }
 
@@ -271,6 +270,20 @@ static void merge_counts(FrameWork* w, uint8_t* scratch, unsigned peer, uint32_t
         unsigned base_w=off/4, nw=n/4;
         for (unsigned i=0; i<nw; ++i) dst[base_w+i]+=src[i];
     }
+}
+
+static uint32_t frame_wait_unit(const Picture& picture, uint32_t base) {
+    const auto& f = picture.frame;
+    if (picture.status || f.intra || f.existing) return base;
+    const auto& current = f.picture;
+    for (unsigned slot : f.ref_slot) {
+        const auto& ref = picture.refs[slot];
+        // A fractional Q4 step can require a different filter phase at each sample.
+        if ((ref.width != current.width && ((16 * ref.width / current.width) & 15)) ||
+            (ref.height != current.height && ((16 * ref.height / current.height) & 15)))
+            return base > UINT32_MAX / 16 ? UINT32_MAX / 4 : 4 * base;
+    }
+    return base;
 }
 
 static uint32_t parse_frame(FrameWork* w, uint8_t* input, unsigned epoch, unsigned bytes) {
@@ -321,10 +334,17 @@ static uint32_t parse_frame(FrameWork* w, uint8_t* input, unsigned epoch, unsign
             count=0;
         }
         meta.tile_cols=cols;
+        meta.wait_unit=frame_wait_unit(meta,picture_wait_unit);
+        picture_wait_unit=meta.wait_unit;
         for (unsigned c=0; c<cols && c<count; ++c) {
             meta.tc_lo[c]=s.tiles[c].col_start>>3;
             meta.tc_hi[c]=(s.tiles[c].col_end+7)>>3;
+            unsigned base, group;
+            col_group(c,cols,workers,base,group);
+            if ((meta.tc_hi[c]-meta.tc_lo[c])*(group==1 ? 2u : 1u)>get_arg_val<uint32_t>(11))
+                meta.status=VP9_CAPACITY;
         }
+        if (meta.status) count=0;
         w->tile_count=count;
         w->entropy_cols=cols;
         t.bools=s.header_bools;
@@ -344,6 +364,7 @@ static uint32_t parse_frame(FrameWork* w, uint8_t* input, unsigned epoch, unsign
     } else {
         uint32_t admission=0;
         if (!wait_word(&w->launch,epoch,admission,TILE_LAUNCH)) return 0;
+        picture_wait_unit=meta.wait_unit;
         count=w->tile_count;
         cols=w->entropy_cols;
         if (!count || rank>=cols) return 0;

@@ -32,9 +32,9 @@ static void write_pages(uint32_t address, unsigned first, unsigned count, const 
 static constexpr uint64_t NOC_WAIT_TICKS = 1ULL << 32;
 
 static bool drain_reads(Result* r = nullptr) {
-    const uint64_t start = get_timestamp();
+    codec::WaitClock clock;
     while (!ncrisc_noc_reads_flushed(noc_index)) {
-        if (get_timestamp() - start >= NOC_WAIT_TICKS) {
+        if (clock.expired(NOC_WAIT_TICKS)) {
             if (r && !r->status) r->status = HEVC_TIMEOUT;
             return false;
         }
@@ -44,9 +44,9 @@ static bool drain_reads(Result* r = nullptr) {
 }
 
 static bool drain_writes(Result* r = nullptr) {
-    const uint64_t start = get_timestamp();
+    codec::WaitClock clock;
     while (!ncrisc_noc_nonposted_writes_flushed(noc_index)) {
-        if (get_timestamp() - start >= NOC_WAIT_TICKS) {
+        if (clock.expired(NOC_WAIT_TICKS)) {
             if (r && !r->status) r->status = HEVC_TIMEOUT;
             return false;
         }
@@ -56,9 +56,9 @@ static bool drain_writes(Result* r = nullptr) {
 }
 
 static bool drain_atomics(Result* r = nullptr) {
-    const uint64_t start = get_timestamp();
+    codec::WaitClock clock;
     while (!ncrisc_noc_nonposted_atomics_flushed(noc_index)) {
-        if (get_timestamp() - start >= NOC_WAIT_TICKS) {
+        if (clock.expired(NOC_WAIT_TICKS)) {
             if (r && !r->status) r->status = HEVC_TIMEOUT;
             return false;
         }

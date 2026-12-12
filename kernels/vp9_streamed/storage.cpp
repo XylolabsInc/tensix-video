@@ -6,21 +6,31 @@ static void reset_ref_cache(FrameWork* w) {
     w->ref_hand = 0;
 }
 
-static int reference_physical(FrameWork* w, unsigned selector) {
+static int reference_physical(FrameWork* w, unsigned slot) {
     const auto& f = w->active->frame;
-    unsigned slot = f.ref_slot[selector];
     const auto& picture = w->active->refs[slot];
-    if (picture.width != f.picture.width || picture.height != f.picture.height) {
+    unsigned phys = w->slots[slot];
+    // VP9 §8.5.2.3 limits each axis independently.
+    if (phys >= REF_PHYSICAL_SLOTS || !picture.width || !picture.height ||
+        picture.width > 2 * f.picture.width || picture.height > 2 * f.picture.height ||
+        f.picture.width > 16 * picture.width || f.picture.height > 16 * picture.height) {
         w->status = VP9_REFERENCE;
         return -1;
     }
-    return int(w->slots[slot]);
+    unsigned cols = (picture.width + 63) >> 6;
+    unsigned rows = (picture.height + 63) >> 6;
+    if (cols * rows * SB_TILE_PAGES > w->frame_pages) {
+        w->status = VP9_CAPACITY;
+        return -1;
+    }
+    return int(phys);
 }
 
-static __attribute__((noinline)) void fetch_ref_pages(FrameWork* w, const uint32_t* need,
+static __attribute__((noinline)) bool fetch_ref_pages(FrameWork* w, const uint32_t* need,
                                                       unsigned count, const uint8_t** ptrs) {
+    if (timeout_site) return false;
     uint8_t pinned[REF_WIN_PAGES] = {};
-    int8_t slot_of[6];
+    int8_t slot_of[REF_CHUNK_PAGES];
     unsigned misses = 0;
     for (unsigned i = 0; i < count; ++i) {
         slot_of[i] = -1;
@@ -47,10 +57,14 @@ static __attribute__((noinline)) void fetch_ref_pages(FrameWork* w, const uint32
             slot_of[i] = int8_t(s);
             noc_async_read_page(need[i], refs, addr(w->ref_win) + s * PAGE);
         }
-        received(w->rt.waits);
+        if (!wait_reads(w->rt.waits, NOC_READ_DRAIN)) {
+            reset_ref_cache(w);
+            return false;
+        }
     }
     for (unsigned i = 0; i < count; ++i)
         ptrs[i] = w->ref_win + unsigned(slot_of[i]) * PAGE;
+    return true;
 }
 
 static __attribute__((noinline)) void flush_sb_pages(FrameWork* w, unsigned sy, unsigned sx,

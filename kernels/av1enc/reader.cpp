@@ -353,7 +353,7 @@ static __attribute__((noinline, optimize("Os"))) void sfpu_tx8_batch(
     }
 }
 
-/* Fast RV32 4x4 DCT with precomputed dc_rec/ac_rec (zero division inside 8x8 chroma loop!). */
+/* RV32 4x4 DCT with precomputed dc_rec/ac_rec (zero division inside 8x8 chroma loop). */
 static __attribute__((noinline, optimize("Os"))) uint32_t tx4_rv32_fast(
     const uint8_t src[16], const uint8_t pred[16],
     uint32_t dc_q, uint32_t ac_q, uint32_t dc_rec, uint32_t ac_rec,

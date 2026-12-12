@@ -6,7 +6,7 @@
 
 enum { SB_PIXELS=6144, SB_BLOCKS=384, STACK_BYTES=8192, PAGE=1024, INTER_PRED=10,
        INPUT_SLOT_PAGES=4, INPUT_RING_PAGES=2*INPUT_SLOT_PAGES, INPUT_STAGE_PAGES=1,
-       REC_RING_SLOTS=16, REF_WIN_PAGES=16,
+       REC_RING_SLOTS=16, REF_WIN_PAGES=16, REF_CHUNK_PAGES=6, REF_PHYSICAL_SLOTS=9,
        HALO_Y=8, HALO_X=16, ACTIVE_Y_STRIDE=128, ACTIVE_UV_STRIDE=64,
        ACTIVE_Y_BYTES=72*ACTIVE_Y_STRIDE, ACTIVE_UV_BYTES=40*ACTIVE_UV_STRIDE,
        ACTIVE_TILE_PAGES=(ACTIVE_Y_BYTES+2*ACTIVE_UV_BYTES)/PAGE,
@@ -31,7 +31,7 @@ typedef struct __attribute__((aligned(16))) {
 typedef struct __attribute__((aligned(16))) {
     Vp9Frame frame;
     Vp9Picture refs[8];
-    uint32_t status, columns, rows, tile_cols;
+    uint32_t status, columns, rows, tile_cols, wait_unit;
     uint32_t tc_lo[VP9_MAX_TILE_COLS], tc_hi[VP9_MAX_TILE_COLS];
 } Picture;
 

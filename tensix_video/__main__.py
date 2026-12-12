@@ -21,8 +21,9 @@ from .y4m import frames, read_header
 _ANNEX_B_PREFIX = re.compile(rb"\x00{2,}\x01")
 _H264_HIGH_PROFILES = frozenset({44, 83, 86, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244})
 _H264_GRID_MAX_MBS = 8160
-_VP9_STREAMED_MAX_WIDTH = 4096
+_VP9_STREAMED_MAX_WIDTH = 20400
 _VP9_STREAMED_MAX_HEIGHT = 2304
+_VP9_STREAMED_MAX_SBS = 2304
 
 
 class _BitReader:
@@ -129,18 +130,37 @@ def _vp9_keyframe_dimensions(unit: bytes) -> tuple[int, int] | None:
         return None
 
 
-def _vp9_stream_dimensions(data: bytes, units: list[bytes]) -> tuple[tuple[int, int] | None, bool]:
-    """Return ((max_w, max_h), has_size_change) from VP9 keyframes or IVF header."""
-    seen: list[tuple[int, int]] = []
+def _vp9_explicit_dimensions(unit: bytes) -> tuple[int, int] | None:
+    # Profile 0 inter frame, with show_frame and error_resilient_mode in the low bits.
+    if not unit or unit[0] & 0xFC != 0x84:
+        return _vp9_keyframe_dimensions(unit)
+    br = _BitReader(unit)
+    try:
+        header = br.read_bits(8)
+        intra_only = not (header & 2) and br.read_bits(1)
+        if not (header & 1):
+            br.read_bits(2)  # reset_frame_context
+        if intra_only:
+            if br.read_bits(24) != 0x498342:
+                return None
+            br.read_bits(8)  # refresh_frame_flags
+        else:
+            br.read_bits(8 + 3 * 4)  # refresh flags, three reference indices and sign biases
+            if any(br.read_bits(1) for _ in range(3)):
+                return None  # the referenced size was signaled in an earlier frame
+        return br.read_bits(16) + 1, br.read_bits(16) + 1
+    except ValueError:
+        return None
+
+
+def _vp9_stream_dimensions(data: bytes, units: list[bytes]) -> tuple[int, int] | None:
+    """Find the largest coded width and height, including explicit inter-frame sizes."""
+    width = height = 0
     for unit in units:
-        dims = _vp9_keyframe_dimensions(unit)
-        if dims is not None and dims not in seen:
-            seen.append(dims)
-    if seen:
-        max_w = max(w for w, _ in seen)
-        max_h = max(h for _, h in seen)
-        return (max_w, max_h), len(seen) > 1
-    return _ivf_dimensions(data), False
+        dims = _vp9_explicit_dimensions(unit)
+        if dims is not None:
+            width, height = max(width, dims[0]), max(height, dims[1])
+    return (width, height) if width else _ivf_dimensions(data)
 
 
 def _h264_sps_mbs(units: list[bytes]) -> tuple[int, int] | None:
@@ -315,7 +335,7 @@ def _emit_frame(i420: bytes, *, md5: bool, hashes, output) -> None:
 
 
 def _decode_vp9(parser, args, data: bytes, units: list[bytes], maximum: int, stack: ExitStack, hashes, output):
-    detected, has_size_change = _vp9_stream_dimensions(data, units)
+    detected = _vp9_stream_dimensions(data, units)
     if detected is not None:
         width, height = detected
         if args.max_width is not None and width > args.max_width:
@@ -326,30 +346,11 @@ def _decode_vp9(parser, args, data: bytes, units: list[bytes], maximum: int, sta
         width = args.max_width if args.max_width is not None else 352
         height = args.max_height if args.max_height is not None else 288
 
-    use_legacy = (
-        has_size_change
-        and width <= 352
-        and height <= 288
-        and maximum <= 32768
-    )
-    if use_legacy:
-        from . import VP9Decoder
-
-        decoder = stack.enter_context(
-            VP9Decoder(
-                max_width=args.max_width or width,
-                max_height=args.max_height or height,
-                max_input=maximum,
-            )
-        )
-        for frame in decoder.decode(units):
-            _emit_frame(frame.i420, md5=args.md5, hashes=hashes, output=output)
-        return
-
-    if width > _VP9_STREAMED_MAX_WIDTH or height > _VP9_STREAMED_MAX_HEIGHT:
+    sb_count = ((width + 63) // 64) * ((height + 63) // 64)
+    if width > _VP9_STREAMED_MAX_WIDTH or height > _VP9_STREAMED_MAX_HEIGHT or sb_count > _VP9_STREAMED_MAX_SBS:
         parser.error(
             f"VP9 dimensions {width}x{height} exceed decoder limit "
-            f"{_VP9_STREAMED_MAX_WIDTH}x{_VP9_STREAMED_MAX_HEIGHT}"
+            f"{_VP9_STREAMED_MAX_WIDTH}x{_VP9_STREAMED_MAX_HEIGHT} ({_VP9_STREAMED_MAX_SBS} superblocks)"
         )
     from . import VP9DecoderStreamed
 
@@ -401,19 +402,13 @@ def _decode_h264(parser, args, units: list[bytes], maximum: int, stack: ExitStac
 
 def _decode_hevc(parser, args, data: bytes, units: list[bytes], maximum: int, stack: ExitStack, hashes, output):
     from . import HEVCDecoder
-    from .hevc_decoder import stream_geometry
 
+    decoder = stack.enter_context(HEVCDecoder())
     try:
-        geometry = stream_geometry(data)
+        frames = decoder.decode_stream(data)
     except ValueError as exc:
         parser.error(str(exc))
-    decoder = stack.enter_context(
-        HEVCDecoder(geometry=geometry, max_au_bytes=max(maximum, 4096))
-    )
-    for unit in units:
-        for frame in decoder.decode(unit):
-            _emit_frame(frame.i420, md5=args.md5, hashes=hashes, output=output)
-    for frame in decoder.flush():
+    for frame in frames:
         _emit_frame(frame.i420, md5=args.md5, hashes=hashes, output=output)
 
 

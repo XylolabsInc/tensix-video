@@ -254,7 +254,8 @@ static Vp9Status uncompressed(Vp9 *s, const uint8_t *buf, uint32_t len, int scan
         f->filter = raw(&r, 1) ? VP9_SWITCHABLE : filters[raw(&r, 2)];
     }
 
-    if (!scan && (p->width > VP9_MAX_WIDTH || p->height > VP9_MAX_HEIGHT))
+    if (!scan && (p->width > VP9_MAX_WIDTH || p->height > VP9_MAX_HEIGHT ||
+                  ((p->width + 63) / 64) * ((p->height + 63) / 64) > VP9_MAX_SB_COUNT))
         return VP9_CAPACITY;
     f->mi_cols = (p->width + 7) >> 3;
     f->mi_rows = (p->height + 7) >> 3;
@@ -448,6 +449,8 @@ static Vp9Status tiles(Vp9 *s, const uint8_t *buf, uint32_t pos, uint32_t left)
     const Vp9Frame *f = &s->frame;
     unsigned cols = 1u << f->tile_cols_log2;
     unsigned rows = 1u << f->tile_rows_log2;
+    if (cols > VP9_MAX_TILE_COLS)
+        return VP9_CAPACITY;
     s->tile_count = cols * rows;
     for (unsigned i = 0; i < s->tile_count; ++i) {
         uint32_t size = left;
@@ -473,6 +476,8 @@ static Vp9Status tiles(Vp9 *s, const uint8_t *buf, uint32_t pos, uint32_t left)
         t->row_end = tile_edge(row + 1, f->mi_rows, f->tile_rows_log2);
         t->col_start = tile_edge(col, f->mi_cols, f->tile_cols_log2);
         t->col_end = tile_edge(col + 1, f->mi_cols, f->tile_cols_log2);
+        if (t->col_end - t->col_start > VP9_PAD_COLS)
+            return VP9_CAPACITY;
         left -= size;
         pos += size;
     }
@@ -667,10 +672,14 @@ Vp9Status vp9_parse_frame(Vp9 *s, const uint8_t *buf, uint32_t len,
     Vp9Status status = vp9_begin_frame(s, buf, len, emit, user);
     if (status != VP9_OK)
         return status;
-    for (unsigned i = 0; i < s->tile_count; ++i) {
-        status = vp9_decode_tile(s, i, emit, user);
-        if (status != VP9_OK)
-            break;
+    unsigned cols = 1u << s->frame.tile_cols_log2;
+    unsigned rows = cols ? s->tile_count / cols : 0;
+    for (unsigned c = 0; c < cols && status == VP9_OK; ++c) {
+        for (unsigned r = 0; r < rows; ++r) {
+            status = vp9_decode_tile(s, r * cols + c, emit, user);
+            if (status != VP9_OK)
+                break;
+        }
     }
     return vp9_end_frame(s);
 }

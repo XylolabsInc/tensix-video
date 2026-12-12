@@ -13,15 +13,16 @@
 #ifndef VP9_MAX_HEIGHT
 #define VP9_MAX_HEIGHT 2304
 #endif
-#if VP9_MAX_WIDTH < 1 || VP9_MAX_WIDTH > 8192 || VP9_MAX_HEIGHT < 1 || VP9_MAX_HEIGHT > 8192
+#if VP9_MAX_WIDTH < 1 || VP9_MAX_WIDTH > 65535 || VP9_MAX_HEIGHT < 1 || VP9_MAX_HEIGHT > 8192
 #error Unsupported parser capacity
 #endif
 
 #define VP9_MI_COLS ((VP9_MAX_WIDTH + 7) / 8)
 #define VP9_MI_ROWS ((VP9_MAX_HEIGHT + 7) / 8)
-#define VP9_PAD_COLS (((VP9_MAX_WIDTH + 63) / 64) * 8)
-#define VP9_MAX_TILE_COLS ((VP9_MAX_WIDTH + 255) / 256)
+#define VP9_PAD_COLS (64 * 8)
+#define VP9_MAX_TILE_COLS 16
 #define VP9_MAX_TILES (4 * VP9_MAX_TILE_COLS)
+#define VP9_MAX_SB_COUNT 2304
 #define VP9_MAX_SUBFRAMES 8
 
 typedef enum {
@@ -191,7 +192,7 @@ struct Vp9 {
     uint8_t above_nonzero[3][2 * VP9_PAD_COLS];
     Vp9Counts counts;
     Vp9Tile tiles[VP9_MAX_TILES];
-    uint32_t tile_count, header_bools, packet_padding_bytes, sb_row, sb_col;
+    uint32_t tile_count, header_bools, packet_padding_bytes, sb_row, sb_col, above_origin;
     const Vp9Input *input;
     const Vp9MotionIO *motion_io;
     uint64_t header_padding_bits, header_nonzero_padding_bits, packet_nonzero_padding_bits;

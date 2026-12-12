@@ -122,6 +122,72 @@ def stream_geometry(stream: bytes) -> Geometry:
     return geometries.pop()
 
 
+def _split_nals(data: bytes) -> list[bytes]:
+    return [n for n in re.split(rb"\x00\x00(?:\x00)?\x01", data) if len(n) >= 2]
+
+
+def _should_flush_between(seg_units: list[bytes], next_unit: bytes) -> bool:
+    """Apply H.265 C.5.2.2 across CVS transitions (do not flush prior DPB before CRA after EOS)."""
+    next_nt, next_no_out = -1, 0
+    for nal in _split_nals(next_unit):
+        nt = (nal[0] >> 1) & 0x3F
+        if nt < 32:
+            next_nt = nt
+            next_no_out = (nal[2] >> 6) & 1 if nt >= 16 and len(nal) > 2 else 0
+            break
+    saw_eos = any(((nal[0] >> 1) & 0x3F) in (36, 37) for nal in _split_nals(seg_units[-1]))
+    next_no_rasl = (16 <= next_nt <= 20) or (next_nt == 21 and saw_eos)
+    return not (next_no_rasl and (next_no_out or next_nt == 21))
+
+
+def _split_cvs_segments(units: list[bytes]) -> list[tuple[Geometry, list[bytes]]]:
+    """Group Annex B access units into coded video sequences with uniform SPS geometry."""
+    segments: list[tuple[Geometry, list[bytes]]] = []
+    cur_geom: Geometry | None = None
+    cur_units: list[bytes] = []
+    cur_vps: bytes | None = None
+    cur_sps: bytes | None = None
+    cur_pps: bytes | None = None
+    for unit in units:
+        nals = [n for n in re.split(rb"\x00\x00(?:\x00)?\x01", unit) if len(n) >= 2]
+        unit_geom: Geometry | None = None
+        has_vps = has_sps = has_pps = False
+        for nal in nals:
+            nt = (nal[0] >> 1) & 63
+            if nt == 32:
+                cur_vps = b"\x00\x00\x00\x01" + nal
+                has_vps = True
+            elif nt == 33:
+                cur_sps = b"\x00\x00\x00\x01" + nal
+                has_sps = True
+                unit_geom = read_sps(nal)
+            elif nt == 34:
+                cur_pps = b"\x00\x00\x00\x01" + nal
+                has_pps = True
+        if unit_geom is not None and cur_geom is not None and unit_geom != cur_geom:
+            if cur_units:
+                segments.append((cur_geom, cur_units))
+            cur_units = []
+            cur_geom = unit_geom
+            prefix = b""
+            if not has_vps and cur_vps is not None:
+                prefix += cur_vps
+            if not has_sps and cur_sps is not None:
+                prefix += cur_sps
+            if not has_pps and cur_pps is not None:
+                prefix += cur_pps
+            cur_units.append(prefix + unit)
+        else:
+            if unit_geom is not None and cur_geom is None:
+                cur_geom = unit_geom
+            cur_units.append(unit)
+    if cur_units:
+        if cur_geom is None:
+            raise ValueError("HEVC stream contains no SPS NAL unit")
+        segments.append((cur_geom, cur_units))
+    return segments
+
+
 def split_access_units(stream: bytes) -> list[bytes]:
     """Split an Annex B HEVC elementary stream into access units."""
     matches = list(re.finditer(rb"\x00\x00(?:\x00)?\x01", stream))
@@ -462,15 +528,21 @@ class HEVCDecoder:
         return self.decode(b"")
 
     def decode_stream(self, stream: bytes) -> list[DecodedFrame]:
-        """Decode a complete Annex B HEVC elementary stream and flush the DPB."""
+        """Decode a complete Annex B HEVC elementary stream (single or multi-CVS) and flush the DPB."""
         units = split_access_units(stream)
         if not units:
             return []
-        self._configure(stream_geometry(stream), max(len(u) for u in units))
+        segments = _split_cvs_segments(units)
         frames: list[DecodedFrame] = []
-        for unit in units:
-            frames.extend(self.decode(unit))
-        frames.extend(self.flush())
+        for si, (geom, seg_units) in enumerate(segments):
+            self._configure(geom, max(len(u) for u in seg_units))
+            for unit in seg_units:
+                frames.extend(self.decode(unit))
+            do_flush = True
+            if si + 1 < len(segments):
+                do_flush = _should_flush_between(seg_units, segments[si + 1][1][0])
+            if do_flush:
+                frames.extend(self.flush())
         return frames
 
     def close(self) -> None:

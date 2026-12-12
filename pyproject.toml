@@ -31,13 +31,14 @@ packages = [
     "kernels.hevc_grid",
     "kernels.hevcenc",
     "kernels.av1_grid",
+    "kernels.av1_dram",
     "kernels.av1enc",
     "parsers.vp9",
     "parsers.h264",
 ]
 
 [tool.setuptools.package-data]
-kernels = ["codec_state.h", "common/*.cpp", "common/*.hpp"]
+kernels = ["codec_state.h", "common/*.cpp", "common/*.h", "common/*.hpp"]
 "kernels.vp9" = ["*.cpp", "*.hpp", "*.inc"]
 "kernels.vp9_streamed" = ["*.bin", "*.c", "*.cpp", "*.h", "vp9/*.c", "vp9/*.h"]
 "kernels.vp9enc" = ["*.cpp", "*.h", "*.hpp"]
@@ -51,6 +52,7 @@ kernels = ["codec_state.h", "common/*.cpp", "common/*.hpp"]
 "kernels.hevc_grid" = ["*.c", "*.cpp", "*.h", "parser/*.c", "parser/*.h", "parser/*.inc"]
 "kernels.hevcenc" = ["*.cpp", "*.hpp", "*.inc"]
 "kernels.av1_grid" = ["*.bin", "*.cpp", "*.h", "src/*.c", "src/*.h"]
+"kernels.av1_dram" = ["*.cpp", "*.h", "src/*.c", "src/*.h"]
 "kernels.av1enc" = ["*.cpp", "*.h", "*.hpp"]
 
 [tool.pytest.ini_options]

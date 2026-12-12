@@ -15,20 +15,20 @@
 
 </div>
 
-Video decoders and encoders running on Tenstorrent Tensix cores via TT-Metalium and TT-NN. All bitstream parsing, prediction, transforms, quantization, and loop filters run on-device; the host handles container I/O and buffer transfers only.
+Video decoders and encoders running on Tenstorrent Tensix cores via TT-Metalium and TT-NN. All bitstream parsing, prediction, transforms, quantization, and loop filters run on-device; the host handles container I/O and buffer transfers only. Per-file provenance is listed in [ORIGINS.md](ORIGINS.md).
 
 ## Status
 
 | Codec | Dir | Repo status | Works on hardware |
 | --- | --- | --- | --- |
-| VP9 | Dec | Included (Profile 0, streamed up to 4096x2304) | Yes |
+| VP9 | Dec | Included (Profile 0, streamed up to 4096x2304 and 20400x120) | Yes |
 | H.264 | Dec | Included (Baseline/Main/High 8-bit 4:2:0, up to 1080p) | Yes |
 | HEVC | Dec | Included (Main 8-bit 4:2:0) | Yes |
-| AV1 | Dec | Included (Main 8-bit 4:2:0) | Not yet |
-| H.264 | Enc | Included (Baseline CAVLC and Main CABAC, qpel, rate control) | Not yet |
-| VP9 | Enc | Included (Profile 0, rate control) | Not yet |
-| HEVC | Enc | Included (Main 8-bit, rate control) | Not yet |
-| AV1 | Enc | Included (Main 8-bit, rate control) | Not yet |
+| AV1 | Dec | Included (Main 8-bit 4:2:0, L1 and DRAM-backed) | Yes |
+| H.264 | Enc | Included (Baseline CAVLC and Main CABAC, qpel, rate control) | Yes |
+| VP9 | Enc | Included (Profile 0, rate control) | Yes |
+| HEVC | Enc | Included (Main 8-bit, rate control) | Yes |
+| AV1 | Enc | Included (Main 8-bit, rate control) | Yes |
 
 FFmpeg 9.1 integration is included via `libtensixvideo` and the `third_party/ffmpeg` submodule (`XylolabsInc/ffmpeg`).
 
@@ -68,7 +68,7 @@ python -m tensix_video encode input.y4m --codec hevc --qp 26 --gop 32 --out out.
 python -m tensix_video encode input.y4m --codec av1  --qp 96 --gop 32 --out out.ivf
 ```
 
-Python entry points: `VP9Decoder`, `VP9DecoderStreamed`, `H264Decoder`, `H264MultiCoreDecoder`, `HEVCDecoder`, `AV1Decoder`, `H264Encoder`, `H264MainEncoder`, `VP9Encoder`, `HEVCEncoder`, and `AV1Encoder` from `tensix_video`. Parser details live in [parsers/README.md](parsers/README.md).
+Python entry points: `VP9Decoder`, `VP9DecoderStreamed`, `H264Decoder`, `H264MultiCoreDecoder`, `HEVCDecoder`, `AV1Decoder`, `AV1DramDecoder`, `H264Encoder`, `H264MainEncoder`, `VP9Encoder`, `HEVCEncoder`, and `AV1Encoder` from `tensix_video`. Parser details live in [parsers/README.md](parsers/README.md).
 
 ## FFmpeg 9.1 (`libtensixvideo`)
 

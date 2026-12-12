@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Xylolabs
 
-static int reference_physical(FrameWork* w, unsigned selector);
-static void fetch_ref_pages(FrameWork* w, const uint32_t* need, unsigned count, const uint8_t** ptrs);
+static int reference_physical(FrameWork* w, unsigned slot);
+static bool fetch_ref_pages(FrameWork* w, const uint32_t* need, unsigned count, const uint8_t** ptrs);
 static inline int bounded(int n, int lo, int hi) { return n < lo ? lo : n > hi ? hi : n; }
 
 static int split_mean(int sum) {
@@ -34,20 +34,24 @@ static void copy_span(uint8_t* dest, const uint8_t* source, unsigned count) {
     while (count--) *dest++ = *source++;
 }
 
-// SB-tiled DRAM reference window backed by the 16-page L1 ref_win cache.
-// One predict_chunk (<=31x31 pixels) spans at most 2 SBs x 3 page-rows = 6 pages.
+// A 24x12 chunk covers at most 54x30 reference samples at 2x scale.
+// Luma spans up to two SB columns by three page rows, chroma up to three by two.
+constexpr unsigned SCALED_COLS = 24, SCALED_ROWS = 12;
+static_assert(REF_CHUNK_PAGES <= REF_WIN_PAGES);
+
 struct Window {
-    const uint8_t* tile_ptrs[6];
+    const uint8_t* tile_ptrs[REF_CHUNK_PAGES];
     unsigned plane, side, row_shift, cols, lo, hi;
     unsigned sx0, sx_cnt, py0, x_in0;
-    int x, y, width, height;
+    int y, width, height;
     bool fast;
 
-    __attribute__((noinline)) void init(FrameWork* w, unsigned phys, unsigned pl, unsigned n,
-                                        unsigned nrows, int left, int top, int pw, int ph) {
+    __attribute__((noinline)) bool init(FrameWork* w, unsigned phys, unsigned pl, unsigned n,
+                                        unsigned nrows, int left, int top, int pw, int ph,
+                                        unsigned sb_cols) {
         plane = pl; side = pl ? 32u : 64u; row_shift = pl ? 5u : 4u;
         cols = n; lo = bounded(-left, 0, int(n)); hi = bounded(pw - left, 0, int(n));
-        x = left; y = top; width = pw; height = ph;
+        y = top; width = pw; height = ph;
         unsigned shift_s = pl ? 5u : 6u;
         int x_lo = bounded(left, 0, pw - 1);
         int x_hi = bounded(left + int(n) - 1, 0, pw - 1);
@@ -58,9 +62,12 @@ struct Window {
         sx_cnt = sx1 - sx0 + 1;
         py0 = unsigned(y_lo) >> row_shift;
         unsigned py1 = unsigned(y_hi) >> row_shift;
-        unsigned sb_cols = w->active->columns;
+        if (sx_cnt * (py1 - py0 + 1) > REF_CHUNK_PAGES) {
+            w->status = VP9_CAPACITY;
+            return false;
+        }
         uint32_t base = phys * w->frame_pages;
-        uint32_t need[6];
+        uint32_t need[REF_CHUNK_PAGES];
         unsigned cnt = 0;
         for (unsigned py = py0; py <= py1; ++py) {
             unsigned sy = pl ? py : (py >> 2);
@@ -68,9 +75,10 @@ struct Window {
             for (unsigned sx = sx0; sx <= sx1; ++sx)
                 need[cnt++] = base + SB_TILE_PAGES * (sy * sb_cols + sx) + sub_p;
         }
-        fetch_ref_pages(w, need, cnt, tile_ptrs);
+        if (!fetch_ref_pages(w, need, cnt, tile_ptrs)) return false;
         x_in0 = unsigned(bounded(left + int(lo), 0, pw - 1)) & (side - 1u);
         fast = (!lo && hi == cols && sx_cnt == 1 && top >= 0 && top + int(nrows) <= ph);
+        return true;
     }
 
     inline const uint8_t* fast_line(unsigned row) const {
@@ -87,21 +95,18 @@ struct Window {
         unsigned row_off = in_y * side;
         unsigned base_idx = (py - py0) * sx_cnt;
         const uint8_t* p0 = tile_ptrs[base_idx] + row_off;
-        unsigned x_in0 = unsigned(bounded(x + int(lo), 0, width - 1)) & (side - 1u);
         if (!lo && hi == cols && sx_cnt == 1)
             return p0 + x_in0;
         if (lo) {
             uint8_t left_val = p0[0];
             for (unsigned i = 0; i < lo; ++i) border[i] = left_val;
         }
-        if (hi > lo) {
-            unsigned span = hi - lo;
-            unsigned first = smaller(span, side - x_in0);
-            copy_span(border + lo, p0 + x_in0, first);
-            if (first < span) {
-                const uint8_t* p1 = tile_ptrs[base_idx + 1] + row_off;
-                copy_span(border + lo + first, p1, span - first);
-            }
+        unsigned in_x = x_in0;
+        for (unsigned pos = lo, i = base_idx; pos < hi; ++i) {
+            unsigned take = smaller(hi - pos, side - in_x);
+            copy_span(border + pos, tile_ptrs[i] + row_off + in_x, take);
+            pos += take;
+            in_x = 0;
         }
         if (hi < cols) {
             const uint8_t* pr = tile_ptrs[base_idx + sx_cnt - 1] + row_off;
@@ -181,7 +186,8 @@ static __attribute__((noinline)) void predict_chunk(FrameWork* w, unsigned phys,
                           unsigned rows, unsigned px, unsigned py, unsigned filter, bool average) {
     Window window;
     if (!px && !py && !average) {
-        window.init(w, phys, plane, cols, rows, src_x, src_y, width, height);
+        if (!window.init(w, phys, plane, cols, rows, src_x, src_y, width, height,
+                         w->active->columns)) return;
         if (window.fast) {
             for (unsigned y = 0; y < rows; ++y)
                 copy_span(dst + y * stride, window.fast_line(y), cols);
@@ -192,8 +198,8 @@ static __attribute__((noinline)) void predict_chunk(FrameWork* w, unsigned phys,
         }
         return;
     }
-    window.init(w, phys, plane, cols+(px ? 7 : 0), rows+(py ? 7 : 0),
-                src_x-(px ? 3 : 0), src_y-(py ? 3 : 0), width, height);
+    if (!window.init(w, phys, plane, cols+(px ? 7 : 0), rows+(py ? 7 : 0),
+                     src_x-(px ? 3 : 0), src_y-(py ? 3 : 0), width, height, w->active->columns)) return;
     bool vertical = py || !px;
     if (px && py) {
         command(fir_command(cols, px, filter, false));
@@ -233,13 +239,145 @@ static __attribute__((noinline)) void predict_chunk(FrameWork* w, unsigned phys,
     cb_pop_front(25, 1);
 }
 
+static __attribute__((noinline)) bool wait_fir_cb(unsigned cb, bool front, bool drain = false) {
+    const uint32_t unit = picture_wait_unit;
+    const uint32_t start = wall_units();
+    for (;;) {
+        invalidate_l1_cache();
+        bool ready = front ? cb_pages_available_at_front(cb, 1) : cb_pages_reservable_at_back(cb, 1);
+        if (ready) return true;
+        uint32_t now = wall_units();
+        if (now - start >= unit || (!drain && now - picture_start >= 4 * unit)) {
+            timeout_site = MOTION_FIR;
+            return false;
+        }
+    }
+}
+
+static bool reserve_scaled_fir(bool average) {
+    return wait_fir_cb(0, false) && (!average || wait_fir_cb(1, false)) && wait_fir_cb(4, false);
+}
+
+// Each output vector occupies the first of eight input slots, leaving room for its taps.
+struct FirBatch {
+    unsigned offset[3];
+    unsigned phases = 0;
+    FirBatch(int q4, unsigned step, int origin, unsigned count) {
+        for (unsigned k = 0; k < count; ++k, q4 += int(step)) {
+            offset[k] = unsigned((q4 >> 4) - origin);
+            phases |= unsigned(q4 & 15) << (4 * k);
+        }
+    }
+    unsigned phase(unsigned k) const { return (phases >> (4 * k)) & 15; }
+};
+
+static __attribute__((noinline)) const int32_t* scaled_fir(
+    FrameWork* w, const FirBatch& batch, unsigned count, unsigned filter, bool average) {
+    // Publish the input pages before making the command visible to compute.
+    commit_cb(0);
+    if (average) commit_cb(1);
+    command(0x4000 | (batch.phases << 16) | (unsigned(average) << 11) | (filter << 9) | count);
+    unsigned start = tick();
+    bool ready = wait_fir_cb(25, true);
+    w->rt.fir += tick() - start;
+    return ready ? consume(25) : nullptr;
+}
+
+static __attribute__((noinline)) void predict_scaled_chunk(
+    FrameWork* w, unsigned phys, unsigned plane, unsigned ref_sb_cols, int ref_w, int ref_h,
+    uint8_t* dst, unsigned stride, int x_q4, int y_q4, unsigned dx, unsigned dy,
+    unsigned cols, unsigned rows, unsigned filter, bool average) {
+    const bool copy_x = !((x_q4 | dx) & 15), copy_y = !((y_q4 | dy) & 15);
+    const int x = x_q4 >> 4, y = y_q4 >> 4;
+    const unsigned ref_cols = ((x_q4 + int((cols - 1) * dx)) >> 4) - x + (copy_x ? 1 : 8);
+    const unsigned ref_rows = ((y_q4 + int((rows - 1) * dy)) >> 4) - y + (copy_y ? 1 : 8);
+    Window window;
+    if (!window.init(w, phys, plane, ref_cols, ref_rows, x - (copy_x ? 0 : 3),
+                     y - (copy_y ? 0 : 3), ref_w, ref_h, ref_sb_cols)) return;
+
+    uint8_t border[2 * (SCALED_COLS - 1) + 8];
+    uint8_t horizontal[2 * (SCALED_ROWS - 1) + 8][SCALED_COLS];
+    if (copy_x) {
+        for (unsigned r = 0; r < ref_rows; ++r) {
+            const auto* line = window.line(r, border);
+            for (unsigned c = 0; c < cols; ++c) horizontal[r][c] = line[c * (dx >> 4)];
+        }
+    } else {
+        for (unsigned c = 0; c < cols; c += 3) {
+            const unsigned n = smaller(3, cols - c);
+            const FirBatch batch(x_q4 + int(c * dx), dx, x, n);
+            if (!reserve_scaled_fir(false)) return;
+            auto* input = produce(0);
+            for (unsigned r = 0; r < ref_rows; ++r) {
+                const auto* line = window.line(r, border);
+                for (unsigned k = 0; k < n; ++k) {
+                    const auto* taps = line + batch.offset[k];
+                    unsigned vector = 8 * k;
+                    if (batch.phase(k)) {
+                        for (unsigned t = 0; t < 8; ++t) input[word(vector + t, r)] = taps[t];
+                    } else {
+                        input[word(vector, r)] = taps[3];
+                    }
+                }
+            }
+            const auto* output = scaled_fir(w, batch, n, filter, false);
+            if (!output) return;
+            for (unsigned r = 0; r < ref_rows; ++r)
+                for (unsigned k = 0; k < n; ++k) horizontal[r][c + k] = output[word(8 * k, r)];
+            cb_pop_front(25, 1);
+        }
+    }
+    if (copy_y) {
+        for (unsigned r = 0; r < rows; ++r) {
+            const auto* src = horizontal[r * (dy >> 4)];
+            auto* out = dst + r * stride;
+            if (average) {
+                for (unsigned c = 0; c < cols; ++c) out[c] = (out[c] + src[c] + 1) >> 1;
+            } else {
+                copy_span(out, src, cols);
+            }
+        }
+        return;
+    }
+    for (unsigned r = 0; r < rows; r += 3) {
+        const unsigned n = smaller(3, rows - r);
+        const FirBatch batch(y_q4 + int(r * dy), dy, y, n);
+        if (!reserve_scaled_fir(average)) return;
+        auto* input = produce(0);
+        auto* first_ref = average ? produce(1) : nullptr;
+        for (unsigned k = 0; k < n; ++k) {
+            unsigned vector = 8 * k, off = batch.offset[k];
+            if (batch.phase(k)) {
+                for (unsigned t = 0; t < 8; ++t) input_row(input, vector + t, horizontal[off + t], cols, true);
+            } else {
+                input_row(input, vector, horizontal[off + 3], cols, true);
+            }
+            if (average) input_row(first_ref, vector, dst + (r + k) * stride, cols, true);
+        }
+        const auto* output = scaled_fir(w, batch, n, filter, average);
+        if (!output) return;
+        for (unsigned k = 0; k < n; ++k) output_row(dst + (r + k) * stride, 8 * k, output, cols, true);
+        cb_pop_front(25, 1);
+    }
+}
+
+static int scaled_start(unsigned pos, unsigned sub, int mv, int scale) {
+    const unsigned base = (pos * scale) >> 14;
+    // VP9 §8.5.2.3 uses the luma position for the fractional part on every plane.
+    const unsigned phase = (((pos << sub) * scale) >> 10) & 15;
+    return int(16 * base + phase) + ((mv * scale) >> 14);
+}
+
 extern "C" __attribute__((used, externally_visible)) void inter_predict(FrameWork* w, const Vp9Block* b) {
-    if (w->status) return;
+    if (w->status || timeout_site) return;
     const auto& frame = w->active->frame;
     bool split = b->width < 8 || b->height < 8;
     for (unsigned r = 0; r < (b->ref[1] ? 2u : 1u); ++r) {
-        int phys = reference_physical(w, b->ref[r]-1);
+        unsigned slot = frame.ref_slot[b->ref[r] - 1];
+        int phys = reference_physical(w, slot);
         if (phys < 0) return;
+        const auto& ref = w->active->refs[slot];
+        bool scaled = ref.width != frame.picture.width || ref.height != frame.picture.height;
         unsigned plane=w->plane;
         Planes p(w, plane);
         unsigned sub = plane != 0;
@@ -249,6 +387,8 @@ extern "C" __attribute__((used, externally_visible)) void inter_predict(FrameWor
         unsigned block_h = larger(8, b->height) >> sub;
         unsigned step_x = split && !sub ? 4 : block_w;
         unsigned step_y = split && !sub ? 4 : block_h;
+        int scale_x = scaled ? (ref.width << 14) / frame.picture.width : (1 << 14);
+        int scale_y = scaled ? (ref.height << 14) / frame.picture.height : (1 << 14);
         for (unsigned by = 0; by < block_h; by += step_y)
             for (unsigned bx = 0; bx < block_w; bx += step_x) {
                 unsigned x0 = (b->mi_col * 8 >> sub) + bx;
@@ -265,12 +405,30 @@ extern "C" __attribute__((used, externally_visible)) void inter_predict(FrameWor
                 }
                 int mx = motion_q4(mv.col, x0, step_x, width, sub);
                 int my = motion_q4(mv.row, y0, step_y, height, sub);
+                if (scaled) {
+                    unsigned dx = scale_x >> 10, dy = scale_y >> 10;
+                    int x = scaled_start(x0, sub, mx, scale_x);
+                    int y = scaled_start(y0, sub, my, scale_y);
+                    unsigned ref_sb_cols = (ref.width + 63) >> 6;
+                    int ref_w = (ref.width + sub) >> sub, ref_h = (ref.height + sub) >> sub;
+                    for (unsigned cy = 0; cy < step_y; cy += SCALED_ROWS)
+                        for (unsigned cx = 0; cx < step_x; cx += SCALED_COLS) {
+                            predict_scaled_chunk(w, phys, plane, ref_sb_cols, ref_w, ref_h,
+                                                 p.at(x0 + cx, y0 + cy), p.stride,
+                                                 x + int(cx * dx), y + int(cy * dy), dx, dy,
+                                                 smaller(SCALED_COLS, step_x - cx),
+                                                 smaller(SCALED_ROWS, step_y - cy), b->filter, r != 0);
+                            if (w->status || timeout_site) return;
+                        }
+                    continue;
+                }
                 for (unsigned cy = 0; cy < step_y; cy += 24)
                     for (unsigned cx = 0; cx < step_x; cx += 24) {
                         unsigned x = x0+cx, y = y0+cy;
                         predict_chunk(w, unsigned(phys), plane, p.at(x, y), p.stride, width, height,
                                       int(x)+(mx>>4), int(y)+(my>>4), smaller(24, step_x-cx),
                                       smaller(24, step_y-cy), mx&15, my&15, b->filter, r!=0);
+                        if (w->status || timeout_site) return;
                     }
             }
     }

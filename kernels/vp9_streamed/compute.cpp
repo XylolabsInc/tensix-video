@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Xylolabs
 
+#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
+#pragma GCC optimize ("Os")
+#endif
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
 #include "risc_common.h"
 #ifdef TRISC_MATH
 #include "llk_math_eltwise_unary_sfpu_params.h"
-static inline void issue(const volatile uint32_t* image, uint32_t entry, uint32_t repeat = 1) {
-    const volatile uint32_t* code = image + image[entry];
-    uint32_t count = image[entry + 1] * repeat;
+static __attribute__((noinline, noclone)) void issue(const volatile uint32_t* image, uint32_t entry,
+                                                     uint32_t repeat = 1, uint32_t vector = 0) {
+    const uint32_t length = image[entry + 1];
+    const volatile uint32_t* code = image + image[entry] + vector * length;
+    uint32_t count = length * repeat;
     // The FIFO consumes these words in program order. Amortize the TRISC
     // address update and loop branch across eight consecutive issue slots.
     while (count >= 8) {
@@ -40,8 +45,8 @@ void kernel_main() {
         const uint32_t command = read_tile_value(4, 0, 0);
         cb_pop_front(4, 1);
         if (command == 0xffffffff) break;
-        if (command & 0x3000) {
-            const bool mc = command & 0x2000;
+        if (command & 0x7000) {
+            const bool mc = command & 0x6000;
             const bool average = mc && (command & 0x800);
             cb_wait_front(0, 1);
             if (average) cb_wait_front(1, 1);
@@ -53,8 +58,18 @@ void kernel_main() {
             _llk_math_eltwise_sfpu_start_(0);
             if (mc) {
                 constexpr uint32_t dir = get_compile_time_arg_val(3);
-                issue(image, dir + 2*((command >> 5) & 63), command & 31);
-                if (average) issue(image, dir + 128, command & 31);
+                if (command & 0x4000) {
+                    const uint32_t filter = (command >> 9) & 3;
+                    uint32_t phases = command >> 16;
+                    for (uint32_t k = 0; k < (command & 3); ++k, phases >>= 4) {
+                        const uint32_t vector = 8 * k;
+                        issue(image, dir + 2 * (16 * filter + (phases & 15)), 1, vector);
+                        if (average) issue(image, dir + 128, 1, vector);
+                    }
+                } else {
+                    issue(image, dir + 2*((command >> 5) & 63), command & 31);
+                    if (average) issue(image, dir + 128, command & 31);
+                }
             } else {
                 constexpr uint32_t dir = get_compile_time_arg_val(2);
                 issue(image, dir + 2*(command & 3));

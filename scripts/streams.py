@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-# SHA-256 over the published libvpx coded file and MD5 file, in that order.
+# SHA-256 over the published libvpx coded file and MD5 file (or None), in that order.
 VP9 = {
     "vp90-2-02-size-08x08": (
         "c21ae0a7f0eae0fce0879133e1d6bcd8be58bb4a06eb324571dd50d3f158115e",
@@ -366,6 +366,83 @@ VP9 = {
     "vp90-2-22-svc_1280x720_3": (
         "41f2ac2086be31e4cf39bad75612ebfd5a3d5445b4328f064ec4f2996d286666",
         "adade013ec6d91e80e1f296dc65e27f8966c384ee052939b43baffcfc6a0a30c",
+    ),
+    # No libvpx MD5 files; fetch_streams.py derives the display lists with FFmpeg.
+    "vp90-2-bbb_1280x720_tile_1x4_1310kbps": (
+        "7c80e1493d02683ff82fdad50b7b68cfc9bda1f65ac4396ecdbc7269af81c932",
+        None,
+    ),
+    "vp90-2-bbb_1920x1080_tile_1x1_2581kbps": (
+        "6dd56438dd70cd7be8142179127ffba815b0251f86dafa8d4f7c7293fbe17345",
+        None,
+    ),
+    "vp90-2-bbb_1920x1080_tile_1x4_2586kbps": (
+        "9813afefb52964b481f994281f7f45dbcb5f1e63601e4118fbbb0b0e28814251",
+        None,
+    ),
+    "vp90-2-bbb_1920x1080_tile_1x4_fpm_2304kbps": (
+        "235820fcbb536bddd0a130cd1b134941c2002d425c81e3b2a5856926db76d4ad",
+        None,
+    ),
+    "vp90-2-bbb_426x240_tile_1x1_180kbps": (
+        "b558cba7377021e0a5017a6aa09f6ae97d9d8b9b72c0b4ce31da0aa53ab6b6c5",
+        None,
+    ),
+    "vp90-2-bbb_640x360_tile_1x2_337kbps": (
+        "bc1adc69337830e5b6e0cb4beb1d0a15bc08b7dc4d90017914c1f62f8e0bbbc8",
+        None,
+    ),
+    "vp90-2-bbb_854x480_tile_1x2_651kbps": (
+        "a5258b8f44f22c30db92b11813d8800f0bfe6bc827c727b784bc73ebfcfa199d",
+        None,
+    ),
+    "vp90-2-sintel_1280x546_tile_1x4_1257kbps": (
+        "0cafe365fa568e79a109b21192ffa2507f04d716e93f73cc2996600d6725a68e",
+        None,
+    ),
+    "vp90-2-sintel_1920x818_tile_1x4_fpm_2279kbps": (
+        "d59beaaa57965f5ed2ce3f1df05e5b134e3002aba3cb774b70f981240126da98",
+        None,
+    ),
+    "vp90-2-sintel_426x182_tile_1x1_171kbps": (
+        "a3784f2f29f01e0517d7e2978c55e2aa4c76ae27bff97b111e8f9349472f2108",
+        None,
+    ),
+    "vp90-2-sintel_640x272_tile_1x2_318kbps": (
+        "7334be5aeb8f1217b6b3d03b536d3cd7b278dce8c13cf0eb25d013f5e6f7f44c",
+        None,
+    ),
+    "vp90-2-sintel_854x364_tile_1x2_621kbps": (
+        "908dea89077c913f5e46a14fe067cdf9621d7b124be4b2a1c3f95c5764042c03",
+        None,
+    ),
+    "vp90-2-tos_1280x534_tile_1x4_1306kbps": (
+        "29858cbad090517f1892e2f2b1a7eb3042d7805674bb4debda515a1fa9dfaaf9",
+        None,
+    ),
+    "vp90-2-tos_1280x534_tile_1x4_fpm_952kbps": (
+        "a9580a6f706c0993b94218f60d2c1b9918832c615db6c10d2babfd39548ce7f1",
+        None,
+    ),
+    "vp90-2-tos_1920x800_tile_1x4_fpm_2335kbps": (
+        "1c5980559b89da6c4777acf406509191b91eb1e96c1bfea199bfd41a1e13c98d",
+        None,
+    ),
+    "vp90-2-tos_426x178_tile_1x1_181kbps": (
+        "2ef82e763cc8dd9750836e0d9e72d8e51f4c5a2395c7f9ccaf4c1107086dc9b8",
+        None,
+    ),
+    "vp90-2-tos_640x266_tile_1x2_336kbps": (
+        "ada05e8f2f37601f38775c5e8972b7593d8243ff9976f0ae3009ac586c1c6941",
+        None,
+    ),
+    "vp90-2-tos_854x356_tile_1x2_656kbps": (
+        "e94c84d41ffa499cef4e33f1f726a8051f7a85da3f3718fed1dc2f8e7cabdc30",
+        None,
+    ),
+    "vp90-2-tos_854x356_tile_1x2_fpm_546kbps": (
+        "7e34011e8bf00c191718ed9c8e8122ce14ad2ceef11e9b81e3cfbb8d731d542f",
+        None,
     ),
 }
 
@@ -1929,8 +2006,29 @@ STAGES = {
         "vp90-2-21-resize_inter_640x480_7_1-2",
         "vp90-2-21-resize_inter_640x480_7_3-4",
     ],
-    # Excludes vp90-2-13-largescaling (20400x120 exceeds the 4096x2304 decoder ceiling; see vp9-resize).
+    "vp9-films": [
+        "vp90-2-bbb_1280x720_tile_1x4_1310kbps",
+        "vp90-2-bbb_1920x1080_tile_1x1_2581kbps",
+        "vp90-2-bbb_1920x1080_tile_1x4_2586kbps",
+        "vp90-2-bbb_1920x1080_tile_1x4_fpm_2304kbps",
+        "vp90-2-bbb_426x240_tile_1x1_180kbps",
+        "vp90-2-bbb_640x360_tile_1x2_337kbps",
+        "vp90-2-bbb_854x480_tile_1x2_651kbps",
+        "vp90-2-sintel_1280x546_tile_1x4_1257kbps",
+        "vp90-2-sintel_1920x818_tile_1x4_fpm_2279kbps",
+        "vp90-2-sintel_426x182_tile_1x1_171kbps",
+        "vp90-2-sintel_640x272_tile_1x2_318kbps",
+        "vp90-2-sintel_854x364_tile_1x2_621kbps",
+        "vp90-2-tos_1280x534_tile_1x4_1306kbps",
+        "vp90-2-tos_1280x534_tile_1x4_fpm_952kbps",
+        "vp90-2-tos_1920x800_tile_1x4_fpm_2335kbps",
+        "vp90-2-tos_426x178_tile_1x1_181kbps",
+        "vp90-2-tos_640x266_tile_1x2_336kbps",
+        "vp90-2-tos_854x356_tile_1x2_656kbps",
+        "vp90-2-tos_854x356_tile_1x2_fpm_546kbps",
+    ],
     "vp9-all": [
+        "vp90-2-13-largescaling",
         "vp90-2-02-size-08x08",
         "vp90-2-02-size-08x10",
         "vp90-2-02-size-10x08",
@@ -2935,4 +3033,23 @@ FRAME_LIST_SHA256 = {
     "vp90-2-21-resize_inter_640x480_7_3-4": "458f9d7b2610adb0058378731c6a6c82bd2e4daee80dabfd059dcd85a5482ed9",
     "vp90-2-22-svc_1280x720_1": "a60f2afd2a8a5ab78e2aba07498d0bb236e3d5c7c05be5762c3e39a8e386ebfc",
     "vp90-2-22-svc_1280x720_3": "404111c6032d947a0d40f50074efe4c9e72fb1db5fa85e02e68414a634a064f2",
+    "vp90-2-bbb_1280x720_tile_1x4_1310kbps": "9c8651ab6e6afc54b8a55cded2a03e6924535136c2e4d2b8ebdd6d78a571464a",
+    "vp90-2-bbb_1920x1080_tile_1x1_2581kbps": "0a0d87f07e868b3d6e501ef39896d952ec54c2092b73f9b8d4dfe48c1a91a8e7",
+    "vp90-2-bbb_1920x1080_tile_1x4_2586kbps": "f397e3e6c97aa754693c92bae3d57b4646a1d26e51f679967b275ad11bfa0dd8",
+    "vp90-2-bbb_1920x1080_tile_1x4_fpm_2304kbps": "e4a7d4578335ec703d797e98d95fe9548802467a7c83c2c21c92b7d7e39d6238",
+    "vp90-2-bbb_426x240_tile_1x1_180kbps": "29d517be18a31bb158f8a3afae51a449e3a10f019fd7c9c1a4dcbdf6fbb08f94",
+    "vp90-2-bbb_640x360_tile_1x2_337kbps": "a770dfc2685abe0d2dc2e60a1c2f0a76dbc1c3ef20f93c02be39629be14b6ee5",
+    "vp90-2-bbb_854x480_tile_1x2_651kbps": "87cf49d73a35ba8919185a97b9cb7ac290d8cffafaf52452518ced4dc3883c49",
+    "vp90-2-sintel_1280x546_tile_1x4_1257kbps": "7687b21d2e6e83d48b9de0cfca159e899929662cba7ba817380ec1641082373c",
+    "vp90-2-sintel_1920x818_tile_1x4_fpm_2279kbps": "58ec1bb62b1cb6df0918d254cb27e7270e678396b951a4b001b64580f2778c96",
+    "vp90-2-sintel_426x182_tile_1x1_171kbps": "02df9a07d98aca9db15b6a168c353095e9dbe861f8c88b5d9718f4abe03506b8",
+    "vp90-2-sintel_640x272_tile_1x2_318kbps": "f23d6b3989966917f62fafe10cb06e4c6a65f2d3376b8556a0943b2c6699833f",
+    "vp90-2-sintel_854x364_tile_1x2_621kbps": "9c787a3817a5d03add0b818ebd209a5c1d843439a6e6da2ca4337fb9bbb7c62d",
+    "vp90-2-tos_1280x534_tile_1x4_1306kbps": "8e68a88e55d43c78f4ed8820233317ac8e435123d066d63f349f44f8c41e7038",
+    "vp90-2-tos_1280x534_tile_1x4_fpm_952kbps": "a655b54621a3ca2cd7efb95edc4f5414c60d4a30e2d4d0b74de8bdd224c93012",
+    "vp90-2-tos_1920x800_tile_1x4_fpm_2335kbps": "0b9abf07ff6cf1dc9e4ff626da179cc5c6def876a11d26a86a0241f07e5cd41d",
+    "vp90-2-tos_426x178_tile_1x1_181kbps": "d7e18b7b8eefcee77272e0620291742b6c3287f9231a4d91035876ee2eb172c6",
+    "vp90-2-tos_640x266_tile_1x2_336kbps": "6f981f6f77acb1dc1aac72fb4f2704623dd19619dd68dbc6a46f250dd34452dd",
+    "vp90-2-tos_854x356_tile_1x2_656kbps": "3ca1102665a79af43bd29ccfb53f2063cd38dae2f8efeffa0cbaeb124e5cc1ad",
+    "vp90-2-tos_854x356_tile_1x2_fpm_546kbps": "aa5f8a21cc3eb15ee0dce283876712f89b598d94d35aaaa37cc31e635832d7d5",
 }

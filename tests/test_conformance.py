@@ -129,22 +129,13 @@ def _decode_h264(stream, coded, device, width, height, expected, *, stage, first
 
 
 def _decode_hevc(coded, device, expected, *, max_frames=None):
-    units = split_access_units(coded)
-    geom = stream_geometry(coded)
-    max_au = max(map(len, units))
     if max_frames is not None:
         expected = expected[:max_frames]
 
     def _iter():
         shown = 0
-        with HEVCDecoder(device=device, geometry=geom, max_au_bytes=max_au) as decoder:
-            for unit in units:
-                for frame in decoder.decode(unit):
-                    yield frame
-                    shown += 1
-                    if max_frames is not None and shown >= max_frames:
-                        return
-            for frame in decoder.flush():
+        with HEVCDecoder(device=device) as decoder:
+            for frame in decoder.decode_stream(coded):
                 yield frame
                 shown += 1
                 if max_frames is not None and shown >= max_frames:

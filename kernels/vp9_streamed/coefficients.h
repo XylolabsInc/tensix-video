@@ -63,9 +63,6 @@ static __attribute__((noinline)) int32_t bool_refill_fast(Vp9Bool *b, uint32_t *
     (out_bit) = _bit; \
 } while (0)
 
-#pragma GCC push_options
-#pragma GCC optimize("O2")
-
 static __attribute__((noinline)) unsigned tokens_nonzero(
     TileWork *w, unsigned tx, unsigned type, const uint8_t *model,
     uint32_t (*counts)[2], unsigned ctx)
@@ -168,10 +165,9 @@ static __attribute__((noinline)) unsigned tokens(TileWork *w, const Vp9Block *b,
     uint32_t (*counts)[2] = w->counts ? w->counts->branch +
         ((uintptr_t)model - (uintptr_t)&w->s->probs) : 0;
     unsigned off = 3u * ctx;
-    unsigned more = vp9_bool_step(&w->bits, model[off]);
+    unsigned more = vp9_read_bool(&w->bits, model[off]);
     if (counts) ++counts[off][more];
     if (!more) return 0;
     return tokens_nonzero(w, tx, type, model, counts, ctx);
 }
-#pragma GCC pop_options
 #undef FAST_BOOL

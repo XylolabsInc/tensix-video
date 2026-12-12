@@ -189,7 +189,10 @@ def fetch(name, dest):
     if name in VP9:
         sha, md5_sha = VP9[name]
         coded = download(WEBM + name + ext, sha)
-        frames = upstream_md5(download(WEBM + name + ext + ".md5", md5_sha))
+        if md5_sha is None:
+            frames = ffmpeg_framemd5(coded, ext, 0, 0)
+        else:
+            frames = upstream_md5(download(WEBM + name + ext + ".md5", md5_sha))
     elif name in AV1:
         sha, md5_sha = AV1[name]
         coded = download(AOM + name + ext, sha)

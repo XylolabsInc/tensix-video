@@ -2,6 +2,8 @@
 // Copyright 2026 Xylolabs
 
 /* Turn current parse-values events into one NoC packet per superblock. */
+/* The parser shares the kernel config buffer with reconstruction. */
+#pragma GCC optimize ("Os")
 #include "frame.h"
 #include "vp9/internal.h"
 
@@ -16,14 +18,8 @@ void attach_tables(FrameWork *w) { rom=&w->rom; }
 #define dc_step (rom->dc)
 #define ac_step (rom->ac)
 
-#pragma GCC push_options
-#pragma GCC optimize ("O2")
 #include "vp9/bool.c"
-#pragma GCC pop_options
-#pragma GCC push_options
-#pragma GCC optimize ("Os")
 #include "vp9/vp9.c"
-#pragma GCC pop_options
 static uint16_t cap_dc[2], cap_ac[2];
 
 static inline void record_transform_direct(FrameWork *w, const Vp9Block *b, unsigned plane,
@@ -52,13 +48,8 @@ static inline void record_transform_direct(FrameWork *w, const Vp9Block *b, unsi
     if (eob) r->samples += eob == 1 ? 1u : (16u << (2 * tx));
 }
 
-#pragma GCC push_options
-#pragma GCC optimize ("Os")
 #include "vp9/tile.c"
-#pragma GCC pop_options
 
-#pragma GCC push_options
-#pragma GCC optimize("Os")
 static unsigned clip_u(int n, unsigned max) { return n < 0 ? 0 : (unsigned)n > max ? max : (unsigned)n; }
 
 static void close_block(Entropy *e)
@@ -127,5 +118,3 @@ void record_tile(FrameWork *w, unsigned index)
     close_block(e);
     if (e->parser.tiles[index].status==VP9_OK && e->sb_y!=UINT32_MAX) send_record(w);
 }
-
-#pragma GCC pop_options

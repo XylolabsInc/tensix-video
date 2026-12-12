@@ -33,10 +33,10 @@ enum GridSite {
     TILE_LAUNCH=1, TILE_COLUMN, REC_CREDIT, REC_READY,
     FENCE_REACHED, FENCE_RELEASE, WAVE_LEFT, WAVE_ABOVE, ABOVE_FLUSH, PICTURE_READY,
     INPUT_HEADER, INPUT_TILE, INPUT_DRAIN, MOTION_READ,
-    NOC_READ_DRAIN, NOC_WRITE_DRAIN
+    NOC_READ_DRAIN, NOC_WRITE_DRAIN, MOTION_FIR
 };
 enum : uint32_t { GRID_TIMEOUT_STATUS=0x47544f55u };
-static uint32_t picture_start, timeout_site;
+static uint32_t picture_start, picture_wait_unit, timeout_site;
 
 static inline uint32_t wall_units() {
     const auto* high = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_H);
@@ -46,6 +46,7 @@ static inline uint32_t wall_units() {
 }
 static inline void start_deadline() {
     picture_start = wall_units();
+    picture_wait_unit = get_arg_val<uint32_t>(19);
     timeout_site = 0;
 }
 static __attribute__((noinline)) bool wait_word(uint32_t* flag, uint32_t expected,
@@ -54,8 +55,8 @@ static __attribute__((noinline)) bool wait_word(uint32_t* flag, uint32_t expecte
     const auto* word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag);
     invalidate_l1_cache();
     if (*word == expected) return true;
-    const uint32_t unit = get_arg_val<uint32_t>(19);
-    const uint32_t budget = (site >= REC_READY && site <= PICTURE_READY) ? 2 * unit : unit;
+    const uint32_t unit = picture_wait_unit;
+    const uint32_t budget = (site == FENCE_REACHED || site == FENCE_RELEASE) ? 4 * unit : (site >= REC_READY && site <= PICTURE_READY) ? 2 * unit : unit;
     const uint32_t begin = tick(), start = wall_units();
     uint32_t spin = 0;
     for (;;) {
@@ -81,7 +82,7 @@ static __attribute__((noinline)) bool wait_reads(uint32_t& waits, GridSite site)
         invalidate_l1_cache();
         return true;
     }
-    const uint32_t unit = get_arg_val<uint32_t>(19);
+    const uint32_t unit = picture_wait_unit;
     const uint32_t begin = tick(), start = wall_units();
     uint32_t spin = 0;
     for (;;) {
@@ -107,7 +108,7 @@ static __attribute__((noinline)) bool wait_writes(uint32_t& waits, GridSite site
         asm volatile("" ::: "memory");
         return true;
     }
-    const uint32_t unit = get_arg_val<uint32_t>(19);
+    const uint32_t unit = picture_wait_unit;
     const uint32_t begin = tick(), start = wall_units();
     uint32_t spin = 0;
     for (;;) {
@@ -127,7 +128,7 @@ static __attribute__((noinline)) bool wait_writes(uint32_t& waits, GridSite site
     }
 }
 static __attribute__((noinline)) void drain_reads_preserving_timeout() {
-    const uint32_t unit = get_arg_val<uint32_t>(19);
+    const uint32_t unit = picture_wait_unit;
     const uint32_t start = wall_units();
     for (;;) {
         if (ncrisc_noc_reads_flushed(noc_index)) {

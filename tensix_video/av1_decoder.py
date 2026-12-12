@@ -295,11 +295,11 @@ class AV1Decoder:
         *,
         max_workers: int | None = None,
         rom_path: Path | str | None = None,
+        dram_backed: bool | None = None,
     ):
         self.device = device
         self.max_width = max_width
         self.max_height = max_height
-        self.sources = _build_sources()
         self.rom_bytes = (KERNELS / "av1-rom.bin" if rom_path is None else Path(rom_path)).read_bytes()
         self.rom_pages = _pages(len(self.rom_bytes))
         self.l1_limit_bytes = int(ttnn.get_max_worker_l1_unreserved_size()) - L1_MARGIN_BYTES
@@ -310,6 +310,23 @@ class AV1Decoder:
         self.shown_index = 0
         self.tensors = []
         self._closed = False
+        self._dram = None
+
+        use_dram = dram_backed is True
+        if dram_backed is None:
+            if self.ref_slots < 8:
+                use_dram = True
+            else:
+                try:
+                    self._check_static_l1(input_pages=1)
+                except RuntimeError:
+                    use_dram = True
+        if use_dram:
+            from tensix_video.av1_dram_decoder import AV1DramDecoder
+            self._dram = AV1DramDecoder(device, max_width, max_height, rom_path=rom_path)
+            return
+
+        self.sources = _build_sources()
 
         grid = device.compute_with_storage_grid_size()
         self.grid_x, self.grid_y = int(grid.x), int(grid.y)
@@ -382,6 +399,10 @@ class AV1Decoder:
         if self._closed:
             return
         self._closed = True
+        if self._dram is not None:
+            self._dram.close()
+            self._dram = None
+            return
         for tensor in reversed(self.tensors):
             if tensor is not None:
                 ttnn.deallocate(tensor)
@@ -482,6 +503,8 @@ class AV1Decoder:
         return ttnn.ProgramDescriptor(kernels=[r_k, c_k], semaphores=[_control_semaphore(cores)], cbs=cbs)
 
     def decode_unit(self, framed_unit: bytes, identity: int = 0) -> AV1DecodedFrame:
+        if self._dram is not None:
+            return self._dram.decode_unit(framed_unit, identity=identity)
         input_pages = _pages(len(framed_unit))
         self._check_static_l1(input_pages)
         idx = self.frame_index
@@ -595,4 +618,6 @@ class AV1Decoder:
             ttnn.deallocate(recon_dev)
 
     def decode_packet(self, raw_packet: bytes, identity: int = 0) -> list[AV1DecodedFrame]:
+        if self._dram is not None:
+            return self._dram.decode_packet(raw_packet, identity=identity)
         return [self.decode_unit(frame_unit_bytes(u), identity=identity) for u in split_obu_frames(raw_packet)]

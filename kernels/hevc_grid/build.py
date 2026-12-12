@@ -25,15 +25,22 @@ HEADERS = (
 
 
 def sfpi_prefix() -> str:
+    import importlib.util
+
     compiler = shutil.which("riscv-tt-elf-gcc")
     if compiler:
         return compiler.removesuffix("-gcc")
+    roots: list[Path] = []
     for var in ("TT_METAL_RUNTIME_ROOT", "TT_METAL_HOME"):
         root = os.environ.get(var)
-        if not root:
-            continue
-        for tree in ("runtime/sfpi", "tt_metal/sfpi"):
-            prefix = Path(root) / tree / "compiler/bin/riscv-tt-elf"
+        if root:
+            roots.append(Path(root))
+    spec = importlib.util.find_spec("ttnn")
+    if spec and spec.origin:
+        roots.append(Path(spec.origin).resolve().parent)
+    for root in roots:
+        for tree in ("runtime/sfpi", "tt_metal/sfpi", "sfpi"):
+            prefix = root / tree / "compiler/bin/riscv-tt-elf"
             if os.access(f"{prefix}-gcc", os.X_OK) and os.access(f"{prefix}-nm", os.X_OK):
                 return str(prefix)
     raise RuntimeError("Cannot locate riscv-tt-elf-gcc and riscv-tt-elf-nm")
@@ -67,7 +74,8 @@ def build_sources() -> tuple[str, str, str, dict[str, int]]:
         sizes = {name: int(size) for _, size, _, name in (line.split() for line in raw.splitlines())}
 
     api = (HERE / "parser" / "hevc.h").read_text()
-    headers = [f'extern "C" {{\n{api}\n}}']
+    wait_clock = (HERE.parent / "common" / "wait_clock.h").read_text()
+    headers = [f'extern "C" {{\n{api}\n}}', wait_clock]
     headers += [
         (HERE / f"{name}.h")
         .read_text()

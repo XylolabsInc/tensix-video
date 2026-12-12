@@ -25,23 +25,23 @@ static void notify(unsigned rank, Signal id) {
 
 static bool wait_signal(Signal id, unsigned value, uint64_t ticks) {
     const auto* counter = semaphore(id);
-    const uint64_t start = get_timestamp();
+    codec::WaitClock clock;
     do {
         invalidate_l1_cache();
         if (*counter >= value) return true;
-    } while (get_timestamp() - start < ticks);
+    } while (!clock.expired(ticks));
     return false;
 }
 
 static int wait_or_abort(Signal id, unsigned value, uint64_t ticks) {
     const auto* counter = semaphore(id);
     const auto* done = semaphore(ParseDone);
-    const uint64_t start = get_timestamp();
+    codec::WaitClock clock;
     do {
         invalidate_l1_cache();
         if (*counter >= value) return 1;
         if (*done >= 2) return -1;
-    } while (get_timestamp() - start < ticks);
+    } while (!clock.expired(ticks));
     return 0;
 }
 

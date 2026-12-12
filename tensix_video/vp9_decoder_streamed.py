@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
 
-"""Multi-core streamed VP9 Profile 0 decoder on public ttnn (up to 4096x2304)."""
+"""Multi-core streamed VP9 Profile 0 decoder on public ttnn (up to 20400x2304, 2304 superblocks)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -19,7 +19,7 @@ import ttnn
 KERNELS = Path(__file__).resolve().parents[1] / "kernels" / "vp9_streamed"
 CODEC_STATE_H = Path(__file__).resolve().parents[1] / "kernels" / "codec_state.h"
 
-MAX_WIDTH, MAX_HEIGHT = 4096, 2304
+MAX_WIDTH, MAX_HEIGHT = 20400, 2304
 PAGE, STACK = 1024, 8192
 INPUT_RING_PAGES, INPUT_STAGE_PAGES = 8, 1
 REC_RING_SLOTS = 16
@@ -39,6 +39,10 @@ class VP9GridTimeout(RuntimeError):
 
 def _ceil_pages(size: int, page: int = PAGE) -> int:
     return (size + page - 1) // page
+
+
+def _i420_bytes(width: int, height: int) -> int:
+    return width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)
 
 
 def _sfpi_prefix() -> str:
@@ -75,7 +79,7 @@ def _build_reader_writer() -> tuple[str, str, int, int]:
             [
                 sfpi + "-gcc", *arch, "-std=c99", "-O2", "-ffreestanding",
                 "-fno-tree-loop-distribute-patterns", "-ffunction-sections", "-fdata-sections",
-                "-mcmodel=medany", "-msmall-data-limit=0", "-fno-jump-tables",
+                "-mcmodel=medany", "-msmall-data-limit=0", "-fno-jump-tables", "-msave-restore",
                 "-S", str(KERNELS / "parser.c"), "-o", str(assembly),
             ],
             check=True,
@@ -167,8 +171,9 @@ class VP9DecoderStreamed:
         self.sb_count = cols * rows
         self.frame_pages = self.sb_count * 6
         self.input_pages = max(1, _ceil_pages(largest_frame))
-        sim_ticks = max(1 << 24, 1024 * largest_frame, 128 * self.sb_count * 1024)
-        self.wait_unit = sim_ticks // 256
+        sim_ticks = max(1 << 31, 1024 * largest_frame, 128 * self.sb_count * 1024)
+        # The grid compares elapsed uint32 wall units against four times this base.
+        self.wait_unit = min(sim_ticks // 256, 0xFFFFFFFF // 4)
 
         grid = device.compute_with_storage_grid_size()
         self.nx, self.ny = int(grid.x), int(grid.y)
@@ -183,14 +188,15 @@ class VP9DecoderStreamed:
         while cols >= 8 * max_tile_cols and max_tile_cols < 16:
             max_tile_cols *= 2
         self.parsers = min(self.workers, max_tile_cols)
-        self.row_slots = max(cols, 8)
-        intra_pages = _ceil_pages(2 * cols * 128)
+        tile_sb_cap = min(cols, 64)
+        self.row_slots = max(min(cols, 64), 2 * _ceil_pages(cols, 16), 8)
+        intra_pages = _ceil_pages(2 * tile_sb_cap * 128)
         self.state_pages = _ceil_pages(work_bytes + REC_RING_SLOTS * record_bytes)
         self.arena_pages = FIXED_ARENA_PAGES + intra_pages + self.row_slots * 3
         self.cores = self._ranges(self.workers)
         self.entropy_ranks = self.parsers
         self.entropy_cores = self._ranges(self.entropy_ranks)
-        self.i420_bytes = width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)
+        self.i420_bytes = _i420_bytes(width, height)
         self.output_pages = _ceil_pages(self.i420_bytes)
 
         code, *dirs = program_image(False)
@@ -336,31 +342,51 @@ class VP9DecoderStreamed:
         pages = _read_words(self.profile)
         readers, writers = pages[: self.workers], pages[self.workers :]
         failures = []
+        reader_errors = []
         writer_errors = []
         completed = []
-        for is_writer, rows, epoch_word, site_word in ((False, readers, -3, -2), (True, writers, 2, 3)):
+        for role, errors, rows, epoch_word, site_word in (
+            ("reader", reader_errors, readers, -3, -2), ("writer", writer_errors, writers, 2, 3)
+        ):
             count = 0
             for rank, row in enumerate(rows):
                 if int(row[1]) == rank and int(row[epoch_word]) == self.epoch:
                     count += 1
                     if int(row[0]) == GRID_TIMEOUT_STATUS:
-                        failures.append((rank, int(row[site_word])))
-                    elif is_writer and int(row[0]):
-                        writer_errors.append((rank, int(row[0])))
+                        failures.append((role, rank, int(row[site_word])))
+                    elif int(row[0]):
+                        errors.append((rank, int(row[0])))
             completed.append(count)
         if failures:
-            raise VP9GridTimeout(f"VP9 streamed decoder timeout: {failures}")
+            raise VP9GridTimeout(f"VP9 frame {self.epoch} timeout (role, rank, site): {failures}")
         if completed != [self.workers, self.entropy_ranks]:
-            raise RuntimeError(f"Missing VP9 grid completion record: {completed}")
+            raise RuntimeError(f"Missing VP9 grid completion record for frame {self.epoch}: {completed}")
         if writer_errors:
-            raise RuntimeError(f"VP9 parser error: {writer_errors[0]}")
+            raise RuntimeError(f"VP9 parser error on frame {self.epoch} (rank, status): {writer_errors[0]}")
+        if reader_errors:
+            raise RuntimeError(f"VP9 reconstruction error on frame {self.epoch} (rank, status): {reader_errors[0]}")
 
-        shown = bool(int(readers[0][-1]))
+        # Profile 0 signals show_existing_frame and show_frame in the first byte.
+        shown = bool(frame[0] & 0x0A)
+        for rank, row in enumerate(readers):
+            if int(row[-1]) != int(shown):
+                raise RuntimeError(
+                    f"VP9 frame {self.epoch} display mismatch on reader {rank}: "
+                    f"header={int(shown)}, completion={int(row[-1])}"
+                )
         frame_type = int(readers[0][27])
-        i420 = _read_words(self.out).tobytes()[: self.i420_bytes] if shown else b""
+        width, height = map(int, readers[0][28:30])
+        if not (0 < width <= self.width and 0 < height <= self.height):
+            raise ValueError(f"VP9 picture {width}x{height} exceeds allocated {self.width}x{self.height}")
+        i420 = b""
+        if shown:
+            size = _i420_bytes(width, height)
+            i420 = _read_words(self.out).tobytes()[:size]
+            if len(i420) != size:
+                raise RuntimeError(f"VP9 frame {self.epoch} returned {len(i420)} of {size} output bytes")
         return VP9DecodedFrame(
-            width=self.width,
-            height=self.height,
+            width=width,
+            height=height,
             i420=i420,
             shown=shown,
             frame_type=frame_type,

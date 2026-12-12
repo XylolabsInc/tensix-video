@@ -41,16 +41,16 @@ static void copy_active_to_sb6(uint8_t* dst6, FrameWork* w) {
 
 static __attribute__((noinline)) void load_intra_edges(FrameWork* w, unsigned y, unsigned x, unsigned x_lo, unsigned x_hi) {
     if (y) {
-        const uint8_t* base=w->intra_above+((y-1)&1)*w->max_sb_cols*INTRA_ROW_BYTES;
+        const uint8_t* base=w->intra_above+((y-1)&1)*smaller(w->max_sb_cols,64u)*INTRA_ROW_BYTES;
         for (unsigned plane=0; plane<3; ++plane) {
             Planes p(w,plane);
             unsigned side=plane ? 32 : 64;
             unsigned off=plane ? 64+(plane-1)*32 : 0;
             uint8_t* top_row=p.recon-p.stride;
-            const uint8_t* cur=base+x*INTRA_ROW_BYTES+off;
+            const uint8_t* cur=base+(x-x_lo)*INTRA_ROW_BYTES+off;
             copy_span(top_row,cur,side);
-            if (x>x_lo) top_row[-1]=base[(x-1)*INTRA_ROW_BYTES+off+side-1];
-            if (x+1<x_hi) copy_span(top_row+side,base+(x+1)*INTRA_ROW_BYTES+off,4);
+            if (x>x_lo) top_row[-1]=base[(x-x_lo-1)*INTRA_ROW_BYTES+off+side-1];
+            if (x+1<x_hi) copy_span(top_row+side,base+(x-x_lo+1)*INTRA_ROW_BYTES+off,4);
         }
     }
     if (x>x_lo) {
@@ -63,7 +63,7 @@ static __attribute__((noinline)) void load_intra_edges(FrameWork* w, unsigned y,
     }
 }
 
-static __attribute__((noinline)) void save_intra_edges(FrameWork* w, unsigned y, unsigned x, unsigned rows,
+static __attribute__((noinline)) void save_intra_edges(FrameWork* w, unsigned y, unsigned x, unsigned x_lo, unsigned rows,
                              unsigned my_col, unsigned tile_cols) {
     uint8_t bottom[INTRA_ROW_BYTES] __attribute__((aligned(16)));
     for (unsigned plane=0; plane<3; ++plane) {
@@ -76,7 +76,7 @@ static __attribute__((noinline)) void save_intra_edges(FrameWork* w, unsigned y,
     }
     if (y+1<rows) {
         unsigned dst_rank=sb_owner(y+1,my_col,tile_cols,w->workers);
-        uint8_t* dst=w->intra_above+(y&1)*w->max_sb_cols*INTRA_ROW_BYTES+x*INTRA_ROW_BYTES;
+        uint8_t* dst=w->intra_above+((y&1)*smaller(w->max_sb_cols,64u)+x-x_lo)*INTRA_ROW_BYTES;
         if (dst_rank==w->rank) copy_span(dst,bottom,INTRA_ROW_BYTES);
         else { put(dst_rank,bottom,dst,INTRA_ROW_BYTES); sent(w->rt.waits); }
     }
@@ -197,6 +197,7 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
     if (!wait_word(&w->ready,epoch,w->rt.waits,PICTURE_READY)) return;
     w->profile_buf[23]=tick();
     auto& meta=*w->active;
+    picture_wait_unit=meta.wait_unit;
     const auto& f=meta.frame;
     w->status=static_cast<Vp9Status>(meta.status);
     if (epoch==1) for (auto& s:w->slots) s=255;
@@ -207,7 +208,7 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
     if (!w->status && !f.existing) {
         unsigned keep=0;
         for (unsigned i=0; i<8; ++i)
-            if (w->slots[i]<9) keep|=1u<<w->slots[i];
+            if (w->slots[i]<REF_PHYSICAL_SLOTS) keep|=1u<<w->slots[i];
         w->cur_physical=__builtin_ctz(~keep);
 
         unsigned my_col=0, base_c=0, g_c=1;
@@ -253,11 +254,12 @@ extern "C" __attribute__((used,noinline)) void reconstruct_picture(FrameWork* w)
                     w->plane=p;
                     unsigned start=tick(), waits=w->rt.waits;
                     for (unsigned i=0; i<w->job->motions; ++i) inter_predict(w,&w->job->motion[i]);
+                    if (timeout_site) return;
                     w->rt.inter+=tick()-start-(w->rt.waits-waits);
                     reconstruct_sb(w,true);
                     reconstruct_sb(w,false);
                 }
-                save_intra_edges(w,y,x,rows,my_col,tile_cols);
+                save_intra_edges(w,y,x,x_lo,rows,my_col,tile_cols);
 
                 // Copy 384 B FilterCell and return Record ring credit immediately.
                 for (unsigned r=0; r<8; ++r)
@@ -377,7 +379,7 @@ void kernel_main() {
     auto* w=reinterpret_cast<FrameWork*>(get_arg_val<uint32_t>(4));
     unsigned max_sb_cols=get_arg_val<uint32_t>(17);
     unsigned row_slots=get_arg_val<uint32_t>(11);
-    unsigned intra_pages=pages(2*max_sb_cols*INTRA_ROW_BYTES);
+    unsigned intra_pages=pages(2*smaller(max_sb_cols,64u)*INTRA_ROW_BYTES);
     unsigned fixed_pages=STACK_BYTES/PAGE+REF_WIN_PAGES+ACTIVE_TILE_PAGES+
                          SB_TILE_PAGES+2*SB_TILE_PAGES+2;
     unsigned arena_pages=fixed_pages+intra_pages+row_slots*ROW_SB_PAGES;
@@ -401,7 +403,10 @@ void kernel_main() {
     w->row_slots=row_slots;
     w->max_sb_cols=max_sb_cols;
     recon_stack(w,top);
-    command(0xffffffff);
+    if (timeout_site!=MOTION_FIR || wait_fir_cb(4, false, true)) command(0xffffffff);
+    uint32_t end_waits=0;
+    if (!wait_reads(end_waits, NOC_READ_DRAIN)) drain_reads_preserving_timeout();
+    wait_writes(end_waits, NOC_WRITE_DRAIN);
     unsigned rank=w->rank;
     const auto& e=w->et;
     const auto& r=w->rt;
@@ -423,12 +428,12 @@ void kernel_main() {
         result[21]=1u<<w->active->frame.tile_cols_log2; result[22]=1u<<w->active->frame.tile_rows_log2;
         const auto& frame=w->active->frame;
         result[27]=frame.existing ? 3 : frame.key ? 0 : frame.intra ? 2 : 1;
+        result[28]=frame.picture.width;
+        result[29]=frame.picture.height;
         result[words-1]=w->status==VP9_OK && frame.show;
     } else {
         result[words-1]=0;
     }
-    uint32_t end_waits=0;
-    wait_writes(end_waits, NOC_WRITE_DRAIN);
     const auto profile=TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(5)>(),
                                       get_arg_val<uint32_t>(5),PAGE);
     asm volatile("fence" ::: "memory");

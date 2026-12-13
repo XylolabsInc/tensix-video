@@ -9,9 +9,7 @@
 
 # tensix-video
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![ttnn](https://img.shields.io/badge/ttnn-0.81.1-5B2C83)](https://github.com/tenstorrent/tt-metal/releases/tag/v0.81.1)
-[![ttsim](https://img.shields.io/badge/ttsim-1.12.1-5B2C83)](https://github.com/tenstorrent/ttsim)
+[License](LICENSE) · [ttnn 0.81.1](https://github.com/tenstorrent/tt-metal/releases/tag/v0.81.1) · [ttsim 1.12.1](https://github.com/tenstorrent/ttsim)
 
 </div>
 

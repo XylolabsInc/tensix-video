@@ -1,17 +1,27 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">
+    <img src="assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+  </picture>
+</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">
-  <img src="assets/xylolabs-lockup.svg" alt="Xylolabs" height="40">
-</picture>
+<h1 align="center">tensix-video</h1>
 
-# tensix-video
+<p align="center"><b>Video codecs that run on Tensix cores instead of the host</b></p>
 
-[License](LICENSE) · [ttnn 0.81.1](https://github.com/tenstorrent/tt-metal/releases/tag/v0.81.1) · [ttsim 1.12.1](https://github.com/tenstorrent/ttsim)
-
-</div>
+<p align="center">
+  <img alt="Decoders: VP9, H.264, HEVC, AV1" src="https://img.shields.io/badge/decoders-VP9%2C%20H.264%2C%20HEVC%2C%20AV1-41B9B9">
+  <img alt="Encoders: H.264, VP9, HEVC, AV1" src="https://img.shields.io/badge/encoders-H.264%2C%20VP9%2C%20HEVC%2C%20AV1-41B9B9">
+  <img alt="FFmpeg 9.1: included" src="https://img.shields.io/badge/FFmpeg%209.1-included-41B9B9">
+  <br>
+  <img alt="Tenstorrent Tensix" src="https://img.shields.io/badge/Tenstorrent-Tensix-6C3BAA">
+  <img alt="Python 3.10 / 3.12" src="https://img.shields.io/badge/Python-3.10%20%2F%203.12-3776AB?logo=python&amp;logoColor=white">
+  <img alt="ttnn 0.81.1" src="https://img.shields.io/badge/ttnn-0.81.1-6C3BAA">
+  <img alt="ttsim 1.12.1" src="https://img.shields.io/badge/ttsim-1.12.1-6C3BAA">
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555555">
+</p>
 
 Video decoders and encoders running on Tenstorrent Tensix cores via TT-Metalium and TT-NN. All bitstream parsing, prediction, transforms, quantization, and loop filters run on-device; the host handles container I/O and buffer transfers only. Per-file provenance is listed in [ORIGINS.md](ORIGINS.md).
 

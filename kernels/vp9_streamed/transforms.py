@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Build fixed SFPU instruction sequences from VP9 v0.7, §§8.7.1–8.7.2.
 

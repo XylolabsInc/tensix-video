@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Blackhole SFPU microprograms for H.265 §§8.4.4 and 8.6."""
 

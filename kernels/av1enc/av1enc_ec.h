@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 #ifndef A3_CDF
 #define A3_CDF 1

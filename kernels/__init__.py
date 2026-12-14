@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Device reconstruction and encoding kernels and instruction builders."""

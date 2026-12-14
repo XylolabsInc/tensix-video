@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 #if defined(ARCH_WORMHOLE) && defined(TRISC_UNPACK) && defined(VIDEO_WH_SIM_UNPACK)
 #include "ckernel.h"

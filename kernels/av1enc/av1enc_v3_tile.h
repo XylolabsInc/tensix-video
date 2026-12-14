@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 /* Freestanding header for AV1 Main 8-bit multi-core Tensix encoder.
  * Supports 64/32 inter-skip + 16x16 (TX_8X8) + gated 8x8 (TX_8X8 Y + TX_4X4 UV),

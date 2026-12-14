@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Build the freestanding RISC-V HEVC parser and prepare device kernel sources."""
 from __future__ import annotations

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 /* Binary prefix trees from H.264 Tables 9-5 and 9-7 through 9-10. */
 static const VlcNode coeff_token_0[] = {

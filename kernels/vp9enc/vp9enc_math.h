@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 /* Freestanding VP9 Profile 0 intra prediction, 4x4 DCT/ADST, quantization, and mode selection. */
 #ifndef VP9ENC_MATH_H

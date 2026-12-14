@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 #ifndef VP9_PARSE_INTERNAL_H
 #define VP9_PARSE_INTERNAL_H

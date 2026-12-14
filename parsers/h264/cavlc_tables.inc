@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 /* ITU-T H.264 (06/2026), Table 9-4(a). */
 static const uint8_t coded_pattern[48][2] = {

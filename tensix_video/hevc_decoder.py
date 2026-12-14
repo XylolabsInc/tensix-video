@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Multi-core HEVC Main 8-bit decoder (I/P/B, deblocking, SAO, up to 1920x1080) on Tensix."""
 from __future__ import annotations

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 /* H.264 Tables 9-43 through 9-45, progressive entries. */
 static const uint8_t sig8[63][2] = {

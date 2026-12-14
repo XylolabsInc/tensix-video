@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 /* Numerical tables from the AOMedia AV1 specification, extracted by spec_tables.py. */
 #ifndef AV1_TABLES_H

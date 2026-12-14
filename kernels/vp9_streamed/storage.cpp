@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 static void reset_ref_cache(FrameWork* w) {
     for (unsigned i = 0; i < REF_WIN_PAGES; ++i) w->ref_tag[i] = 0xffffffffu;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """End-to-end bit-exact pytest suite for staged VP9 and AV1 multi-core codecs on public ttnn."""
 from __future__ import annotations

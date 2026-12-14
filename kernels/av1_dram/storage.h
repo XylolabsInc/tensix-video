@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 // Shared by the four independent NCRISC dispatches. All tensors have 4 KiB pages.
 namespace store {

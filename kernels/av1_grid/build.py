@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Assemble freestanding C99 AV1 sources into the three Tensix kernel stages."""
 from pathlib import Path
 import re

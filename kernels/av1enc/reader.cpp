@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 /* AV1 Main 8-bit multi-core reader kernel (64/32 skip, 16x16/8x8, 5-mode intra, SFPU, parallel LF, CDEF). */
 #include <cstdint>

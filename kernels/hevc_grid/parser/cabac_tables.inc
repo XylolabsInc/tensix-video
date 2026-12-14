@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // Tables derived from FFmpeg libavcodec/hevc/cabac.c.
 // See COPYING.LGPLv2.1.
 

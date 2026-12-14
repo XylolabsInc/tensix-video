@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 /* Freestanding VP9 bool encoder, headers, and tile bitstream writer. */
 #ifndef VP9ENC_BOOL_H

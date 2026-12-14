@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Fixed 1-D inverse transforms, VP9 sections 8.7.1.2 through 8.7.1.10."""
 

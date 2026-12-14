@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Prepare lane code and access units for the native repository decoder."""
 
@@ -40,7 +40,7 @@ def lane_source(output):
     from kernels.h264.programs import operations
 
     start = """// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 template<class Get, class Put>
 void lane_program(unsigned op, Get in, Put out) {

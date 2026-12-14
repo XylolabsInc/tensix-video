@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Multi-core streamed VP9 Profile 0 decoder on public ttnn (up to 20400x2304, 2304 superblocks)."""
 from __future__ import annotations

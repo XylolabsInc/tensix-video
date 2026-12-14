@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<!-- Copyright 2026 Xylolabs -->
+<!-- Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 # libtensixvideo (v0.2.0)
 
 C11 host bridge (`libtensixvideo.so.0.2.0`) connecting FFmpeg 9.1 `libavcodec` and standalone C/C++ tools to Tensix Neo video decoders and encoders (`vp9`, `h264`, `hevc`, `av1`).

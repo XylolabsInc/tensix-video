@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Stream-independent Tensix SFPU programs for HEVC transforms (H.265 §8.6.4)."""
 from kernels.sfpu_schedule import check_directory

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 """Bit-exact end-to-end pytest verification of staged public tensix_video codecs."""
 from __future__ import annotations

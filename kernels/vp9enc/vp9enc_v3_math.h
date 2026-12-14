@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Xylolabs
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 /* VP9 v0.7 §§8.5, 8.7.1-8.7.2 exact 8x8 & 16x16 DCT/ADST + TM_PRED. */
 #ifndef VP9ENC_V3_MATH_H

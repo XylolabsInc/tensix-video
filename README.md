@@ -108,3 +108,7 @@ ffmpeg -i input.y4m -c:v libtensix_av1  -qp 96  out.mkv
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) (`third_party/ffmpeg` follows upstream FFmpeg LGPL/GPL licensing).
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by Tenstorrent Inc. Tenstorrent, Tensix, Blackhole, and Wormhole are trademarks or registered trademarks of Tenstorrent Inc.

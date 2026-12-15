@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  *
  * Comprehensive C11 unit test suite for libtensixvideo ABI v0.2.0:
  * metadata, capability queries, option validation, global headers, NV12/I420

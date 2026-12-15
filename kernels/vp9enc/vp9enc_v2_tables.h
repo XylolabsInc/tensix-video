@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Tables derived from libvpx vp9/common/vp9_entropymode.c and FFmpeg libavcodec/vp9data.c.
 // The libvpx notice is in NOTICE.
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 static bool fence_grid(FrameWork* w, unsigned phase, unsigned epoch) {
     notify_word(0,&w->reached[phase][w->rank],epoch);

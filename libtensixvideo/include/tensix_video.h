@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  *
  * Public C11 API for libtensixvideo: Tensix Neo NPU video decode/encode bridge
  * for FFmpeg libavcodec and standalone C/C++ applications.

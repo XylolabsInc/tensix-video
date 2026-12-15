@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 static Av1Status remember_tile(void*, const Av1Parser*, unsigned index, Input data,
                                size_t bytes, Av1FrameResult*) {

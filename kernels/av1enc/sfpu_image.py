@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 """Build 4-pass 1D 8-point AV1 DCT8 + quant + dequant + IDCT8 + recon SFPU images.
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 /* Freestanding VP9 Profile 0 shared structures, MV refs, MC/ME, LF edge, and tile writer.
  * Compatible with both C (hosted reference) and C++ (Tensix RV32 kernels). */

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 /* ITU-T H.264 (06/2026), Tables 9-12 through 9-24.
  * Column order is I, then cabac_init_idc 0, 1, 2. */

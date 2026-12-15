@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 """Multi-core three-stage AV1 Main 8-bit decoder (parse -> wavefront recon -> parallel loop)."""
 from __future__ import annotations

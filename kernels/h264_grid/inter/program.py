@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 """Stream-independent Blackhole SFPU code for H.264 sections 8.3 and 8.5."""
 from kernels.sfpu_schedule import check_directory

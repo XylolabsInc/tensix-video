@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 """Multi-core diagonal-wavefront H.264 decoder (Baseline/Main/High up to 1920x1088)."""
 from __future__ import annotations

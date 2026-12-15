@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<!-- Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
+<!-- Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">

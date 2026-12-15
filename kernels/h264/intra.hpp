@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 // Intra prediction methods of Decoder. Block coordinates are relative to the macroblock.
 static int order(int x,int y) { return 8*(y/2)+4*(x/2)+2*(y&1)+(x&1); }

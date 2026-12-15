@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 """SFPU programs for VP9 sections 8.5.1 and 8.6, followed by dequantization and DC reconstruction."""
 from ..sfpu_schedule import check_directory

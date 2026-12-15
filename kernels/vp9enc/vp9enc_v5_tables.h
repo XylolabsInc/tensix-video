@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Tables derived from FFmpeg libavcodec/vp9dsp.c and libvpx vp9/common/vp9_filter.c.
 // See COPYING.LGPLv2.1 and NOTICE.
 

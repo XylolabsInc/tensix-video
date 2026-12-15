@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<!-- Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
+<!-- Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 # Bitstream trace parsers
 
 Each parser consumes complete coded units and emits syntax values through a synchronous callback. All four parsers use freestanding C99, caller-owned storage, and integer arithmetic. Reconstructing pixels, applying prediction weights and scaling matrices, and presenting pictures are responsibilities of the caller.

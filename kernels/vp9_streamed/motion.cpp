@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 static int reference_physical(FrameWork* w, unsigned slot);
 static bool fetch_ref_pages(FrameWork* w, const uint32_t* need, unsigned count, const uint8_t** ptrs);

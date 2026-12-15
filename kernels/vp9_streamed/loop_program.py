@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 """Blackhole int32 programs for one VP9 boundary, one perpendicular line per lane."""
 from .sfpu import OUTPUT, ZERO, SFPU

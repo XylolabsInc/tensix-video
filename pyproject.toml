@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 [build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-authors = [{ name = "Jiyong Youn (Xylolabs Inc.)" }]
+authors = [{ name = "Jiyong Youn (hletrd), Xylolabs Inc." }]
 name = "tensix-video"
 version = "0.1.0"
 description = "VP9, H.264, HEVC, and AV1 decoding and encoding on Tenstorrent Tensix"

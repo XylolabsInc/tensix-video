@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 """Multi-core VP9 Profile 0 encoder (multi-tile, overlapped wavefront loop filter, adaptive probabilities, and 64-bit rate control)."""
 from __future__ import annotations

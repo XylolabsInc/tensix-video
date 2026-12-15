@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 /* AV1 Main 8-bit multi-core writer kernel (parallel entropy coding and persistent CDFs). */
 #include <cstdint>

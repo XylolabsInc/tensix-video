@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 /* AV1 Gaussian_Sequence. Each word contains three signed 10-bit values in units of four. */
 static const uint32_t grain_gaussian[683] = {

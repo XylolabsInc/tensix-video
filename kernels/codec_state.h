@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 // Included after the compute API. CB 3 has one BF16 page and carries only a
 // final pack-to-unpack notification. The following program may use narrow Dst.

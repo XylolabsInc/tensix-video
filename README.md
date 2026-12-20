@@ -43,7 +43,8 @@ All eight decoders and encoders pass bit-exact checks on Tenstorrent Blackhole p
 Linux x86_64, Python 3.10 or 3.12, with SFPI unpacked under `ttnn/runtime/`:
 
 ```sh
-python -m pip install '.[test]'
+./scripts/install.sh            # creates .venv with tensix-video and pytest (add --with-lib for libtensixvideo)
+source .venv/bin/activate
 
 # Optional ttsim setup (requires libttsim.so + matching soc_descriptor.yaml in TT_METAL_SIMULATOR_HOME)
 export TT_METAL_SIMULATOR="$TT_METAL_SIMULATOR_HOME/libttsim.so" \
@@ -82,6 +83,26 @@ ffmpeg -i input.y4m -c:v libtensix_h264 -b:v 1M out.mp4
 ffmpeg -i input.y4m -c:v libtensix_hevc -qp 26 out.mp4
 ffmpeg -i input.y4m -c:v libtensix_av1  -qp 96 out.mkv
 ```
+
+## Quickstart for Agents
+
+Non-interactive setup, conformance stream fetch, and verification loop (see [AGENTS.md](AGENTS.md)):
+
+```sh
+# 1. Install package, fetch conformance streams, and run pytest
+./scripts/install.sh --fetch-streams /tmp/tensix-video-streams
+source .venv/bin/activate
+python -m pytest -s --streams-dir /tmp/tensix-video-streams
+
+# 2. Decode smoke with MD5 check
+python -m tensix_video decode /tmp/tensix-video-streams/vp90-2-02-size-08x08.webm --md5 --out /tmp/frames.i420
+
+# 3. C wrapper library API test (no hardware required for build/link checks)
+make -C libtensixvideo test
+```
+
+- Check active Tenstorrent device holders (`tt-smi`) before running hardware conformance suites; only one process may hold a chip at a time.
+- Keep bit-exact MD5 parity across all eight codec implementations on kernel or parser edits.
 
 ## License
 

@@ -234,11 +234,11 @@ class Av1A2SFPU(InstructionStream):
         self.bfly_store(w[2], w5, v[2], v[5])
         self.bfly_store(w[3], w[4], v[3], v[4])
 
-    def build_fdct8_row(self):
+    def build_fdct8_row(self, face_off=0):
         v = [TEMP + i for i in range(8)]
         for i in range(8):
-            self.load(0, INPUT + i)
-            self.load(1, INPUT + 8 + i)
+            self.load(0, INPUT + face_off + i)
+            self.load(1, INPUT + face_off + 8 + i)
             self.subtract_from(1, 0)
             self.shift(1, 1, 2, signed=True)
             self.store(1, v[i])
@@ -248,12 +248,12 @@ class Av1A2SFPU(InstructionStream):
             self.load(0, v[i])
             self.offset(0, 0, 1)
             self.shift(0, 0, -1, signed=True)
-            self.store(0, INPUT + i)
+            self.store(0, INPUT + face_off + i)
 
-    def build_fdct8_col_q_dq(self):
+    def build_fdct8_col_q_dq(self, face_off=0):
         v = [TEMP + i for i in range(8)]
         for i in range(8):
-            self.load(0, INPUT + i)
+            self.load(0, INPUT + face_off + i)
             self.store(0, v[i])
         self.immediate(7, 2048)
         self.fdct8_inplace(v)
@@ -271,7 +271,7 @@ class Av1A2SFPU(InstructionStream):
             self.bitand(4, 3)                       # R4 = mag & sign_mask
             self.shift(4, 4, 1, signed=True)        # R4 = 2 * (mag & sign_mask)
             self.subtract_from(4, 3)                # R4 = signed_level
-            self.store(4, OUTPUT + i)               # Store levels[i]
+            self.store(4, OUTPUT + face_off + i)    # Store levels[i]
 
             self.load(1, PRED + i)                  # R1 = q_step
             self.shift(0, 4, -23, signed=False)
@@ -281,12 +281,12 @@ class Av1A2SFPU(InstructionStream):
             self.add(2, 3)
             self.shift(2, 2, 23, signed=False)
             self.add(5, 2)
-            self.store(5, INPUT + i)                # Store dq[i] in-place for IDCT8_ROW
+            self.store(5, INPUT + face_off + i)     # Store dq[i] in-place for IDCT8_ROW
 
-    def build_idct8_row(self):
+    def build_idct8_row(self, face_off=0):
         v = [TEMP + i for i in range(8)]
         for i in range(8):
-            self.load(0, INPUT + i)
+            self.load(0, INPUT + face_off + i)
             self.store(0, v[i])
         self.immediate(7, 2048)
         self.idct8_inplace(v)
@@ -294,12 +294,12 @@ class Av1A2SFPU(InstructionStream):
             self.load(0, v[i])
             self.offset(0, 0, 1)
             self.shift(0, 0, -1, signed=True)
-            self.store(0, INPUT + i)
+            self.store(0, INPUT + face_off + i)
 
-    def build_idct8_col_recon(self):
+    def build_idct8_col_recon(self, face_off=0):
         v = [TEMP + i for i in range(8)]
         for i in range(8):
-            self.load(0, INPUT + i)
+            self.load(0, INPUT + face_off + i)
             self.store(0, v[i])
         self.immediate(7, 2048)
         self.idct8_inplace(v)
@@ -307,7 +307,7 @@ class Av1A2SFPU(InstructionStream):
             self.load(0, v[i])
             self.offset(0, 0, 8)
             self.shift(0, 0, -4, signed=True)
-            self.load(1, INPUT + 8 + i)
+            self.load(1, INPUT + face_off + 8 + i)
             self.add(0, 1)
             self.offset(1, 0, -255)
             self.absolute(0, 0)
@@ -315,17 +315,26 @@ class Av1A2SFPU(InstructionStream):
             self.subtract_from(1, 0)
             self.offset(1, 1, 255)
             self.shift(1, 1, -1, signed=True)
-            self.store(1, OUTPUT + 8 + i)
+            self.store(1, OUTPUT + face_off + 8 + i)
+
+    def build_fdct8_row_f2(self):      self.build_fdct8_row(16)
+    def build_fdct8_col_q_dq_f2(self): self.build_fdct8_col_q_dq(16)
+    def build_idct8_row_f2(self):      self.build_idct8_row(16)
+    def build_idct8_col_recon_f2(self):self.build_idct8_col_recon(16)
 
 
 @lru_cache(maxsize=None)
 def program_image():
-    """Return packed SFPU instruction image with 4 directory entries (0..3)."""
+    """Return packed SFPU instruction image with 8 directory entries (0..3 Face 0, 4..7 Face 2)."""
     builders = (
         Av1A2SFPU.build_fdct8_row,
         Av1A2SFPU.build_fdct8_col_q_dq,
         Av1A2SFPU.build_idct8_row,
         Av1A2SFPU.build_idct8_col_recon,
+        Av1A2SFPU.build_fdct8_row_f2,
+        Av1A2SFPU.build_fdct8_col_q_dq_f2,
+        Av1A2SFPU.build_idct8_row_f2,
+        Av1A2SFPU.build_idct8_col_recon_f2,
     )
     image = [0] * (2 * len(builders))
     for idx, fn in enumerate(builders):

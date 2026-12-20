@@ -4,7 +4,7 @@
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_dest.h"
-#include "internal/tt-1xx/cache.h"
+#include "risc_common.h"
 #ifdef TRISC_MATH
 #include "llk_math_eltwise_unary_sfpu_params.h"
 static inline void issue(const volatile uint32_t* image, uint32_t entry) {
@@ -46,6 +46,7 @@ void kernel_main() {
         const uint32_t command = read_tile_value(4, 0, 0);
         cb_pop_front(4, 1);
         if (command == 0xffffffffu) break;
+        const bool dual = (command & 4u) != 0u;
         cb_wait_front(0, 1);
         cb_reserve_back(16, 1);
         if (!copy_ready) {
@@ -56,14 +57,18 @@ void kernel_main() {
         copy_tile(0, 0, 0);
         copy_tile(1, 0, 1);
         MATH((run_sfpu(image, 0u)));
+        if (dual) MATH((run_sfpu(image, 8u)));
         transpose_dest_init<true, false>();
         transpose_dest<true, false>(0);
         copy_ready = false;
         MATH((run_sfpu(image, 2u)));
+        if (dual) MATH((run_sfpu(image, 10u)));
         transpose_dest<true, false>(0);
         MATH((run_sfpu(image, 4u)));
+        if (dual) MATH((run_sfpu(image, 12u)));
         transpose_dest<true, false>(0);
         MATH((run_sfpu(image, 6u)));
+        if (dual) MATH((run_sfpu(image, 14u)));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(2, 16);

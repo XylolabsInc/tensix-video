@@ -241,7 +241,7 @@ class H264Encoder:
         self._compute_src = (KERNELS / "compute.cpp").read_text()
 
         self._source = self._records = self._unfiltered = self._recon = self._ref = None
-        self._dmeta = self._rc = self._db_sync = self._completion = self._db_completion = self._output = self._code = None
+        self._dmeta = self._rc = self._db_sync = self._completion = self._output = self._code = None
         self._prev_used_qp = self._init_qp
         self._src_contiguous = all(w == s for w, _, s in self._layout)
         self._src_pages = pages(self._picture_bytes, PAGE)
@@ -264,7 +264,6 @@ class H264Encoder:
             pack_into("<qQ4I", rc_init, 0, 0, 0, self._init_qp, self._target_bps, 0, self._init_qp)
             self._rc = self._upload_bytes(rc_init)
             self._completion = self._upload_bytes(bytes(PAGE))
-            self._db_completion = self._upload_bytes(bytes(PAGE))
             default_cap = min(512 * 1024, max(256 * 1024, self._cols * self._rows * 64))
             raw_cap = default_cap if output_capacity is None else output_capacity
             cap = aligned(max(raw_cap, self._num_slices * PAGE), self._num_slices * PAGE)
@@ -434,7 +433,7 @@ class H264Encoder:
 
     def _fill_deblock_rt(self, *, is_p: bool, frame_num: int, idr_pic_id: int, db_args) -> list:
         buffers = [self._unfiltered, self._db_sync, self._recon, self._unfiltered,
-                   self._db_completion, self._code, self._ref, self._dmeta, self._rc]
+                   self._completion, self._code, self._ref, self._dmeta, self._rc]
         common = [b.buffer_address() for b in buffers] + [
             *self._picture, self._tag, int(is_p), frame_num, idr_pic_id, 1, 1, self._init_qp,
         ]
@@ -481,9 +480,9 @@ class H264Encoder:
     def _finish_frame(self, state, dev_s: float) -> EncodedFrame:
         is_p, frame_num, idr_pic_id = state
         deblock_s = 0.0
-        status, size, level, next_qp, used_qp, debt_lo, debt_hi = unpack_from(
-            "<7I", self._download(self._completion)
-        )
+        comp = self._download(self._completion)
+        status, size, level, next_qp, used_qp, debt_lo, debt_hi = unpack_from("<7I", comp)
+        (db_status,) = unpack_from("<I", comp, DMA_ALIGNMENT)
         if status == 1:
             new_cap = aligned(max(size, self._output_pages * PAGE * 2), self._num_slices * PAGE)
             self._tt.deallocate(self._output)
@@ -493,14 +492,14 @@ class H264Encoder:
             buffers, desc = self._build_pass1(self._source, analyze=False, is_p=is_p,
                                               frame_num=frame_num, idr_pic_id=idr_pic_id)
             dev_s += self._run_op(buffers, desc)
-            status, size, level, next_qp, used_qp, debt_lo, debt_hi = unpack_from(
-                "<7I", self._download(self._completion)
-            )
+            comp = self._download(self._completion)
+            status, size, level, next_qp, used_qp, debt_lo, debt_hi = unpack_from("<7I", comp)
             if status == 0 and self._target_bps > 0 and used_qp != self._prev_used_qp:
                 self._tag += 1
                 db_bufs, db_desc = self._build_deblock(is_p=is_p, frame_num=frame_num, idr_pic_id=idr_pic_id)
                 deblock_s = self._run_op(db_bufs, db_desc)
                 dev_s += deblock_s
+                (db_status,) = unpack_from("<I", self._download(self._completion), DMA_ALIGNMENT)
         if status == 3:
             raise RuntimeError("encoder cross-core wait timed out")
         if status == 2:
@@ -508,7 +507,6 @@ class H264Encoder:
         if status or not 0 < size <= self._output_pages * PAGE or not level:
             raise RuntimeError(f"invalid encoder completion status {status}, byte count {size}")
 
-        (db_status,) = unpack_from("<I", self._download(self._db_completion))
         if db_status != 0:
             raise RuntimeError(f"encoder Pass-2 deblock wait timed out (status={db_status})")
 
@@ -542,7 +540,7 @@ class H264Encoder:
 
     def close(self) -> None:
         for name in ("_source", "_records", "_unfiltered", "_recon", "_ref", "_dmeta", "_rc",
-                     "_db_sync", "_completion", "_db_completion", "_output", "_code"):
+                     "_db_sync", "_completion", "_output", "_code"):
             tensor = getattr(self, name, None)
             setattr(self, name, None)
             if tensor is not None:

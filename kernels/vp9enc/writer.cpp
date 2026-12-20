@@ -292,7 +292,7 @@ static inline void dram_sink_put_buf(DramByteSink<OutAcc> *s, const uint8_t *src
         uint32_t chunk = PAGE_BYTES - off;
         if (chunk > n - pos) chunk = n - pos;
         if (chunk > s->cap - s->bytes) chunk = s->cap - s->bytes;
-        for (uint32_t i = 0u; i < chunk; ++i) s->page[off + i] = src[pos + i];
+        __builtin_memcpy(s->page + off, src + pos, chunk);
         s->bytes += chunk;
         pos += chunk;
         if ((s->bytes & (PAGE_BYTES - 1u)) == 0u) {

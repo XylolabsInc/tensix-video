@@ -1971,12 +1971,19 @@ inline void search_qpel_mv(Pixels &w, const RefView &ref, int mvp_x, int mvp_y,
     };
 
     MvScore best = eval_int(0, 0, 0x3fffffffu);
+    int8_t tested_x[6]{0}, tested_y[6]{0};
+    unsigned n_tested = 1u;
     const int pred_dx = clamp_int(round_shift(mvp_x, 2), -16, 16);
     const int pred_dy = clamp_int(round_shift(mvp_y, 2), -16, 16);
     auto try_seed = [&](int sx, int sy) {
         sx = clamp_int(sx, -16, 16);
         sy = clamp_int(sy, -16, 16);
-        if (sx == (best.qx >> 2) && sy == (best.qy >> 2)) return;
+        for (unsigned k = 0; k < n_tested; ++k) {
+            if (int(tested_x[k]) == sx && int(tested_y[k]) == sy) return;
+        }
+        tested_x[n_tested] = int8_t(sx);
+        tested_y[n_tested] = int8_t(sy);
+        ++n_tested;
         const MvScore cand = eval_int(sx, sy, best.cost);
         if (better_mv(cand, best)) best = cand;
     };
@@ -2122,13 +2129,26 @@ inline void search_qpel_mv(Pixels &w, const RefView &ref, int mvp_x, int mvp_y,
     if (out_best_sad) *out_best_sad = best_true_sad;
 }
 
+inline void wait_me_hint_token(const MeHint *hint, uint32_t hint_token) {
+    if (!hint || !hint_token) return;
+    for (;;) {
+#if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
+        invalidate_l1_cache();
+        if (hint->token == hint_token) break;
+        asm volatile("nop");
+#else
+        if (hint->token == hint_token) break;
+#endif
+    }
+}
+
 template<class Math>
 inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
                       const Edges *above, const Edges *left,
                       const MotionInfo *mv_a, const MotionInfo *mv_b,
                       const MotionInfo *mv_c, const MotionInfo *mv_d,
                       int qp, Math &math, const uint8_t *tl = nullptr,
-                      const MeHint *hint = nullptr) {
+                      const MeHint *hint = nullptr, uint32_t hint_token = 0u) {
     int mvp_x = 0, mvp_y = 0, skip_x = 0, skip_y = 0;
     predict_mvp(mv_a, mv_b, mv_c, mv_d, mvp_x, mvp_y, skip_x, skip_y);
     const unsigned lambda = h264_rdo_lambda[clamp_int(qp, 0, 51)];
@@ -2150,14 +2170,15 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
                 out.motion = make_motion_uniform(skip_x, skip_y, 1);
                 out.mvd_x = out.mvd_y = out.mvd2_x = out.mvd2_y = 0;
                 out.luma_cbp = 0; out.chroma_cbp = 0;
-                for (unsigned b = 0; b < 24; ++b) out.nz[b] = 0;
-                for (unsigned i = 0; i < 384; ++i) out.pixels[i] = sp[i];
+                __builtin_memset(out.nz, 0, 24);
+                __builtin_memcpy(out.pixels, sp, 384);
                 store_edges(out);
                 return;
             }
         }
     }
 
+    wait_me_hint_token(hint, hint_token);
     int best_qx = 0, best_qy = 0;
     unsigned inter_sad_y = 0;
     search_qpel_mv(w, ref, mvp_x, mvp_y, qp, math, best_qx, best_qy, &inter_sad_y, mv_a, mv_b, mv_c, hint,
@@ -2191,8 +2212,8 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
         out.mvd_x = out.mvd_y = out.mvd2_x = out.mvd2_y = 0;
         out.luma_cbp = 0;
         out.chroma_cbp = 0;
-        for (unsigned b = 0; b < 24; ++b) out.nz[b] = 0;
-        for (unsigned i = 0; i < 384; ++i) out.pixels[i] = skip_src[i];
+        __builtin_memset(out.nz, 0, 24);
+        __builtin_memcpy(out.pixels, skip_src, 384);
     }
 
 

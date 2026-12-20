@@ -6,6 +6,9 @@
 
 #if defined(VP9ENC_ROLE_WORKER)
 #define VP9ENC_NO_TILE_WRITER
+#elif defined(VP9ENC_ROLE_LF)
+#define VP9ENC_NO_MC_ME
+#define VP9ENC_NO_TILE_WRITER
 #elif defined(VP9ENC_ROLE_BOOL)
 #define VP9ENC_NO_MC_ME
 #define VP9ENC_NO_TILE_WRITER
@@ -24,7 +27,45 @@
 namespace {
 using namespace vp9enc;
 
+#if defined(VP9ENC_ROLE_WORKER) || defined(VP9ENC_ROLE_LF)
+
+/* Reuses CB 9 memory after Phase A SB encoding finishes (zero extra L1 bytes). */
+struct alignas(64) LoopScratch {
+    alignas(64) uint32_t ready_line[16];
+    alignas(64) uint32_t hs_line[16];
+    alignas(64) uint8_t mi_ref[64];
+    alignas(64) uint8_t mi_bsize[64];
+    alignas(64) uint8_t mi_skip[64];
+    alignas(64) uint8_t prev_y[64][64];
+    alignas(64) uint8_t dma_y[64][64];
+    alignas(64) uint8_t top_y[4][64];
+    alignas(64) uint8_t top_pair_u[4][64];
+    alignas(64) uint8_t top_pair_v[4][64];
+    alignas(64) uint8_t strip_u[32][64];
+    alignas(64) uint8_t strip_v[32][64];
+    alignas(64) uint8_t buf_a[1024];
+    uint8_t tile[68][68];
+    uint8_t even_u[32][32];
+    uint8_t odd_u[32][32];
+    uint8_t even_v[32][32];
+    uint8_t odd_v[32][32];
+};
+static_assert(sizeof(LoopScratch) <= 65536u, "LoopScratch exceeds CB 9");
+
+static inline uint32_t vp9v3_det_lf_level(uint32_t q) {
+    uint32_t lf = q >> 2;
+    return lf > 63u ? 63u : lf;
+}
+
+#endif /* VP9ENC_ROLE_WORKER || VP9ENC_ROLE_LF */
+
 #if defined(VP9ENC_ROLE_WORKER)
+
+#ifdef VP9ENC_NO_WPP_LF
+#define VP9_HOT_OPT optimize("O2")
+#else
+#define VP9_HOT_OPT optimize("Os")
+#endif
 
 struct Vp9V3SkipCand {
     uint64_t cost;
@@ -98,28 +139,6 @@ struct alignas(64) WorkerScratch {
     } u;
 };
 
-/* Reuses CB 9 memory after Phase A SB encoding finishes (zero extra L1 bytes). */
-struct alignas(64) LoopScratch {
-    alignas(64) uint32_t ready_line[16];
-    alignas(64) uint32_t hs_line[16];
-    alignas(64) uint8_t mi_ref[64];
-    alignas(64) uint8_t mi_bsize[64];
-    alignas(64) uint8_t mi_skip[64];
-    alignas(64) uint8_t prev_y[64][64];
-    alignas(64) uint8_t dma_y[64][64];
-    alignas(64) uint8_t top_y[4][64];
-    alignas(64) uint8_t top_pair_u[4][64];
-    alignas(64) uint8_t top_pair_v[4][64];
-    alignas(64) uint8_t strip_u[32][64];
-    alignas(64) uint8_t strip_v[32][64];
-    alignas(64) uint8_t buf_a[1024];
-    uint8_t tile[68][68];
-    uint8_t even_u[32][32];
-    uint8_t odd_u[32][32];
-    uint8_t even_v[32][32];
-    uint8_t odd_v[32][32];
-};
-
 static_assert(sizeof(Vp9V3SbMiMeta) == 384u, "Vp9V3SbMiMeta must be 384 B");
 static_assert(sizeof(Vp9V3RateControl) == 64u, "Vp9V3RateControl must be 64 B");
 static_assert(sizeof(Vp9V3SbRecord) == SB_SLOT_BYTES, "Vp9V3SbRecord must be 20480 B");
@@ -180,11 +199,6 @@ static inline int vp9v3_clamp_i(int v, int lo, int hi) { return v < lo ? lo : v 
 static inline uint32_t vp9v3_lambda_from_ac_q(uint32_t ac_q) {
     uint32_t l = static_cast<uint32_t>((static_cast<uint64_t>(ac_q) * static_cast<uint64_t>(ac_q)) >> 9);
     return l ? l : 1u;
-}
-
-static inline uint32_t vp9v3_det_lf_level(uint32_t q) {
-    uint32_t lf = q >> 2;
-    return lf > 63u ? 63u : lf;
 }
 
 static inline void load_sfpu_code_and_quant(uint32_t base_q_idx) {
@@ -391,7 +405,7 @@ static __attribute__((noinline)) void vp9v3_sfpu_tx8_batch(
 }
 
 /* Compact RV32 4x4 DCT_DCT + DZ(5/16) + level-1 RDOQ + dequant + recon + BLK_ZERO (for 8x8 chroma). */
-static __attribute__((noinline, optimize("Os"))) uint32_t vp9v3_tx4_rv32(
+static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_tx4_rv32(
     const uint8_t src[16], const uint8_t pred[16],
     uint32_t dc_q, uint32_t ac_q, uint32_t dc_rec, uint32_t ac_rec, uint32_t lambda,
     int16_t levels[16], uint8_t recon[16],
@@ -675,7 +689,62 @@ static inline uint32_t sse_rect_u8(const uint8_t *a, unsigned a_str, const uint8
     return s;
 }
 
-static __attribute__((noinline, optimize("Os"))) void eval_skip_large_v3(
+static __attribute__((noinline, VP9_HOT_OPT)) uint32_t vp9v3_pick_intra_mode_sse(
+    unsigned n, const uint8_t * __restrict sy,
+    int have_above, int have_left,
+    const uint8_t * __restrict top, const uint8_t * __restrict left, uint8_t tl,
+    uint8_t *out_mode)
+{
+    const unsigned sh = (n == 8u) ? 3u : 4u;
+    int dc;
+    if (have_above && have_left) {
+        uint32_t sum = n;
+        for (unsigned i = 0u; i < n; ++i) sum += top[i] + left[i];
+        dc = static_cast<int>(sum >> (sh + 1u));
+    } else if (have_above) {
+        uint32_t sum = n >> 1;
+        for (unsigned i = 0u; i < n; ++i) sum += top[i];
+        dc = static_cast<int>(sum >> sh);
+    } else if (have_left) {
+        uint32_t sum = n >> 1;
+        for (unsigned i = 0u; i < n; ++i) sum += left[i];
+        dc = static_cast<int>(sum >> sh);
+    } else {
+        dc = 128;
+    }
+    int av_arr[16];
+    for (unsigned c = 0u; c < n; ++c) av_arr[c] = have_above ? static_cast<int>(top[c]) : 127;
+    const int tlv = (have_above && have_left) ? static_cast<int>(tl) : (!have_above ? 127 : 129);
+    uint32_t s_dc = 0u, s_v = 0u, s_h = 0u, s_tm = 0u;
+    for (unsigned r = 0u; r < n; ++r) {
+        const uint8_t * __restrict sr = sy + r * n;
+        const int lv = have_left ? static_cast<int>(left[r]) : 129;
+        const int base = lv - tlv;
+        for (unsigned c = 0u; c < n; ++c) {
+            const int s = static_cast<int>(sr[c]);
+            const int av = av_arr[c];
+            const int d0 = s - dc;
+            const int d1 = s - av;
+            const int d2 = s - lv;
+            int tm = base + av;
+            if (tm < 0) tm = 0; else if (tm > 255) tm = 255;
+            const int d3 = s - tm;
+            s_dc += static_cast<uint32_t>(d0 * d0);
+            s_v  += static_cast<uint32_t>(d1 * d1);
+            s_h  += static_cast<uint32_t>(d2 * d2);
+            s_tm += static_cast<uint32_t>(d3 * d3);
+        }
+    }
+    uint32_t best = s_dc;
+    uint8_t bm = 0u;
+    if (s_v < best)  { best = s_v;  bm = 1u; }
+    if (s_h < best)  { best = s_h;  bm = 2u; }
+    if (s_tm < best) { best = s_tm; bm = 9u; }
+    *out_mode = bm;
+    return best;
+}
+
+static __attribute__((noinline, VP9_HOT_OPT)) void eval_skip_large_v3(
     WorkerScratch *ws, const Vp9V3SbRecord *rec,
     const Vp9V3SbMiMeta *abv_mi, const Vp9V3SbMiMeta *lft_mi, const Vp9V3SbMiMeta *al_mi,
     const Vp9V3SbMiMeta *prev_mi, int use_prev_mvs, int allow_hp,
@@ -731,7 +800,7 @@ static __attribute__((noinline, optimize("Os"))) void eval_skip_large_v3(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void eval_b16_v3(
+static __attribute__((noinline, VP9_HOT_OPT)) void eval_b16_v3(
     WorkerScratch *ws, const Vp9V3SbRecord *rec,
     const Vp9V3SbMiMeta *abv_mi, const Vp9V3SbMiMeta *lft_mi, const Vp9V3SbMiMeta *al_mi,
     const Vp9V3SbMiMeta *prev_mi, int is_key, int use_prev_mvs, int allow_hp, int enable_subpel,
@@ -910,13 +979,8 @@ static __attribute__((noinline, optimize("Os"))) void eval_b16_v3(
         else tly = rec->recon_y[(ly0 - 1u) * 64u + (lx0 - 1u)];
     }
 
-    static const uint8_t imodes[4] = { 0u, 1u, 2u, 9u };
-    uint8_t best_im = 0u; uint32_t best_psse = ~0u;
-    for (int mi = 0; mi < 4; ++mi) {
-        vp9v3_predict_nxn(N, imodes[mi], has_ab, has_lf, aby, lfy, tly, ws->u.enc.py);
-        uint32_t ps = sse_u8(sy, ws->u.enc.py, 256u);
-        if (ps < best_psse) { best_psse = ps; best_im = imodes[mi]; }
-    }
+    uint8_t best_im = 0u;
+    uint32_t best_psse = vp9v3_pick_intra_mode_sse(N, sy, has_ab, has_lf, aby, lfy, tly, &best_im);
     if (!is_key && static_cast<uint64_t>(best_psse) > best->cost * 3ULL) return;
     unsigned m = best_im;
     unsigned tx_type = vp9v3_mode_tx_type(m);
@@ -982,7 +1046,7 @@ static __attribute__((noinline, optimize("Os"))) void eval_b16_v3(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void eval_b8_v3(
+static __attribute__((noinline, VP9_HOT_OPT)) void eval_b8_v3(
     WorkerScratch *ws, const Vp9V3SbRecord *rec,
     const Vp9V3SbMiMeta *abv_mi, const Vp9V3SbMiMeta *lft_mi, const Vp9V3SbMiMeta *al_mi,
     const Vp9V3SbMiMeta *prev_mi, int is_key, int use_prev_mvs, int allow_hp, int enable_subpel,
@@ -1128,15 +1192,11 @@ static __attribute__((noinline, optimize("Os"))) void eval_b8_v3(
         else tly = rec->recon_y[(ly0 - 1u) * 64u + (lx0 - 1u)];
     }
 
-    static const uint8_t imodes[4] = { 0u, 1u, 2u, 9u };
-    uint8_t best_im = 0u; uint32_t best_psse = ~0u;
-    uint8_t py[64], best_py[64];
-    for (int mi = 0; mi < 4; ++mi) {
-        vp9v3_predict_nxn(8u, imodes[mi], has_ab, has_lf, aby, lfy, tly, py);
-        uint32_t ps = sse_u8(sy, py, 64u);
-        if (ps < best_psse) { best_psse = ps; best_im = imodes[mi]; memcpy(best_py, py, 64u); }
-    }
+    uint8_t best_im = 0u;
+    uint32_t best_psse = vp9v3_pick_intra_mode_sse(8u, sy, has_ab, has_lf, aby, lfy, tly, &best_im);
     if (!is_key && static_cast<uint64_t>(best_psse) > best->cost * 3ULL) return;
+    uint8_t best_py[64];
+    vp9v3_predict_nxn(8u, best_im, has_ab, has_lf, aby, lfy, tly, best_py);
 
     uint8_t pu[16], pv[16], cru[16], crv[16];
     int16_t clu[16], clv[16];
@@ -1366,8 +1426,18 @@ finish_borders:
     }
 }
 
+#endif /* VP9ENC_ROLE_WORKER */
+
+#if (defined(VP9ENC_ROLE_WORKER) && !defined(VP9ENC_NO_WPP_LF)) || defined(VP9ENC_ROLE_LF)
+
+#ifdef VP9ENC_ROLE_LF
+#define VP9_LF_OPT optimize("O2")
+#else
+#define VP9_LF_OPT optimize("Os")
+#endif
+
 /* Per-SB ALLOW_8X8 loop filter on 68x68 tile (100% bit-exact with apply_lf_v3). */
-static __attribute__((noinline, optimize("Os"))) void vp9v3_lf_sb_plane(
+static __attribute__((noinline, VP9_LF_OPT)) void vp9v3_lf_sb_plane(
     uint8_t *base, int stride, unsigned is_chroma, unsigned sbx, unsigned sby,
     unsigned mi_cols, unsigned mi_rows, unsigned level,
     const uint8_t mi_bsize[64], const uint8_t mi_skip[64], const uint8_t mi_ref[64])
@@ -1432,7 +1502,7 @@ static __attribute__((noinline, optimize("Os"))) void vp9v3_lf_sb_plane(
 }
 
 template <class RecAcc, class UnfiltAcc, class ReconAcc>
-static __attribute__((noinline, optimize("Os"))) bool filter_rows_wpp_dram(
+static __attribute__((noinline, VP9_LF_OPT)) bool filter_rows_wpp_dram(
     const RecAcc &rec_acc, const UnfiltAcc &unfilt_acc, const ReconAcc &recon_acc,
     uint32_t width, uint32_t height, uint32_t level, uint32_t tag,
     uint32_t sync_off, uint32_t slice_idx, uint32_t slice_count, uint32_t l2tc,
@@ -1687,6 +1757,67 @@ static __attribute__((noinline, optimize("Os"))) bool filter_rows_wpp_dram(
     return true;
 }
 
+#endif /* (VP9ENC_ROLE_WORKER && !VP9ENC_NO_WPP_LF) || VP9ENC_ROLE_LF */
+
+#if defined(VP9ENC_ROLE_LF)
+
+static void run_lf_reader() {
+    const uint32_t width = get_arg_val<uint32_t>(ARG_WIDTH);
+    const uint32_t height = get_arg_val<uint32_t>(ARG_HEIGHT);
+    const uint32_t tag = get_arg_val<uint32_t>(ARG_TAG);
+    const uint32_t rank = get_arg_val<uint32_t>(ARG_RANK);
+    const uint32_t nw_arg = get_arg_val<uint32_t>(ARG_NUM_WORKERS);
+    const uint32_t num_workers = nw_arg & 0xffffu;
+    const uint32_t num_lf_workers = nw_arg >> 16;
+    const uint32_t wait_unit = get_arg_val<uint32_t>(ARG_WAIT_UNIT);
+    const uint32_t flags = get_arg_val<uint32_t>(ARG_FLAGS);
+    const uint64_t target_bps = static_cast<uint64_t>(get_arg_val<uint32_t>(ARG_TARGET_BPS_LO))
+                              | (static_cast<uint64_t>(get_arg_val<uint32_t>(ARG_TARGET_BPS_HI)) << 32);
+    const int enable_lf = (flags & FLAG_LOOP_FLT) ? 1 : 0;
+    const uint32_t mi_cols = (width + 7u) >> 3, mi_rows = (height + 7u) >> 3;
+    const uint32_t sb_cols = (mi_cols + 7u) >> 3, sb_rows = (mi_rows + 7u) >> 3;
+    const uint32_t total_sbs = sb_cols * sb_rows;
+    const uint32_t l2tc = vp9v3_log2_tile_cols(sb_cols);
+
+    const auto rec_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_RECORDS_ARGS)>(),
+                                        get_arg_val<uint32_t>(ARG_RECORDS_ADDR), PAGE_BYTES);
+    const auto recon_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_RECON_ARGS)>(),
+                                          get_arg_val<uint32_t>(ARG_RECON_ADDR), PAGE_BYTES);
+    const auto unfilt_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_UNFILT_ARGS)>(),
+                                           get_arg_val<uint32_t>(ARG_UNFILT_ADDR), PAGE_BYTES);
+    const auto rc_acc = TensorAccessor(TensorAccessorArgs<get_compile_time_arg_val(CT_RC_ARGS)>(),
+                                       get_arg_val<uint32_t>(ARG_RC_ADDR), PAGE_BYTES);
+
+    const uint32_t frame_start = wall_units();
+    cb_reserve_back(9, 1);
+    auto *ls = reinterpret_cast<LoopScratch *>(get_write_ptr(9));
+    uint32_t base_q = get_arg_val<uint32_t>(ARG_BASE_Q);
+    if (target_bps != 0ULL) {
+        read_dram_bytes(rc_acc, 0u, ls->buf_a, sizeof(Vp9V3RateControl));
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        base_q = reinterpret_cast<const Vp9V3RateControl *>(ls->buf_a)->cur_qindex;
+    }
+    const uint32_t best_lf = enable_lf ? vp9v3_det_lf_level(base_q) : 0u;
+    if (best_lf == 0u) return;
+    const uint32_t lf_rank = rank - num_workers;
+    if (lf_rank < num_lf_workers) {
+        if (!filter_rows_wpp_dram(rec_acc, unfilt_acc, recon_acc, width, height,
+                                  best_lf, tag, LF_SYNC_OFFSET, lf_rank, num_lf_workers, l2tc,
+                                  frame_start, wait_unit, ls)) {
+            for (uint32_t i = 0u; i < 16u; ++i) ls->hs_line[i] = 0u;
+            ls->hs_line[0] = STATUS_TIMEOUT;
+            ls->hs_line[3] = SITE_LF_ROW;
+            fence_memory();
+            write_dram_bytes(rec_acc, (total_sbs - 1u) * SB_SLOT_BYTES + LF_SYNC_OFFSET, ls->hs_line, DMA_ALIGN);
+            write_dram_bytes(rec_acc, (total_sbs + 3u) * SB_SLOT_BYTES, ls->hs_line, DMA_ALIGN);
+            noc_async_write_barrier();
+        }
+    }
+}
+
+#elif defined(VP9ENC_ROLE_WORKER)
+
 template <class SrcPicAcc, class DstPicAcc>
 static void copy_picture_slice_dram(
     const SrcPicAcc &src_pic, const DstPicAcc &dst_pic,
@@ -1746,6 +1877,7 @@ static void run_worker_reader() {
     const uint32_t frame_start = wall_units();
     const uint32_t l2tc = vp9v3_log2_tile_cols(sb_cols);
 
+#ifndef VP9ENC_NO_WPP_LF
     if (rank >= num_workers) {
         /* Dedicated pipelined WPP loop-filter core: starts filtering rows at t=0 concurrently with Phase A! */
         cb_reserve_back(9, 1);
@@ -1775,6 +1907,7 @@ static void run_worker_reader() {
         }
         return;
     }
+#endif
 
     cb_reserve_back(9, 1);
     auto *ws = reinterpret_cast<WorkerScratch *>(get_write_ptr(9));
@@ -1969,6 +2102,7 @@ static void run_worker_reader() {
             noc_async_write_barrier();
         }
     } else {
+#ifndef VP9ENC_NO_WPP_LF
         if (num_lf_workers == 0u) {
             const uint32_t n1 = min_u32(sb_rows, num_workers);
             if (!timed_out && rank >= (num_workers - n1)) {
@@ -1987,6 +2121,7 @@ static void run_worker_reader() {
                 }
             }
         }
+#endif
         if (rank == 0u) {
             if (!timed_out) {
                 int st = wait_dram_tag_status(
@@ -2075,6 +2210,8 @@ static void run_bool_reader() {
 void kernel_main() {
 #if defined(VP9ENC_ROLE_WORKER)
     run_worker_reader();
+#elif defined(VP9ENC_ROLE_LF)
+    run_lf_reader();
 #elif defined(VP9ENC_ROLE_BOOL)
     run_bool_reader();
 #endif

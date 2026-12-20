@@ -247,6 +247,10 @@ class MultiStreamEncoder:
                 self._vp9_w_grid = _merge_core_ranges([e.worker_cores for e in self.encoders])
                 self._vp9_b_grid = _merge_core_ranges([e.bool_cores for e in self.encoders])
                 self._vp9_c_grid = _merge_core_ranges([e.enc_worker_cores for e in self.encoders])
+                self._vp9_split_lf = all(e.num_lf_workers > 0 and e.lf_worker_cores is not None for e in self.encoders)
+                self._vp9_no_lf = all(e.num_lf_workers == 0 for e in self.encoders)
+                if self._vp9_split_lf:
+                    self._vp9_lf_grid = _merge_core_ranges([e.lf_worker_cores for e in self.encoders])
                 self._vp9_cbs = _merge_cbs(ttnn, [e.cbs for e in self.encoders])
                 self._vp9_compute = ttnn.KernelDescriptor(
                     kernel_source=e0.compute_src,
@@ -344,19 +348,30 @@ class MultiStreamEncoder:
                     raise ValueError(f"expected {n} force_key flags, got {len(force_key)}")
                 fks = [bool(v) for v in force_key]
 
-            if self._mode == "vp9" and self._homogeneous:
+            if self._mode == "vp9" and self._homogeneous and (self._vp9_split_lf or self._vp9_no_lf):
                 w_rt, b_rt = tt.RuntimeArgs(), tt.RuntimeArgs()
+                lf_rt = tt.RuntimeArgs() if self._vp9_split_lf else None
                 states, buf_lists = [], []
                 for enc, frame, fk in zip(self.encoders, frames, fks):
-                    st, tensors = enc._fill_program_rt(frame, force_key=fk, w_rt=w_rt, b_rt=b_rt)
+                    st, tensors = enc._fill_program_rt(frame, force_key=fk, w_rt=w_rt, b_rt=b_rt, lf_rt=lf_rt)
                     states.append(st)
                     buf_lists.append(tensors)
                 ct = e0._ct
                 src_t = tt.KernelDescriptor.SourceType.SOURCE_CODE
-                desc = tt.ProgramDescriptor(
-                    kernels=[
+                if self._vp9_split_lf:
+                    w_kernels = [
+                        tt.KernelDescriptor(kernel_source=e0.w_writer_src, source_type=src_t, core_ranges=self._vp9_c_grid, compile_time_args=ct, runtime_args=w_rt, config=tt.WriterConfigDescriptor()),
+                        tt.KernelDescriptor(kernel_source=e0.w_enc_reader_src, source_type=src_t, core_ranges=self._vp9_c_grid, compile_time_args=ct, runtime_args=w_rt, config=tt.ReaderConfigDescriptor()),
+                        tt.KernelDescriptor(kernel_source=e0.w_lf_reader_src, source_type=src_t, core_ranges=self._vp9_lf_grid, compile_time_args=ct, runtime_args=lf_rt, config=tt.ReaderConfigDescriptor()),
+                    ]
+                else:
+                    w_kernels = [
                         tt.KernelDescriptor(kernel_source=e0.w_writer_src, source_type=src_t, core_ranges=self._vp9_w_grid, compile_time_args=ct, runtime_args=w_rt, config=tt.WriterConfigDescriptor()),
                         tt.KernelDescriptor(kernel_source=e0.w_reader_src, source_type=src_t, core_ranges=self._vp9_w_grid, compile_time_args=ct, runtime_args=w_rt, config=tt.ReaderConfigDescriptor()),
+                    ]
+                desc = tt.ProgramDescriptor(
+                    kernels=[
+                        *w_kernels,
                         tt.KernelDescriptor(kernel_source=e0.b_writer_src, source_type=src_t, core_ranges=self._vp9_b_grid, compile_time_args=ct, runtime_args=b_rt, config=tt.WriterConfigDescriptor()),
                         tt.KernelDescriptor(kernel_source=e0.b_reader_src, source_type=src_t, core_ranges=self._vp9_b_grid, compile_time_args=ct, runtime_args=b_rt, config=tt.ReaderConfigDescriptor()),
                         self._vp9_compute,

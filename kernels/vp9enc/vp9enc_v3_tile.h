@@ -571,7 +571,7 @@ static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
     return sad;
 }
 
-#ifdef VP9ENC_BRISC_WRITER
+#if defined(VP9ENC_BRISC_WRITER) || defined(VP9ENC_NO_WPP_LF)
 #define VP9V3_ME_OPT optimize("O2")
 #else
 #define VP9V3_ME_OPT optimize("Os")
@@ -641,7 +641,9 @@ static __attribute__((noinline, VP9V3_ME_OPT)) Vp9V3Mv vp9v3_search_mv_win(
     Vp9V3Mv out = { (int16_t)best_r, (int16_t)best_c_q3 };
     return out;
 }
+#endif /* VP9ENC_NO_MC_ME */
 
+#if !defined(VP9ENC_NO_WPP_LF) && !defined(VP9ENC_ROLE_BOOL)
 /* Exact VP9 Spec §8.8.1 1D loop filter edge (kind: 0=4-tap, 1=8-tap). */
 static __attribute__((noinline, optimize("O2"))) void vp9v3_filter_edge_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh, int kind)
@@ -694,7 +696,7 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_filter_edge_1d(
         q[step] = (uint8_t)nq1;
     }
 }
-#endif /* VP9ENC_NO_MC_ME */
+#endif /* !VP9ENC_NO_WPP_LF && !VP9ENC_ROLE_BOOL */
 
 /* ==================== BOOL CORE PROB ADAPTATION + TILE WRITER ==================== */
 #ifndef VP9ENC_NO_TILE_WRITER
@@ -741,7 +743,7 @@ static inline void vp9v3_be_write_c(Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, unsigned 
     vp9v3_count_bit(ac, p, bit, do_adapt);
 }
 
-static __attribute__((noinline, optimize("Os"))) void vp9v3_adapt_probs(
+static __attribute__((noinline, optimize("O2"))) void vp9v3_adapt_probs(
     Vp9V3Probs *probs, const uint32_t merged[][2], int is_key, int prev_key)
 {
     uint8_t *out = (uint8_t *)probs;
@@ -876,7 +878,7 @@ static inline void vp9v3_be_partition_c(Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, unsig
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void vp9v3_be_mv_comp_c(
+static __attribute__((noinline, optimize("O2"))) void vp9v3_be_mv_comp_c(
     Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, int comp, int diff, int hp, int allow_hp, int adapt)
 {
     static const int8_t mv_class_tree[20] = {
@@ -920,7 +922,7 @@ static __attribute__((noinline, optimize("Os"))) void vp9v3_be_mv_comp_c(
     else if (allow_hp) vp9v3_count_bit(ac, hp_p, 1u, adapt);
 }
 
-static __attribute__((noinline, optimize("Os"))) unsigned vp9v3_be_block_tx_c(
+static __attribute__((noinline, optimize("O2"))) unsigned vp9v3_be_block_tx_c(
     Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, const int16_t *levels,
     unsigned tx_size, unsigned plane_type, unsigned is_inter, unsigned tx_type,
     unsigned init_ctx, int adapt)
@@ -935,8 +937,13 @@ static __attribute__((noinline, optimize("Os"))) unsigned vp9v3_be_block_tx_c(
     for (int i = (int)nn - 1; i >= 0; --i) {
         if (levels[sc[i]] != 0) { eob = i + 1; break; }
     }
+    if (eob == 0) {
+        const uint8_t *p0 = ac->probs.coef[tx_size][plane_type][is_inter][0][init_ctx];
+        vp9v3_be_write_c(be, ac, 0u, &p0[0], adapt);
+        return 0u;
+    }
     uint8_t energy[64];
-    for (unsigned i = 0u; i < nn; ++i) energy[i] = 0u;
+    __builtin_memset(energy, 0, nn);
     int check_eob = 1;
     for (unsigned c = 0u; c < nn; ++c) {
         unsigned pos = sc[c];
@@ -1056,7 +1063,7 @@ static inline int vp9v3_tile_fetch_mi(const Vp9V3TileCtx *ctx, unsigned cur_sbx,
     return 0;
 }
 
-static __attribute__((noinline, optimize("Os"))) unsigned vp9v3_tile_mv_cands(
+static __attribute__((noinline, optimize("O2"))) unsigned vp9v3_tile_mv_cands(
     const Vp9V3TileCtx *ctx, unsigned sbx, unsigned sby,
     unsigned r, unsigned c, unsigned bw_mi, unsigned bh_mi, Vp9V3Mv out[2])
 {
@@ -1093,7 +1100,7 @@ static __attribute__((noinline, optimize("Os"))) unsigned vp9v3_tile_mv_cands(
     return inter_ctx[mode_sum];
 }
 
-static __attribute__((noinline, optimize("Os"))) void vp9v3_tile_write_block(
+static __attribute__((noinline, optimize("O2"))) void vp9v3_tile_write_block(
     Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, Vp9V3TileCtx *ctx,
     const Vp9V3SbRecord *rec, unsigned sbx, unsigned sby,
     unsigned r, unsigned c, unsigned bw_mi, unsigned bh_mi)
@@ -1253,7 +1260,7 @@ static __attribute__((noinline, optimize("Os"))) void vp9v3_tile_write_block(
     (void)tx_size;
 }
 
-static __attribute__((noinline, optimize("Os"))) void vp9v3_tile_write_part(
+static __attribute__((noinline, optimize("O2"))) void vp9v3_tile_write_part(
     Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, Vp9V3TileCtx *ctx,
     const Vp9V3SbRecord *rec, unsigned sbx, unsigned sby,
     unsigned r, unsigned c, unsigned log_size)
@@ -1290,49 +1297,35 @@ static __attribute__((noinline, optimize("Os"))) void vp9v3_tile_write_part(
     vp9v3_tile_write_part(be, ac, ctx, rec, sbx, sby, r + half, c + half, log_size - 1u);
 }
 
-static __attribute__((noinline, optimize("Os"))) void vp9v3_tile_write_sb(
+static __attribute__((noinline, optimize("O2"))) void vp9v3_tile_write_sb(
     Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, Vp9V3TileCtx *ctx,
     const Vp9V3SbRecord *rec, unsigned sbx, unsigned sby)
 {
     if (sbx == ctx->sb_x0) vp9v3_tile_begin_row(ctx);
-    memset(&ctx->cur_mi, 0, sizeof(ctx->cur_mi));
+    __builtin_memset(&ctx->cur_mi, 0, sizeof(ctx->cur_mi));
     vp9v3_tile_write_part(be, ac, ctx, rec, sbx, sby, sby * 8u, sbx * 8u, VP9V3_B64);
 
     /* Shift left & above MI caches */
     if (sbx > ctx->sb_x0) {
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 8; ++c) {
-                ctx->abv_mode[sbx - 1u][r][c] = ctx->pend_mode[r][c];
-                ctx->abv_ref[sbx - 1u][r][c] = ctx->pend_ref[r][c];
-                ctx->abv_mvr[sbx - 1u][r][c] = ctx->pend_mvr[r][c];
-                ctx->abv_mvc[sbx - 1u][r][c] = ctx->pend_mvc[r][c];
-            }
+        __builtin_memcpy(ctx->abv_mode[sbx - 1u], ctx->pend_mode, sizeof(ctx->pend_mode));
+        __builtin_memcpy(ctx->abv_ref[sbx - 1u], ctx->pend_ref, sizeof(ctx->pend_ref));
+        __builtin_memcpy(ctx->abv_mvr[sbx - 1u], ctx->pend_mvr, sizeof(ctx->pend_mvr));
+        __builtin_memcpy(ctx->abv_mvc[sbx - 1u], ctx->pend_mvc, sizeof(ctx->pend_mvc));
     }
-    for (int r = 0; r < 3; ++r)
-        for (int c = 0; c < 8; ++c) {
-            unsigned idx = (unsigned)(r + 5) * 8u + (unsigned)c;
-            ctx->pend_mode[r][c] = ctx->cur_mi.mode[idx];
-            ctx->pend_ref[r][c] = ctx->cur_mi.ref[idx];
-            ctx->pend_mvr[r][c] = ctx->cur_mi.mv_row[idx];
-            ctx->pend_mvc[r][c] = ctx->cur_mi.mv_col[idx];
-        }
+    __builtin_memcpy(ctx->pend_mode, &ctx->cur_mi.mode[5u * 8u], sizeof(ctx->pend_mode));
+    __builtin_memcpy(ctx->pend_ref, &ctx->cur_mi.ref[5u * 8u], sizeof(ctx->pend_ref));
+    __builtin_memcpy(ctx->pend_mvr, &ctx->cur_mi.mv_row[5u * 8u], sizeof(ctx->pend_mvr));
+    __builtin_memcpy(ctx->pend_mvc, &ctx->cur_mi.mv_col[5u * 8u], sizeof(ctx->pend_mvc));
     if (sbx + 1u == ctx->sb_x1) {
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 8; ++c) {
-                ctx->abv_mode[sbx][r][c] = ctx->pend_mode[r][c];
-                ctx->abv_ref[sbx][r][c] = ctx->pend_ref[r][c];
-                ctx->abv_mvr[sbx][r][c] = ctx->pend_mvr[r][c];
-                ctx->abv_mvc[sbx][r][c] = ctx->pend_mvc[r][c];
-            }
+        __builtin_memcpy(ctx->abv_mode[sbx], ctx->pend_mode, sizeof(ctx->pend_mode));
+        __builtin_memcpy(ctx->abv_ref[sbx], ctx->pend_ref, sizeof(ctx->pend_ref));
+        __builtin_memcpy(ctx->abv_mvr[sbx], ctx->pend_mvr, sizeof(ctx->pend_mvr));
+        __builtin_memcpy(ctx->abv_mvc[sbx], ctx->pend_mvc, sizeof(ctx->pend_mvc));
     }
-    for (int r = 0; r < 8; ++r)
-        for (int c = 0; c < 8; ++c) {
-            unsigned idx = (unsigned)r * 8u + (unsigned)c;
-            ctx->left_mode[r][c] = ctx->cur_mi.mode[idx];
-            ctx->left_ref[r][c] = ctx->cur_mi.ref[idx];
-            ctx->left_mvr[r][c] = ctx->cur_mi.mv_row[idx];
-            ctx->left_mvc[r][c] = ctx->cur_mi.mv_col[idx];
-        }
+    __builtin_memcpy(ctx->left_mode, ctx->cur_mi.mode, sizeof(ctx->left_mode));
+    __builtin_memcpy(ctx->left_ref, ctx->cur_mi.ref, sizeof(ctx->left_ref));
+    __builtin_memcpy(ctx->left_mvr, ctx->cur_mi.mv_row, sizeof(ctx->left_mvr));
+    __builtin_memcpy(ctx->left_mvc, ctx->cur_mi.mv_col, sizeof(ctx->left_mvc));
 }
 
 #endif /* VP9ENC_NO_TILE_WRITER */

@@ -36,7 +36,7 @@ FLAG_ALLOW_HP = 1 << 0
 FLAG_SUBPEL = 1 << 1
 FLAG_LOOP_FLT = 1 << 2
 
-_CACHED_SOURCES: tuple[str, str, str, str, str, list[int]] | None = None
+_CACHED_SOURCES: tuple[str, str, str, str, str, str, str, list[int]] | None = None
 
 
 def _align_up(x: int, a: int) -> int:
@@ -107,7 +107,7 @@ def _read_prefix_bytes(tensor, byte_size: int, total_pages: int) -> bytes:
     return _read_u32(tensor).tobytes()[:byte_size]
 
 
-def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
+def _load_sources() -> tuple[str, str, str, str, str, str, str, list[int]]:
     global _CACHED_SOURCES
     if _CACHED_SOURCES is not None:
         return _CACHED_SOURCES
@@ -133,8 +133,9 @@ def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
     )
     common = (KERNELS / "common.hpp").read_text().replace("#pragma once", "")
 
-    def expand(path: Path, role_define: str) -> str:
-        text = f"#define {role_define}\n" + path.read_text()
+    def expand(path: Path, role_define: str, extra_define: str = "") -> str:
+        prefix = f"#define {role_define}\n" + (f"#define {extra_define}\n" if extra_define else "")
+        text = prefix + path.read_text()
         text = text.replace("// VP9ENC_INCLUDE_TABLES", tables)
         text = text.replace("// VP9ENC_INCLUDE_BOOL", bool_h)
         text = text.replace("// VP9ENC_INCLUDE_MATH", math_h)
@@ -151,6 +152,8 @@ def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
     )
     _CACHED_SOURCES = (
         expand(KERNELS / "reader.cpp", "VP9ENC_ROLE_WORKER"),
+        expand(KERNELS / "reader.cpp", "VP9ENC_ROLE_WORKER", "VP9ENC_NO_WPP_LF"),
+        expand(KERNELS / "reader.cpp", "VP9ENC_ROLE_LF"),
         expand(KERNELS / "writer.cpp", "VP9ENC_ROLE_WORKER"),
         expand(KERNELS / "reader.cpp", "VP9ENC_ROLE_BOOL"),
         expand(KERNELS / "writer.cpp", "VP9ENC_ROLE_BOOL"),
@@ -209,6 +212,8 @@ class VP9Encoder:
 
         (
             self.w_reader_src,
+            self.w_enc_reader_src,
+            self.w_lf_reader_src,
             self.w_writer_src,
             self.b_reader_src,
             self.b_writer_src,
@@ -304,6 +309,7 @@ class VP9Encoder:
         self.num_workers = len(self.worker_coords)
         self.num_bool = len(self.bool_coords)
         self.enc_worker_cores = _coords_to_range_set(self.enc_worker_coords)
+        self.lf_worker_cores = _coords_to_range_set(self.lf_worker_coords) if self.lf_worker_coords else None
         self.worker_cores = _coords_to_range_set(self.worker_coords)
         self.bool_cores = _coords_to_range_set(self.bool_coords)
         self.all_cores = _coords_to_range_set([*self.worker_coords, *self.bool_coords])
@@ -445,7 +451,7 @@ class VP9Encoder:
             dst += h * w
         return out.tobytes()
 
-    def _fill_program_rt(self, raw_i420: bytes, *, force_key: bool, w_rt, b_rt):
+    def _fill_program_rt(self, raw_i420: bytes, *, force_key: bool, w_rt, b_rt, lf_rt=None):
         self.tag += 1
         frame_tag = self.frame_idx + 1
         is_key = bool(force_key or (self.frame_idx % self.gop_size == 0))
@@ -499,32 +505,70 @@ class VP9Encoder:
             tensors[12].buffer_address(),
         ]
         pad = [0] * (32 - len(common_rt) - 1 - len(tail_rt))
-        for rank, (x, y) in enumerate(self.worker_coords):
-            w_rt[x][y] = [*common_rt, rank, *tail_rt, *pad]
+        if lf_rt is not None and self.num_lf_workers > 0:
+            for rank, (x, y) in enumerate(self.enc_worker_coords):
+                w_rt[x][y] = [*common_rt, rank, *tail_rt, *pad]
+            for idx, (x, y) in enumerate(self.lf_worker_coords):
+                lf_rt[x][y] = [*common_rt, self.num_enc_workers + idx, *tail_rt, *pad]
+        else:
+            for rank, (x, y) in enumerate(self.worker_coords):
+                w_rt[x][y] = [*common_rt, rank, *tail_rt, *pad]
         for br, (bx, by) in enumerate(self.bool_coords):
             b_rt[bx][by] = [*common_rt, br, *tail_rt, *pad]
         return (is_key, recon_slot), tensors
 
     def _prepare_program(self, raw_i420: bytes, *, force_key: bool = False):
+        split_lf = self.num_lf_workers > 0 and self.lf_worker_cores is not None
         w_rt, b_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        state, tensors = self._fill_program_rt(raw_i420, force_key=force_key, w_rt=w_rt, b_rt=b_rt)
+        lf_rt = ttnn.RuntimeArgs() if split_lf else None
+        state, tensors = self._fill_program_rt(raw_i420, force_key=force_key, w_rt=w_rt, b_rt=b_rt, lf_rt=lf_rt)
         ct = self._ct
-        w_reader = ttnn.KernelDescriptor(
-            kernel_source=self.w_reader_src,
-            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=self.worker_cores,
-            compile_time_args=ct,
-            runtime_args=w_rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        )
-        w_writer = ttnn.KernelDescriptor(
-            kernel_source=self.w_writer_src,
-            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=self.worker_cores,
-            compile_time_args=ct,
-            runtime_args=w_rt,
-            config=ttnn.WriterConfigDescriptor(),
-        )
+        if split_lf:
+            worker_kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=self.w_writer_src,
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=self.enc_worker_cores,
+                    compile_time_args=ct,
+                    runtime_args=w_rt,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=self.w_enc_reader_src,
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=self.enc_worker_cores,
+                    compile_time_args=ct,
+                    runtime_args=w_rt,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=self.w_lf_reader_src,
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=self.lf_worker_cores,
+                    compile_time_args=ct,
+                    runtime_args=lf_rt,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+            ]
+        else:
+            worker_kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=self.w_writer_src,
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=self.worker_cores,
+                    compile_time_args=ct,
+                    runtime_args=w_rt,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=self.w_reader_src,
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                    core_ranges=self.worker_cores,
+                    compile_time_args=ct,
+                    runtime_args=w_rt,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+            ]
         b_reader = ttnn.KernelDescriptor(
             kernel_source=self.b_reader_src,
             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
@@ -542,7 +586,7 @@ class VP9Encoder:
             config=ttnn.WriterConfigDescriptor(),
         )
         desc = ttnn.ProgramDescriptor(
-            kernels=[w_writer, w_reader, b_writer, b_reader, self.compute_desc],
+            kernels=[*worker_kernels, b_writer, b_reader, self.compute_desc],
             cbs=self.cbs,
         )
         return state, tensors, desc

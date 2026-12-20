@@ -138,6 +138,14 @@ extern "C" void h264enc_thread() {
     const uint32_t start_wall = wall_units(), budget = arg(wait_unit);
     cb_reserve_back(scratch_cb, 1);
     auto &ws = *reinterpret_cast<WorkerScratch *>(aligned_slot(get_write_ptr(scratch_cb)));
+    const unsigned cols = p.cols();
+    if (p.is_p) {
+        ws.me_row_seq = 0u;
+        ws.me_row_ack = 0u;
+        for (unsigned i = 0; i < cols; ++i) ws.me_hint[i].token = 0u;
+    }
+    asm volatile("fence" ::: "memory");
+    cb_push_back(scratch_cb, 1);
 
     read_bytes(rc_acc, 0, &ws.rc, dma_alignment);
     noc_async_read_barrier();
@@ -152,7 +160,6 @@ extern "C" void h264enc_thread() {
     TileMath math;
     bool aborted = false;
     const unsigned dep_bytes = p.is_p ? (3 * dma_alignment) : (2 * dma_alignment);
-    const unsigned cols = p.cols();
 
     for (unsigned y = y0 + arg(worker); y < y1 && !aborted; y += arg(workers)) {
         const uint32_t row_token = (p.tag << 12) | (y + 1u);
@@ -251,15 +258,9 @@ extern "C" void h264enc_thread() {
 
             copy_mb_source_from_strip(p, x, ws);
 
-            const MeHint *hint_ptr = nullptr;
-            if (p.is_p && (x > 0 || y > y0)) {
-                for (;;) {
-                    invalidate_l1_cache();
-                    if (ws.me_hint[x].token == row_token) break;
-                    asm volatile("nop");
-                }
-                hint_ptr = &ws.me_hint[x];
-            }
+            const bool use_hint = p.is_p && (x > 0 || y > y0);
+            const MeHint *hint_ptr = use_hint ? &ws.me_hint[x] : nullptr;
+            const uint32_t hint_tok = use_hint ? row_token : 0u;
 
             cb_reserve_back(record_cb, 1);
             auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
@@ -276,7 +277,7 @@ extern "C" void h264enc_thread() {
                     int(ruv_stride),
                 };
                 analyze_p(ws.pixels, slot.record, rv, above_ptr, x ? &left : nullptr,
-                          mv_a_ptr, mv_b_ptr, mv_c_ptr, mv_d_ptr, int(p.qp), math, tl_ptr, hint_ptr);
+                          mv_a_ptr, mv_b_ptr, mv_c_ptr, mv_d_ptr, int(p.qp), math, tl_ptr, hint_ptr, hint_tok);
             }
             left = slot.record.edge;
             left_mv = slot.record.motion;

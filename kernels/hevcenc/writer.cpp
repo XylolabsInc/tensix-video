@@ -49,7 +49,10 @@ inline void copy_luma_16x16(uint8_t *dst, const uint8_t *src, unsigned stride) {
 extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
     const Picture p = picture_args();
     const auto slots = dram(record_buffer), recon = dram(recon_buffer);
+    cb_wait_front(scratch_cb, 1);
+    invalidate_l1_cache();
     auto &ws = *reinterpret_cast<WorkerScratch *>(aligned_slot(get_read_ptr(scratch_cb)));
+    cb_pop_front(scratch_cb, 1);
     VisibleRows visible{};
     bool aborted = false;
     const unsigned row0 = arg(slice_row0), row1 = arg(slice_row1);

@@ -144,6 +144,14 @@ extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
     const uint32_t start_wall = wall_units(), budget = arg(wait_unit);
     cb_reserve_back(scratch_cb, 1);
     auto &ws = *reinterpret_cast<WorkerScratch *>(aligned_slot(get_write_ptr(scratch_cb)));
+    const unsigned cols = p.cols();
+    if (p.is_p) {
+        ws.me_row_seq = 0u;
+        ws.me_row_ack = 0u;
+        for (unsigned i = 0; i < cols; ++i) ws.me_hint[i].token = 0u;
+    }
+    asm volatile("fence" ::: "memory");
+    cb_push_back(scratch_cb, 1);
     read_bytes(rc_buf, 0, &ws.rc, sizeof(ws.rc));
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -151,7 +159,6 @@ extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
 
     TileMath math;
     const unsigned row0 = arg(slice_row0), row1 = arg(slice_row1);
-    const unsigned cols = p.cols();
     const unsigned dep_bytes = p.is_p ? (3 * dma_alignment) : (2 * dma_alignment);
     bool aborted = false;
 
@@ -261,15 +268,9 @@ extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
 
             copy_ctu_source_from_strip(p, x, ws);
 
-            const MeHint *hint_ptr = nullptr;
-            if (p.is_p && (x > 0 || y > row0)) {
-                for (;;) {
-                    invalidate_l1_cache();
-                    if (ws.me_hint[x].token == row_token) break;
-                    asm volatile("nop");
-                }
-                hint_ptr = &ws.me_hint[x];
-            }
+            const bool use_hint = p.is_p && (x > 0 || y > row0);
+            const MeHint *hint_ptr = use_hint ? &ws.me_hint[x] : nullptr;
+            const uint32_t hint_tok = use_hint ? row_token : 0u;
 
             cb_reserve_back(record_cb, 1);
             auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
@@ -285,7 +286,7 @@ extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
                     int(ry_stride),
                     int(ruv_stride),
                 };
-                analyze_ctu_p(ws.pixels, slot.record, rv, ws.nb, int(p.qp), math, hint_ptr);
+                analyze_ctu_p(ws.pixels, slot.record, rv, ws.nb, int(p.qp), math, hint_ptr, hint_tok);
             }
 
             for (int i = 0; i < 16; ++i) left_y[i] = slot.record.pixels[i * 16 + 15];

@@ -221,13 +221,13 @@ class Vp9V3SFPU(InstructionStream):
         self.rot_idct(x[5], x[2], 11585, 11585, r14=True)
         self.rot_idct(x[1], x[6], 11585, 11585, r14=True)
 
-    def _build_fwd_row(self, is_adst):
+    def _build_fwd_row(self, is_adst, face_off=0):
         x = [TEMP + i for i in range(8)]
         if not is_adst:
             perm = (0, 4, 2, 6, 1, 5, 3, 7)
             for i in range(8):
-                self.load(0, INPUT + i)
-                self.load(1, INPUT + 8 + i)
+                self.load(0, INPUT + face_off + i)
+                self.load(1, INPUT + face_off + 8 + i)
                 self.subtract_from(1, 0)
                 self.shift(1, 1, 3, signed=True)
                 self.store(1, x[perm[i]])
@@ -237,8 +237,8 @@ class Vp9V3SFPU(InstructionStream):
             # x7=in0, x3=-in1, x1=in2, x5=-in3, x2=in4, x6=-in5, x4=in6, x0=-in7
             perm = (7, 3, 1, 5, 2, 6, 4, 0)
             for i in range(8):
-                self.load(0, INPUT + i)
-                self.load(1, INPUT + 8 + i)
+                self.load(0, INPUT + face_off + i)
+                self.load(1, INPUT + face_off + 8 + i)
                 self.subtract_from(1, 0)
                 self.shift(1, 1, 3, signed=True)
                 if i & 1:
@@ -250,21 +250,21 @@ class Vp9V3SFPU(InstructionStream):
             self.load(0, x[i])
             self.offset(0, 0, 2)
             self.shift(0, 0, -2, signed=True)
-            self.store(0, INPUT + i)
+            self.store(0, INPUT + face_off + i)
 
-    def _build_fwd_col_q_dq(self, is_adst):
+    def _build_fwd_col_q_dq(self, is_adst, face_off=0):
         x = [TEMP + i for i in range(8)]
         if not is_adst:
             perm = (0, 4, 2, 6, 1, 5, 3, 7)
             for i in range(8):
-                self.load(0, INPUT + i)
+                self.load(0, INPUT + face_off + i)
                 self.store(0, x[perm[i]])
             self.immediate(7, 8192)
             self.fdct8_inplace(x)
         else:
             perm = (7, 3, 1, 5, 2, 6, 4, 0)
             for i in range(8):
-                self.load(0, INPUT + i)
+                self.load(0, INPUT + face_off + i)
                 if i & 1:
                     self.subtract_from(0, ZERO)
                 self.store(0, x[perm[i]])
@@ -296,7 +296,7 @@ class Vp9V3SFPU(InstructionStream):
             self.bitand(4, 6)                       # R4 = mag_adj & sign_mask
             self.shift(4, 4, 1, signed=True)
             self.subtract_from(4, 6)                # R4 = signed_level
-            self.store(4, OUTPUT + i)
+            self.store(4, OUTPUT + face_off + i)
 
             # Dequant: dq = signed_level * step
             self.load(1, PRED + i)
@@ -307,12 +307,12 @@ class Vp9V3SFPU(InstructionStream):
             self.add(2, 3)
             self.shift(2, 2, 23, signed=False)
             self.add(5, 2)
-            self.store(5, INPUT + i)
+            self.store(5, INPUT + face_off + i)
 
-    def _build_inv_row(self, is_adst):
+    def _build_inv_row(self, is_adst, face_off=0):
         x = [TEMP + i for i in range(8)]
         for i in range(8):
-            self.load(0, INPUT + i)
+            self.load(0, INPUT + face_off + i)
             self.store(0, x[i])
         self.immediate(7, 8192)
         if not is_adst:
@@ -320,7 +320,7 @@ class Vp9V3SFPU(InstructionStream):
             order = (0, 4, 2, 6, 1, 5, 3, 7)
             for i in range(8):
                 self.load(0, x[order[i]])
-                self.store(0, INPUT + i)
+                self.store(0, INPUT + face_off + i)
         else:
             self.iadst8_inplace(x)
             order = (7, 3, 1, 5, 2, 6, 4, 0)
@@ -328,12 +328,12 @@ class Vp9V3SFPU(InstructionStream):
                 self.load(0, x[order[i]])
                 if i & 1:
                     self.subtract_from(0, ZERO)
-                self.store(0, INPUT + i)
+                self.store(0, INPUT + face_off + i)
 
-    def _build_inv_col_recon(self, is_adst):
+    def _build_inv_col_recon(self, is_adst, face_off=0):
         x = [TEMP + i for i in range(8)]
         for i in range(8):
-            self.load(0, INPUT + i)
+            self.load(0, INPUT + face_off + i)
             self.store(0, x[i])
         self.immediate(7, 8192)
         if not is_adst:
@@ -350,7 +350,7 @@ class Vp9V3SFPU(InstructionStream):
                 self.subtract_from(0, ZERO)
             self.offset(0, 0, 16)
             self.shift(0, 0, -5, signed=True)
-            self.load(1, INPUT + 8 + i)
+            self.load(1, INPUT + face_off + 8 + i)
             self.add(0, 1)
             self.offset(1, 0, -255)
             self.absolute(0, 0)
@@ -358,21 +358,25 @@ class Vp9V3SFPU(InstructionStream):
             self.subtract_from(1, 0)
             self.offset(1, 1, 255)
             self.shift(1, 1, -1, signed=True)
-            self.store(1, OUTPUT + 8 + i)
+            self.store(1, OUTPUT + face_off + 8 + i)
 
-    def build_fdct8_row(self):      self._build_fwd_row(False)
-    def build_fadst8_row(self):     self._build_fwd_row(True)
-    def build_fdct8_col_q_dq(self): self._build_fwd_col_q_dq(False)
-    def build_fadst8_col_q_dq(self):self._build_fwd_col_q_dq(True)
-    def build_idct8_row(self):      self._build_inv_row(False)
-    def build_iadst8_row(self):     self._build_inv_row(True)
-    def build_idct8_col_recon(self):self._build_inv_col_recon(False)
-    def build_iadst8_col_recon(self):self._build_inv_col_recon(True)
+    def build_fdct8_row(self):          self._build_fwd_row(False, 0)
+    def build_fadst8_row(self):         self._build_fwd_row(True, 0)
+    def build_fdct8_col_q_dq(self):     self._build_fwd_col_q_dq(False, 0)
+    def build_fadst8_col_q_dq(self):    self._build_fwd_col_q_dq(True, 0)
+    def build_idct8_row(self):          self._build_inv_row(False, 0)
+    def build_iadst8_row(self):         self._build_inv_row(True, 0)
+    def build_idct8_col_recon(self):    self._build_inv_col_recon(False, 0)
+    def build_iadst8_col_recon(self):   self._build_inv_col_recon(True, 0)
+    def build_fdct8_row_f2(self):       self._build_fwd_row(False, 16)
+    def build_fdct8_col_q_dq_f2(self):  self._build_fwd_col_q_dq(False, 16)
+    def build_idct8_row_f2(self):       self._build_inv_row(False, 16)
+    def build_idct8_col_recon_f2(self): self._build_inv_col_recon(False, 16)
 
 
 @lru_cache(maxsize=None)
 def program_image():
-    """Return packed SFPU instruction image with 8 directory entries (0..7)."""
+    """Return packed SFPU instruction image with 12 directory entries (0..7 Face 0, 8..11 Face 2 DCT)."""
     builders = (
         Vp9V3SFPU.build_fdct8_row,
         Vp9V3SFPU.build_fadst8_row,
@@ -382,6 +386,10 @@ def program_image():
         Vp9V3SFPU.build_iadst8_row,
         Vp9V3SFPU.build_idct8_col_recon,
         Vp9V3SFPU.build_iadst8_col_recon,
+        Vp9V3SFPU.build_fdct8_row_f2,
+        Vp9V3SFPU.build_fdct8_col_q_dq_f2,
+        Vp9V3SFPU.build_idct8_row_f2,
+        Vp9V3SFPU.build_idct8_col_recon_f2,
     )
     image = [0] * (2 * len(builders))
     for idx, fn in enumerate(builders):

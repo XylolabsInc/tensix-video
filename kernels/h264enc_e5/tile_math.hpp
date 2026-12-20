@@ -122,8 +122,9 @@ public:
             cm[i] = multiplier[chroma % 6][c];
             cd[i] = inverse_multiplier[chroma % 6][c] * chroma_fac;
         }
+        const RdoqLumaParams lp = make_rdoq_luma_params(luma, 341u);
         for (unsigned b = 0; b < 16; ++b)
-            rdoq_block_luma(record.ac[b], blocks[b], record.nz[b], 1, luma, 341u);
+            rdoq_block_luma_fast(record.ac[b], blocks[b], record.nz[b], 1, lp);
         for (unsigned b = 16; b < 24; ++b) {
             int *blk = blocks[b];
             int16_t *ac = record.ac[b];
@@ -148,8 +149,9 @@ public:
             cm[i] = multiplier[chroma % 6][c];
             cd[i] = inverse_multiplier[chroma % 6][c] * chroma_fac;
         }
+        const RdoqLumaParams lp = make_rdoq_luma_params(luma, 256u);
         for (unsigned b = 0; b < 16; ++b)
-            rdoq_block_luma(record.ac[b], blocks[b], record.nz[b], 0, luma, 256u);
+            rdoq_block_luma_fast(record.ac[b], blocks[b], record.nz[b], 0, lp);
         for (unsigned b = 16; b < 24; ++b) {
             int *blk = blocks[b];
             int16_t *ac = record.ac[b];

@@ -253,11 +253,24 @@ static inline uint32_t est_bits_lvl(const int16_t *lvl, unsigned n) {
     return bits;
 }
 
-/* 1-handshake fused 2D 8x8 SFPU batch using in-DST transpose_dest (1..4 blocks, 100% bit-exact). */
+static inline void vp9v3_copy_8x8_strided(uint8_t * __restrict dst, unsigned d_str,
+                                          const uint8_t * __restrict src, unsigned s_str) {
+    if (d_str == 8u && s_str == 8u) {
+        memcpy(dst, src, 64u);
+    } else {
+        for (unsigned r = 0u; r < 8u; ++r) memcpy(dst + r * d_str, src + r * s_str, 8u);
+    }
+}
+
+/* 1-handshake dual-face fused 2D 8x8 SFPU batch using in-DST transpose_dest (1..8 blocks, 100% bit-exact). */
 static __attribute__((noinline)) void vp9v3_sfpu_tx8_batch(
-    unsigned n_blk, const uint8_t *const src_b[4], const uint8_t *const pred_b[4],
-    unsigned tx_type, uint32_t lambda, int16_t *const lvl_b[4], uint8_t *const rec_b[4],
-    uint32_t nz_out[4])
+    unsigned n_blk,
+    const uint8_t *const src_b[8], uint32_t src_str16_mask,
+    const uint8_t *const pred_b[8], uint32_t pred_str16_mask,
+    unsigned tx_type, uint32_t lambda,
+    int16_t *const lvl_b[8],
+    uint8_t *const rec_b[8], uint32_t rec_str16_mask,
+    uint32_t nz_out[8], uint32_t sse_out[8], uint32_t bits_out[8])
 {
     static constexpr uint16_t kOff[8] = { 0u, 1u, 64u, 65u, 128u, 129u, 192u, 193u };
     static constexpr uint16_t g0_lb[8] = { 0u, 16u, 4u, 20u, 8u, 24u, 12u, 28u };
@@ -266,28 +279,48 @@ static __attribute__((noinline)) void vp9v3_sfpu_tx8_batch(
 
     uint32_t r_adst = (tx_type == 2u || tx_type == 3u) ? 1u : 0u;
     uint32_t c_adst = (tx_type == 1u || tx_type == 3u) ? 1u : 0u;
-    uint32_t sse_skip[4] = {0u, 0u, 0u, 0u};
+    uint32_t sse_skip[8];
+    uint8_t act_idx[8];
+    unsigned n_act = 0u;
     const uint64_t blk_min_cost = static_cast<uint64_t>(lambda) * 6ULL;
-    uint32_t active_mask = 0u;
     for (unsigned b = 0u; b < n_blk; ++b) {
-        uint32_t ss = sse_u8(src_b[b], pred_b[b], 64u);
-        sse_skip[b] = ss;
-        if (static_cast<uint64_t>(ss) > blk_min_cost) {
-            active_mask |= (1u << b);
-        } else {
-            memset(lvl_b[b], 0, 64u * sizeof(int16_t));
-            memcpy(rec_b[b], pred_b[b], 64u);
-            nz_out[b] = 0u;
-        }
-    }
-    if (active_mask == 0u) return;
-
-    int32_t * __restrict in0 = produce_tile(0);
-    for (unsigned b = 0u; b < n_blk; ++b) {
-        if (((active_mask >> b) & 1u) == 0u) continue;
+        const unsigned s_str = ((src_str16_mask >> b) & 1u) ? 16u : 8u;
+        const unsigned p_str = ((pred_str16_mask >> b) & 1u) ? 16u : 8u;
+        const unsigned r_str = ((rec_str16_mask >> b) & 1u) ? 16u : 8u;
         const uint8_t * __restrict sb = src_b[b];
         const uint8_t * __restrict pb = pred_b[b];
-        const unsigned bo = gb_in[b];
+        uint32_t ss = 0u;
+        for (unsigned r = 0u; r < 8u; ++r) {
+            for (unsigned c = 0u; c < 8u; c += 4u) {
+                int32_t d0 = static_cast<int32_t>(sb[c + 0u]) - static_cast<int32_t>(pb[c + 0u]);
+                int32_t d1 = static_cast<int32_t>(sb[c + 1u]) - static_cast<int32_t>(pb[c + 1u]);
+                int32_t d2 = static_cast<int32_t>(sb[c + 2u]) - static_cast<int32_t>(pb[c + 2u]);
+                int32_t d3 = static_cast<int32_t>(sb[c + 3u]) - static_cast<int32_t>(pb[c + 3u]);
+                ss += static_cast<uint32_t>(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
+            }
+            sb += s_str; pb += p_str;
+        }
+        sse_skip[b] = ss;
+        if (static_cast<uint64_t>(ss) > blk_min_cost) {
+            act_idx[n_act++] = static_cast<uint8_t>(b);
+        } else {
+            memset(lvl_b[b], 0, 64u * sizeof(int16_t));
+            vp9v3_copy_8x8_strided(rec_b[b], r_str, pred_b[b], p_str);
+            nz_out[b] = 0u;
+            sse_out[b] = ss;
+            bits_out[b] = 2u;
+        }
+    }
+    if (n_act == 0u) return;
+
+    int32_t * __restrict in0 = produce_tile(0);
+    for (unsigned slot = 0u; slot < n_act; ++slot) {
+        const unsigned b = act_idx[slot];
+        const unsigned s_str = ((src_str16_mask >> b) & 1u) ? 16u : 8u;
+        const unsigned p_str = ((pred_str16_mask >> b) & 1u) ? 16u : 8u;
+        const uint8_t * __restrict sb = src_b[b];
+        const uint8_t * __restrict pb = pred_b[b];
+        const unsigned bo = ((slot & 4u) ? 512u : 0u) + gb_in[slot & 3u];
         for (unsigned r = 0u; r < 8u; ++r) {
             int32_t * __restrict ds = in0 + bo + g0_lb[r];
             int32_t * __restrict dp = ds + 256u;
@@ -295,18 +328,21 @@ static __attribute__((noinline)) void vp9v3_sfpu_tx8_batch(
             ds[128] = sb[4]; ds[129] = sb[5]; ds[192] = sb[6]; ds[193] = sb[7];
             dp[0]   = pb[0]; dp[1]   = pb[1]; dp[64]  = pb[2]; dp[65]  = pb[3];
             dp[128] = pb[4]; dp[129] = pb[5]; dp[192] = pb[6]; dp[193] = pb[7];
-            sb += 8u; pb += 8u;
+            sb += s_str; pb += p_str;
         }
     }
     fence_memory();
     cb_push_back(0, 1);
-    send_cmd((r_adst << 1) | c_adst);
+    send_cmd(((n_act > 4u) ? 4u : 0u) | (r_adst << 1) | c_adst);
 
     const int32_t * __restrict out = consume_tile(16);
-    for (unsigned b = 0u; b < n_blk; ++b) {
-        if (((active_mask >> b) & 1u) == 0u) continue;
+    for (unsigned slot = 0u; slot < n_act; ++slot) {
+        const unsigned b = act_idx[slot];
+        const unsigned s_str = ((src_str16_mask >> b) & 1u) ? 16u : 8u;
+        const unsigned p_str = ((pred_str16_mask >> b) & 1u) ? 16u : 8u;
+        const unsigned r_str = ((rec_str16_mask >> b) & 1u) ? 16u : 8u;
         int16_t * __restrict lb = lvl_b[b];
-        const unsigned bo = gb_out[b];
+        const unsigned bo = ((slot & 4u) ? 512u : 0u) + gb_out[slot & 3u];
         uint32_t nz = 0u, nb = 0u;
         for (unsigned r = 0u; r < 8u; ++r) {
             const int32_t * __restrict sr = out + kOff[r] + bo;
@@ -317,23 +353,24 @@ static __attribute__((noinline)) void vp9v3_sfpu_tx8_batch(
                 if (lv != 0) {
                     ++nz;
                     uint32_t mag = static_cast<uint32_t>(lv < 0 ? -lv : lv);
-                    uint32_t bits = 3u;
-                    if (mag <= 3u) bits += mag;
-                    else { uint32_t t = mag, l2 = 0u; while (t >= 2u) { t >>= 1; ++l2; } bits += 4u + l2; }
-                    nb += bits;
+                    nb += 3u + (mag <= 3u ? mag : (4u + (31u - static_cast<uint32_t>(__builtin_clz(mag)))));
                 }
             }
         }
         if (nz == 0u) {
-            memcpy(rec_b[b], pred_b[b], 64u);
+            vp9v3_copy_8x8_strided(rec_b[b], r_str, pred_b[b], p_str);
             nz_out[b] = 0u;
+            sse_out[b] = sse_skip[b];
+            bits_out[b] = 2u;
             continue;
         }
         if (static_cast<uint64_t>(sse_skip[b]) <=
             static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nb + 2u)) {
             memset(lb, 0, 64u * sizeof(int16_t));
-            memcpy(rec_b[b], pred_b[b], 64u);
+            vp9v3_copy_8x8_strided(rec_b[b], r_str, pred_b[b], p_str);
             nz_out[b] = 0u;
+            sse_out[b] = sse_skip[b];
+            bits_out[b] = 2u;
             continue;
         }
         const uint8_t * __restrict sb = src_b[b];
@@ -341,8 +378,8 @@ static __attribute__((noinline)) void vp9v3_sfpu_tx8_batch(
         uint32_t sse_coded = 0u;
         for (unsigned r = 0u; r < 8u; ++r) {
             const int32_t * __restrict rr_in = out + 256u + kOff[r] + bo;
-            uint8_t * __restrict rr = rb + r * 8u;
-            const uint8_t * __restrict ss = sb + r * 8u;
+            uint8_t * __restrict rr = rb + r * r_str;
+            const uint8_t * __restrict ss = sb + r * s_str;
             for (unsigned c = 0u; c < 8u; ++c) {
                 uint8_t rv = static_cast<uint8_t>(rr_in[g0_lb[c]]);
                 rr[c] = rv;
@@ -353,10 +390,14 @@ static __attribute__((noinline)) void vp9v3_sfpu_tx8_batch(
         if (static_cast<uint64_t>(sse_skip[b]) <=
             static_cast<uint64_t>(sse_coded) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nb + 2u)) {
             memset(lb, 0, 64u * sizeof(int16_t));
-            memcpy(rb, pred_b[b], 64u);
+            vp9v3_copy_8x8_strided(rb, r_str, pred_b[b], p_str);
             nz_out[b] = 0u;
+            sse_out[b] = sse_skip[b];
+            bits_out[b] = 2u;
         } else {
             nz_out[b] = nz;
+            sse_out[b] = sse_coded;
+            bits_out[b] = nb + 2u;
         }
     }
     cb_pop_front(16, 1);
@@ -741,62 +782,90 @@ static __attribute__((noinline, optimize("Os"))) void eval_b16_v3(
                               (c_mode[i] == VP9V3_MODE_NEAR) ? 3u : (3u + vp9v3_est_mv_diff_bits(c_mv[i], base[0], allow_hp));
                 uint64_t pen = static_cast<uint64_t>(lambda) * static_cast<uint64_t>(mb + 2u);
                 if (pen >= best->cost) continue;
-                vp9v3_mc_luma_win(ws->u.enc.py, 16u, 16u, ws->rw.y, lx0, ly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
-                uint32_t sse_y = sse_u8(sy, ws->u.enc.py, 256u);
+                int int_y = ((c_mv[i].row | c_mv[i].col) & 7) == 0;
+                int by_y = static_cast<int>(ly0) + 19 + (c_mv[i].row >> 3);
+                int bx_y = static_cast<int>(lx0) + 19 + (c_mv[i].col >> 3);
+                uint32_t sse_y;
+                if (int_y) {
+                    sse_y = sse_rect_u8(sy, 16u, ws->rw.y + by_y * 104 + bx_y, 104u, 16u);
+                } else {
+                    vp9v3_mc_luma_win(ws->u.enc.py, 16u, 16u, ws->rw.y, lx0, ly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
+                    sse_y = sse_u8(sy, ws->u.enc.py, 256u);
+                }
                 if (static_cast<uint64_t>(sse_y) + pen >= best->cost) continue;
-                vp9v3_mc_chroma_win(ws->u.enc.pu, 8u, 8u, ws->rw.u, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
-                vp9v3_mc_chroma_win(ws->u.enc.pv, 8u, 8u, ws->rw.v, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
-                uint32_t sse_uv = sse_u8(su, ws->u.enc.pu, 64u) + sse_u8(sv, ws->u.enc.pv, 64u);
+                int int_uv = ((c_mv[i].row | c_mv[i].col) & 15) == 0;
+                int by_c = static_cast<int>(cly0) + 11 + (c_mv[i].row >> 4);
+                int bx_c = static_cast<int>(clx0) + 11 + (c_mv[i].col >> 4);
+                uint32_t sse_uv;
+                if (int_uv) {
+                    sse_uv = sse_rect_u8(su, 8u, ws->rw.u + by_c * 56 + bx_c, 56u, 8u)
+                           + sse_rect_u8(sv, 8u, ws->rw.v + by_c * 56 + bx_c, 56u, 8u);
+                } else {
+                    vp9v3_mc_chroma_win(ws->u.enc.pu, 8u, 8u, ws->rw.u, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
+                    vp9v3_mc_chroma_win(ws->u.enc.pv, 8u, 8u, ws->rw.v, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
+                    sse_uv = sse_u8(su, ws->u.enc.pu, 64u) + sse_u8(sv, ws->u.enc.pv, 64u);
+                }
                 uint32_t sse = sse_y + sse_uv;
                 uint64_t cost = static_cast<uint64_t>(sse) + pen;
                 if (cost < best->cost) {
                     best->cost = cost; win_mbits = mb; win_mode = c_mode[i]; win_mv = c_mv[i];
                     win_skip_y_sse = sse_y; win_skip_uv_sse = sse_uv;
                     best->ref = VP9V3_REF_LAST; best->mode = win_mode; best->skip = 1u; best->tx_size = VP9V3_TX8; best->mv = win_mv;
-                    memcpy(best->ry, ws->u.enc.py, 256u); memcpy(best->ru, ws->u.enc.pu, 64u); memcpy(best->rv, ws->u.enc.pv, 64u);
+                    if (int_y) {
+                        for (unsigned r = 0u; r < 16u; ++r) memcpy(best->ry + r * 16u, ws->rw.y + (by_y + static_cast<int>(r)) * 104 + bx_y, 16u);
+                    } else {
+                        memcpy(best->ry, ws->u.enc.py, 256u);
+                    }
+                    if (int_uv) {
+                        for (unsigned r = 0u; r < 8u; ++r) {
+                            memcpy(best->ru + r * 8u, ws->rw.u + (by_c + static_cast<int>(r)) * 56 + bx_c, 8u);
+                            memcpy(best->rv + r * 8u, ws->rw.v + (by_c + static_cast<int>(r)) * 56 + bx_c, 8u);
+                        }
+                    } else {
+                        memcpy(best->ru, ws->u.enc.pu, 64u); memcpy(best->rv, ws->u.enc.pv, 64u);
+                    }
                     memset(best->ly, 0, sizeof(best->ly)); memset(best->lu, 0, sizeof(best->lu)); memset(best->lv, 0, sizeof(best->lv));
                 }
             }
         }
-        /* Coded residual on winning MV (exact lower bound: coded adds >= 17 bits over skip). */
+        /* Coded residual on winning MV: single dual-face 6-block SFPU batch (4 Y + U + V), zero repack memcpy! */
         if (static_cast<uint64_t>(win_skip_y_sse + win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 17ULL) {
-            const uint8_t *sp[4], *pp[4]; int16_t *lp[4]; uint8_t *rp[4]; uint32_t nzo[4];
-            uint32_t nz = 0u, bits = win_mbits + 3u;
-            if (static_cast<uint64_t>(win_skip_y_sse) > static_cast<uint64_t>(lambda) * 6ULL) {
+            const uint8_t *sp[8], *pp[8]; int16_t *lp[8]; uint8_t *rp[8];
+            uint32_t nzo[8], sseo[8], bito[8];
+            unsigned nb_blk = 0u;
+            uint32_t s_mask = 0u;
+            uint32_t nz = 0u, bits = win_mbits + 3u, sse = 0u;
+            int do_y = (static_cast<uint64_t>(win_skip_y_sse) > static_cast<uint64_t>(lambda) * 6ULL);
+            int do_uv = (static_cast<uint64_t>(win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 6ULL);
+            if (do_y) {
                 for (unsigned b = 0u; b < 4u; ++b) {
                     unsigned dy = b >> 1, dx = b & 1u;
-                    for (unsigned r = 0u; r < 8u; ++r) {
-                        memcpy(ws->u.enc.sb8[b] + r * 8u, sy + (dy * 8u + r) * 16u + dx * 8u, 8u);
-                        memcpy(ws->u.enc.pb8[b] + r * 8u, best->ry + (dy * 8u + r) * 16u + dx * 8u, 8u);
-                    }
-                    sp[b] = ws->u.enc.sb8[b]; pp[b] = ws->u.enc.pb8[b]; lp[b] = ws->u.enc.cly[dy][dx]; rp[b] = ws->u.enc.rb8[b];
-                }
-                vp9v3_sfpu_tx8_batch(4u, sp, pp, 0u, lambda, lp, rp, nzo);
-                nz = nzo[0] + nzo[1] + nzo[2] + nzo[3];
-                for (unsigned b = 0u; b < 4u; ++b) {
-                    unsigned dy = b >> 1, dx = b & 1u;
-                    bits += nzo[b] ? est_bits_lvl(ws->u.enc.cly[dy][dx], 64u) : 2u;
-                    for (unsigned r = 0u; r < 8u; ++r) memcpy(ws->u.enc.cry + (dy * 8u + r) * 16u + dx * 8u, ws->u.enc.rb8[b] + r * 8u, 8u);
+                    unsigned off = dy * 128u + dx * 8u;
+                    sp[nb_blk] = sy + off; pp[nb_blk] = best->ry + off;
+                    lp[nb_blk] = ws->u.enc.cly[dy][dx]; rp[nb_blk] = ws->u.enc.cry + off;
+                    s_mask |= (1u << nb_blk);
+                    ++nb_blk;
                 }
             } else {
                 memset(ws->u.enc.cly, 0, sizeof(ws->u.enc.cly));
                 memcpy(ws->u.enc.cry, best->ry, 256u);
-                bits += 8u;
+                bits += 8u; sse += win_skip_y_sse;
             }
-            if (static_cast<uint64_t>(win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 6ULL &&
-                (nz != 0u || static_cast<uint64_t>(win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 17ULL)) {
-                sp[0] = su; pp[0] = best->ru; lp[0] = ws->u.enc.clu; rp[0] = ws->u.enc.cru;
-                sp[1] = sv; pp[1] = best->rv; lp[1] = ws->u.enc.clv; rp[1] = ws->u.enc.crv;
-                vp9v3_sfpu_tx8_batch(2u, sp, pp, 0u, lambda, lp, rp, nzo);
-                nz += nzo[0] + nzo[1];
-                bits += (nzo[0] ? est_bits_lvl(ws->u.enc.clu, 64u) : 2u) + (nzo[1] ? est_bits_lvl(ws->u.enc.clv, 64u) : 2u);
+            if (do_uv) {
+                sp[nb_blk] = su; pp[nb_blk] = best->ru; lp[nb_blk] = ws->u.enc.clu; rp[nb_blk] = ws->u.enc.cru; ++nb_blk;
+                sp[nb_blk] = sv; pp[nb_blk] = best->rv; lp[nb_blk] = ws->u.enc.clv; rp[nb_blk] = ws->u.enc.crv; ++nb_blk;
             } else {
                 memset(ws->u.enc.clu, 0, 128u); memset(ws->u.enc.clv, 0, 128u);
                 memcpy(ws->u.enc.cru, best->ru, 64u); memcpy(ws->u.enc.crv, best->rv, 64u);
-                bits += 4u;
+                bits += 4u; sse += win_skip_uv_sse;
+            }
+            if (nb_blk) {
+                vp9v3_sfpu_tx8_batch(nb_blk, sp, s_mask, pp, s_mask, 0u, lambda, lp, rp, s_mask, nzo, sseo, bito);
+                for (unsigned b = 0u; b < nb_blk; ++b) {
+                    nz += nzo[b]; sse += sseo[b]; bits += bito[b];
+                }
             }
             if (nz) {
-                uint32_t sse = sse_u8(sy, ws->u.enc.cry, 256u) + sse_u8(su, ws->u.enc.cru, 64u) + sse_u8(sv, ws->u.enc.crv, 64u);
                 uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(bits);
                 if (cost < best->cost) {
                     best->cost = cost; best->ref = VP9V3_REF_LAST; best->mode = win_mode; best->skip = 0u; best->tx_size = VP9V3_TX8; best->mv = win_mv;
@@ -845,66 +914,50 @@ static __attribute__((noinline, optimize("Os"))) void eval_b16_v3(
     vp9v3_predict_nxn(8u, 0u, has_ab, has_lf, abu, lfu, 128u, ws->u.enc.pu);
     vp9v3_predict_nxn(8u, 0u, has_ab, has_lf, abv, lfv, 128u, ws->u.enc.pv);
     vp9v3_predict_nxn(8u, m, has_ab, has_lf, aby, lfy, tly, ws->u.enc.pb8[0]);
-    for (unsigned r = 0u; r < 8u; ++r) memcpy(ws->u.enc.sb8[0] + r * 8u, sy + r * 16u, 8u);
-    const uint8_t *sp[4], *pp[4]; int16_t *lp[4]; uint8_t *rp[4]; uint32_t nzo[4];
-    uint32_t nz_uv, bits_uv, nz_y = 0u, bits_y = 0u;
+    const uint8_t *sp[8], *pp[8]; int16_t *lp[8]; uint8_t *rp[8];
+    uint32_t nzo[8], sseo[8], bito[8];
+    uint32_t nz_uv, bits_uv, sse_uv_coded, nz_y = 0u, bits_y = 0u, sse_y = 0u;
     if (tx_type == 0u) {
-        /* Batch U + V + Y(0,0) in ONE 3-block SFPU handshake for DC_PRED (tx_type == DCT_DCT)! */
+        /* Batch U + V + Y(0,0) in ONE 3-block SFPU handshake (zero repack memcpy)! */
         sp[0] = su; pp[0] = ws->u.enc.pu; lp[0] = ws->u.enc.clu; rp[0] = ws->u.enc.cru;
         sp[1] = sv; pp[1] = ws->u.enc.pv; lp[1] = ws->u.enc.clv; rp[1] = ws->u.enc.crv;
-        sp[2] = ws->u.enc.sb8[0]; pp[2] = ws->u.enc.pb8[0]; lp[2] = ws->u.enc.cly[0][0]; rp[2] = ws->u.enc.rb8[0];
-        vp9v3_sfpu_tx8_batch(3u, sp, pp, 0u, lambda, lp, rp, nzo);
-        nz_uv = nzo[0] + nzo[1];
-        bits_uv = (nzo[0] ? est_bits_lvl(ws->u.enc.clu, 64u) : 2u) + (nzo[1] ? est_bits_lvl(ws->u.enc.clv, 64u) : 2u);
-        nz_y += nzo[2]; bits_y += nzo[2] ? est_bits_lvl(ws->u.enc.cly[0][0], 64u) : 2u;
+        sp[2] = sy; pp[2] = ws->u.enc.pb8[0]; lp[2] = ws->u.enc.cly[0][0]; rp[2] = ws->u.enc.cry;
+        vp9v3_sfpu_tx8_batch(3u, sp, 4u, pp, 0u, 0u, lambda, lp, rp, 4u, nzo, sseo, bito);
+        nz_uv = nzo[0] + nzo[1]; bits_uv = bito[0] + bito[1]; sse_uv_coded = sseo[0] + sseo[1];
+        nz_y += nzo[2]; bits_y += bito[2]; sse_y += sseo[2];
     } else {
         sp[0] = su; pp[0] = ws->u.enc.pu; lp[0] = ws->u.enc.clu; rp[0] = ws->u.enc.cru;
         sp[1] = sv; pp[1] = ws->u.enc.pv; lp[1] = ws->u.enc.clv; rp[1] = ws->u.enc.crv;
-        vp9v3_sfpu_tx8_batch(2u, sp, pp, 0u, lambda, lp, rp, nzo);
-        nz_uv = nzo[0] + nzo[1];
-        bits_uv = (nzo[0] ? est_bits_lvl(ws->u.enc.clu, 64u) : 2u) + (nzo[1] ? est_bits_lvl(ws->u.enc.clv, 64u) : 2u);
-        sp[0] = ws->u.enc.sb8[0]; pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[0][0]; rp[0] = ws->u.enc.rb8[0];
-        vp9v3_sfpu_tx8_batch(1u, sp, pp, tx_type, lambda, lp, rp, nzo);
-        nz_y += nzo[0]; bits_y += nzo[0] ? est_bits_lvl(ws->u.enc.cly[0][0], 64u) : 2u;
+        vp9v3_sfpu_tx8_batch(2u, sp, 0u, pp, 0u, 0u, lambda, lp, rp, 0u, nzo, sseo, bito);
+        nz_uv = nzo[0] + nzo[1]; bits_uv = bito[0] + bito[1]; sse_uv_coded = sseo[0] + sseo[1];
+        sp[0] = sy; pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[0][0]; rp[0] = ws->u.enc.cry;
+        vp9v3_sfpu_tx8_batch(1u, sp, 1u, pp, 0u, tx_type, lambda, lp, rp, 1u, nzo, sseo, bito);
+        nz_y += nzo[0]; bits_y += bito[0]; sse_y += sseo[0];
     }
-    uint32_t sse_uv_coded = sse_u8(su, ws->u.enc.cru, 64u) + sse_u8(sv, ws->u.enc.crv, 64u);
-    uint32_t sse_uv_skip  = sse_u8(su, ws->u.enc.pu,  64u) + sse_u8(sv, ws->u.enc.pv,  64u);
-    for (unsigned r = 0u; r < 8u; ++r) memcpy(ws->u.enc.cry + r * 16u, ws->u.enc.rb8[0] + r * 8u, 8u);
     /* Wavefront 1: (0,1) and (1,0) in parallel (2-block SFPU batch!) */
     {
         uint8_t l8_01[8];
         for (unsigned r = 0u; r < 8u; ++r) l8_01[r] = ws->u.enc.cry[r * 16u + 7u];
         vp9v3_predict_nxn(8u, m, has_ab, 1, aby + 8u, l8_01, has_ab ? aby[7] : 128u, ws->u.enc.pb8[0]);
         vp9v3_predict_nxn(8u, m, 1, has_lf, ws->u.enc.cry + 7u * 16u, lfy + 8u, has_lf ? lfy[7] : 128u, ws->u.enc.pb8[1]);
-        for (unsigned r = 0u; r < 8u; ++r) {
-            memcpy(ws->u.enc.sb8[0] + r * 8u, sy + r * 16u + 8u, 8u);
-            memcpy(ws->u.enc.sb8[1] + r * 8u, sy + (8u + r) * 16u, 8u);
-        }
-        sp[0] = ws->u.enc.sb8[0]; pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[0][1]; rp[0] = ws->u.enc.rb8[0];
-        sp[1] = ws->u.enc.sb8[1]; pp[1] = ws->u.enc.pb8[1]; lp[1] = ws->u.enc.cly[1][0]; rp[1] = ws->u.enc.rb8[1];
-        vp9v3_sfpu_tx8_batch(2u, sp, pp, tx_type, lambda, lp, rp, nzo);
-        nz_y += nzo[0] + nzo[1];
-        bits_y += (nzo[0] ? est_bits_lvl(ws->u.enc.cly[0][1], 64u) : 2u) + (nzo[1] ? est_bits_lvl(ws->u.enc.cly[1][0], 64u) : 2u);
-        for (unsigned r = 0u; r < 8u; ++r) {
-            memcpy(ws->u.enc.cry + r * 16u + 8u, ws->u.enc.rb8[0] + r * 8u, 8u);
-            memcpy(ws->u.enc.cry + (8u + r) * 16u, ws->u.enc.rb8[1] + r * 8u, 8u);
-        }
+        sp[0] = sy + 8u;   pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[0][1]; rp[0] = ws->u.enc.cry + 8u;
+        sp[1] = sy + 128u; pp[1] = ws->u.enc.pb8[1]; lp[1] = ws->u.enc.cly[1][0]; rp[1] = ws->u.enc.cry + 128u;
+        vp9v3_sfpu_tx8_batch(2u, sp, 3u, pp, 0u, tx_type, lambda, lp, rp, 3u, nzo, sseo, bito);
+        nz_y += nzo[0] + nzo[1]; bits_y += bito[0] + bito[1]; sse_y += sseo[0] + sseo[1];
     }
     /* Wavefront 2: (1,1) */
     {
         uint8_t l8_11[8];
         for (unsigned r = 0u; r < 8u; ++r) l8_11[r] = ws->u.enc.cry[(8u + r) * 16u + 7u];
         vp9v3_predict_nxn(8u, m, 1, 1, ws->u.enc.cry + 7u * 16u + 8u, l8_11, ws->u.enc.cry[7u * 16u + 7u], ws->u.enc.pb8[0]);
-        for (unsigned r = 0u; r < 8u; ++r) memcpy(ws->u.enc.sb8[0] + r * 8u, sy + (8u + r) * 16u + 8u, 8u);
-        sp[0] = ws->u.enc.sb8[0]; pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[1][1]; rp[0] = ws->u.enc.rb8[0];
-        vp9v3_sfpu_tx8_batch(1u, sp, pp, tx_type, lambda, lp, rp, nzo);
-        nz_y += nzo[0]; bits_y += nzo[0] ? est_bits_lvl(ws->u.enc.cly[1][1], 64u) : 2u;
-        for (unsigned r = 0u; r < 8u; ++r) memcpy(ws->u.enc.cry + (8u + r) * 16u + 8u, ws->u.enc.rb8[0] + r * 8u, 8u);
+        sp[0] = sy + 136u; pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[1][1]; rp[0] = ws->u.enc.cry + 136u;
+        vp9v3_sfpu_tx8_batch(1u, sp, 1u, pp, 0u, tx_type, lambda, lp, rp, 1u, nzo, sseo, bito);
+        nz_y += nzo[0]; bits_y += bito[0]; sse_y += sseo[0];
     }
 
     uint32_t is_skip = (nz_y == 0u && nz_uv == 0u);
     uint32_t mb = is_key ? 3u : 8u;
-    uint32_t sse = sse_u8(sy, ws->u.enc.cry, 256u) + (is_skip ? sse_uv_skip : sse_uv_coded);
+    uint32_t sse = sse_y + sse_uv_coded;
     uint32_t bits = mb + (is_skip ? 1u : (bits_y + bits_uv + 2u));
     uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(bits);
     if (cost < best->cost) {
@@ -975,15 +1028,15 @@ static __attribute__((noinline, optimize("Os"))) void eval_b8_v3(
         if (static_cast<uint64_t>(win_skip_y_sse + win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 11ULL) {
             uint8_t cry[64], cru[16], crv[16];
             int16_t cly[64], clu[16], clv[16];
-            uint32_t nz = 0u;
+            uint32_t nz = 0u, sse_y_c = win_skip_y_sse, bits_y_c = 2u;
             if (static_cast<uint64_t>(win_skip_y_sse) > static_cast<uint64_t>(lambda) * 6ULL) {
-                const uint8_t *sp[4] = {sy, nullptr, nullptr, nullptr};
-                const uint8_t *pp[4] = {best->ry, nullptr, nullptr, nullptr};
-                int16_t *lp[4] = {cly, nullptr, nullptr, nullptr};
-                uint8_t *rp[4] = {cry, nullptr, nullptr, nullptr};
-                uint32_t nzo[4];
-                vp9v3_sfpu_tx8_batch(1u, sp, pp, 0u, lambda, lp, rp, nzo);
-                nz = nzo[0];
+                const uint8_t *sp[8] = {sy};
+                const uint8_t *pp[8] = {best->ry};
+                int16_t *lp[8] = {cly};
+                uint8_t *rp[8] = {cry};
+                uint32_t nzo[8], sseo[8], bito[8];
+                vp9v3_sfpu_tx8_batch(1u, sp, 0u, pp, 0u, 0u, lambda, lp, rp, 0u, nzo, sseo, bito);
+                nz = nzo[0]; sse_y_c = sseo[0]; bits_y_c = bito[0];
             } else {
                 memset(cly, 0, sizeof(cly));
                 memcpy(cry, best->ry, 64u);
@@ -997,8 +1050,8 @@ static __attribute__((noinline, optimize("Os"))) void eval_b8_v3(
                 memcpy(cru, best->ru, 16u); memcpy(crv, best->rv, 16u);
             }
             if (nz) {
-                uint32_t bits = win_mbits + 3u + est_bits_lvl(cly, 64u) + est_bits_lvl(clu, 16u) + est_bits_lvl(clv, 16u);
-                uint32_t sse = sse_u8(sy, cry, 64u) + sse_u8(su, cru, 16u) + sse_u8(sv, crv, 16u);
+                uint32_t bits = win_mbits + 3u + bits_y_c + est_bits_lvl(clu, 16u) + est_bits_lvl(clv, 16u);
+                uint32_t sse = sse_y_c + sse_u8(su, cru, 16u) + sse_u8(sv, crv, 16u);
                 uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(bits);
                 if (cost < best->cost) {
                     best->cost = cost; best->ref = VP9V3_REF_LAST; best->mode = win_mode; best->skip = 0u; best->tx_size = VP9V3_TX8; best->mv = win_mv;
@@ -1054,17 +1107,17 @@ static __attribute__((noinline, optimize("Os"))) void eval_b8_v3(
     unsigned m = best_im;
     unsigned tx_type = vp9v3_mode_tx_type(m);
     uint8_t cry[64]; int16_t cly[64];
-    const uint8_t *sp[4] = {sy, nullptr, nullptr, nullptr};
-    const uint8_t *pp[4] = {best_py, nullptr, nullptr, nullptr};
-    int16_t *lp[4] = {cly, nullptr, nullptr, nullptr};
-    uint8_t *rp[4] = {cry, nullptr, nullptr, nullptr};
-    uint32_t nzo[4];
-    vp9v3_sfpu_tx8_batch(1u, sp, pp, tx_type, lambda, lp, rp, nzo);
+    const uint8_t *sp[8] = {sy};
+    const uint8_t *pp[8] = {best_py};
+    int16_t *lp[8] = {cly};
+    uint8_t *rp[8] = {cry};
+    uint32_t nzo[8], sseo[8], bito[8];
+    vp9v3_sfpu_tx8_batch(1u, sp, 0u, pp, 0u, tx_type, lambda, lp, rp, 0u, nzo, sseo, bito);
     uint32_t nz_y = nzo[0];
-    uint32_t bits_y = est_bits_lvl(cly, 64u);
+    uint32_t bits_y = bito[0];
     uint32_t is_skip = (nz_y == 0u && nz_uv == 0u);
     uint32_t mb = is_key ? 3u : 8u;
-    uint32_t sse = sse_u8(sy, cry, 64u) + (is_skip ? sse_uv_skip : sse_uv_coded);
+    uint32_t sse = sseo[0] + (is_skip ? sse_uv_skip : sse_uv_coded);
     uint32_t bits = mb + (is_skip ? 1u : (bits_y + bits_uv + 2u));
     uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(bits);
     if (cost < best->cost) {

@@ -292,41 +292,60 @@ inline unsigned decimate_score_block(const int16_t *c, unsigned start) {
     return score;
 }
 
-inline void rdoq_block_luma(int16_t *ac, int *blk, uint8_t &nz_out, unsigned start,
-                            int qp, unsigned dz_1024) {
+struct RdoqLumaParams {
+    uint32_t lam, bias, qs2_c[3], ac_span[3];
+    int m_c[3], im_c[3], ac_bias[3];
+    unsigned shift, fshift;
+};
+
+inline RdoqLumaParams make_rdoq_luma_params(int qp, unsigned dz_1024) {
     static constexpr uint32_t e_num[3] = {64, 25, 40};
-    const uint32_t lam = h264_rdo_lambda[clamp_int(qp, 0, 51)];
-    const unsigned shift = 15u + unsigned(qp / 6);
-    const unsigned fshift = shift - 8u;
-    const uint32_t bias = dz_1024 << (shift - 10u);
+    RdoqLumaParams p;
+    p.lam = h264_rdo_lambda[clamp_int(qp, 0, 51)];
+    p.shift = 15u + unsigned(qp / 6);
+    p.fshift = p.shift - 8u;
+    p.bias = dz_1024 << (p.shift - 10u);
     const int power = 1 << (qp / 6);
     const int qm = qp % 6;
-    int m_c[3], im_c[3];
-    uint32_t qs2_c[3];
+    const uint32_t thr = (1u << p.shift) - p.bias;
     for (unsigned c = 0; c < 3; ++c) {
-        m_c[c] = multiplier[qm][c];
-        im_c[c] = inverse_multiplier[qm][c] * power;
-        qs2_c[c] = (((uint32_t(im_c[c]) * uint32_t(im_c[c])) >> 8) * e_num[c]) >> 6;
+        p.m_c[c] = multiplier[qm][c];
+        p.im_c[c] = inverse_multiplier[qm][c] * power;
+        p.qs2_c[c] = (((uint32_t(p.im_c[c]) * uint32_t(p.im_c[c])) >> 8) * e_num[c]) >> 6;
+        const uint32_t ac_min = (thr + uint32_t(p.m_c[c]) - 1u) / uint32_t(p.m_c[c]);
+        const int ab = int(ac_min) - 1;
+        p.ac_bias[c] = ab;
+        p.ac_span[c] = uint32_t(ab) << 1;
     }
-    int raw_c[16];
-    for (unsigned i = start; i < 16; ++i) raw_c[i] = blk[i];
+    return p;
+}
+
+inline void rdoq_block_luma_fast(int16_t * __restrict__ ac, int * __restrict__ blk,
+                                 uint8_t &nz_out, unsigned start, const RdoqLumaParams &p) {
+    static constexpr uint8_t zz_cls[16] = {
+        0, 2, 2, 0, 1, 0, 2, 2, 2, 2, 1, 0, 1, 2, 2, 1
+    };
     if (start) ac[0] = 0;
     unsigned nz = 0;
     int last_zz = -1;
     for (int zz = 15; zz >= int(start); --zz) {
         const unsigned i = h264_zigzag[zz];
-        const int v = raw_c[i];
-        if (!v) { ac[i] = 0; blk[i] = 0; continue; }
-        const unsigned pos = coefficient_class(i);
-        const uint32_t prod = uint32_t(magnitude(v)) * uint32_t(m_c[pos]);
-        int lv = level_bound(int((prod + bias) >> shift));
+        const int v = blk[i];
+        const unsigned pos = zz_cls[zz];
+        if (uint32_t(v + p.ac_bias[pos]) <= p.ac_span[pos]) {
+            ac[i] = 0;
+            blk[i] = 0;
+            continue;
+        }
+        const uint32_t prod = uint32_t(magnitude(v)) * uint32_t(p.m_c[pos]);
+        int lv = level_bound(int((prod + p.bias) >> p.shift));
         if (lv > 0) {
-            const int f256 = int(prod >> fshift);
+            const int f256 = int(prod >> p.fshift);
             const int diff256 = (f256 << 1) - ((2 * lv - 1) << 8);
             uint32_t d_bits = 1u;
             if (lv == 1)
                 d_bits = (last_zz < 0) ? (3u + unsigned(zz > 3 ? 2u : 1u)) : 3u;
-            if (diff256 <= 0 || uint32_t(diff256) * qs2_c[pos] <= ((lam * d_bits) << 8))
+            if (diff256 <= 0 || uint32_t(diff256) * p.qs2_c[pos] <= ((p.lam * d_bits) << 8))
                 --lv;
         }
         if (lv > 0) {
@@ -334,13 +353,19 @@ inline void rdoq_block_luma(int16_t *ac, int *blk, uint8_t &nz_out, unsigned sta
             const int slv = v < 0 ? -lv : lv;
             ac[i] = int16_t(slv);
             ++nz;
-            blk[i] = slv * im_c[pos];
+            blk[i] = slv * p.im_c[pos];
         } else {
             ac[i] = 0;
             blk[i] = 0;
         }
     }
     nz_out = uint8_t(nz);
+}
+
+inline void rdoq_block_luma(int16_t *ac, int *blk, uint8_t &nz_out, unsigned start,
+                            int qp, unsigned dz_1024) {
+    const RdoqLumaParams p = make_rdoq_luma_params(qp, dz_1024);
+    rdoq_block_luma_fast(ac, blk, nz_out, start, p);
 }
 
 // Reference search window for one macroblock (six-tap halo):
@@ -428,29 +453,33 @@ inline void inter_predict_luma_qpel(uint8_t *dst, const RefView &ref, int qmv_x,
     const uint8_t *base = ref.y + iy * S + ix;
 
     if (fx == 0 && fy == 0) {
-        for (int y = 0; y < 16; ++y) {
-            const uint8_t *row = base + y * S;
-            uint8_t *out = dst + y * 16;
-            for (int x = 0; x < 16; ++x) out[x] = row[x];
-        }
+        for (int y = 0; y < 16; ++y)
+            __builtin_memcpy(dst + y * 16, base + y * S, 16);
         return;
     }
     if (fy == 0) {
         if (fx == 2) {
             for (int y = 0; y < 16; ++y) {
-                const uint8_t *row = base + y * S;
+                const uint8_t *r = base + y * S - 2;
                 uint8_t *out = dst + y * 16;
-                for (int x = 0; x < 16; ++x)
-                    out[x] = clip_u8((six_tap_s(row + x, 1) + 16) >> 5);
+                int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4];
+                for (int x = 0; x < 16; ++x) {
+                    const int a5 = r[x + 5];
+                    out[x] = clip_u8(((a0 + a5) - 5 * (a1 + a4) + 20 * (a2 + a3) + 16) >> 5);
+                    a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                }
             }
         } else {
             const int xoff = (fx == 3) ? 1 : 0;
             for (int y = 0; y < 16; ++y) {
-                const uint8_t *row = base + y * S;
+                const uint8_t *r = base + y * S - 2;
                 uint8_t *out = dst + y * 16;
+                int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4];
                 for (int x = 0; x < 16; ++x) {
-                    const int b = clip_u8((six_tap_s(row + x, 1) + 16) >> 5);
-                    out[x] = uint8_t((int(row[x + xoff]) + b + 1) >> 1);
+                    const int a5 = r[x + 5];
+                    const int b = clip_u8(((a0 + a5) - 5 * (a1 + a4) + 20 * (a2 + a3) + 16) >> 5);
+                    out[x] = uint8_t(((xoff ? a3 : a2) + b + 1) >> 1);
+                    a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
                 }
             }
         }
@@ -458,20 +487,31 @@ inline void inter_predict_luma_qpel(uint8_t *dst, const RefView &ref, int qmv_x,
     }
     if (fx == 0) {
         if (fy == 2) {
-            for (int y = 0; y < 16; ++y) {
-                const uint8_t *row = base + y * S;
-                uint8_t *out = dst + y * 16;
-                for (int x = 0; x < 16; ++x)
-                    out[x] = clip_u8((six_tap_s(row + x, S) + 16) >> 5);
+            for (int x = 0; x < 16; ++x) {
+                const uint8_t *p = base - 2 * S + x;
+                int a0 = p[0], a1 = p[S], a2 = p[2 * S], a3 = p[3 * S], a4 = p[4 * S];
+                const uint8_t *np = p + 5 * S;
+                uint8_t *out = dst + x;
+                for (int y = 0; y < 16; ++y) {
+                    const int a5 = *np; np += S;
+                    *out = clip_u8(((a0 + a5) - 5 * (a1 + a4) + 20 * (a2 + a3) + 16) >> 5);
+                    out += 16;
+                    a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                }
             }
         } else {
-            const int yoff = (fy == 3) ? S : 0;
-            for (int y = 0; y < 16; ++y) {
-                const uint8_t *row = base + y * S;
-                uint8_t *out = dst + y * 16;
-                for (int x = 0; x < 16; ++x) {
-                    const int h = clip_u8((six_tap_s(row + x, S) + 16) >> 5);
-                    out[x] = uint8_t((int(row[x + yoff]) + h + 1) >> 1);
+            const int yoff = (fy == 3) ? 1 : 0;
+            for (int x = 0; x < 16; ++x) {
+                const uint8_t *p = base - 2 * S + x;
+                int a0 = p[0], a1 = p[S], a2 = p[2 * S], a3 = p[3 * S], a4 = p[4 * S];
+                const uint8_t *np = p + 5 * S;
+                uint8_t *out = dst + x;
+                for (int y = 0; y < 16; ++y) {
+                    const int a5 = *np; np += S;
+                    const int h = clip_u8(((a0 + a5) - 5 * (a1 + a4) + 20 * (a2 + a3) + 16) >> 5);
+                    *out = uint8_t(((yoff ? a3 : a2) + h + 1) >> 1);
+                    out += 16;
+                    a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
                 }
             }
         }

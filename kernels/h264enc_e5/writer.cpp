@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 #include "noc.hpp"
+#include "worker_scratch.hpp"
 
 namespace {
 using namespace h264enc;
@@ -33,26 +34,38 @@ struct alignas(dma_alignment) VisibleRows {
         noc_async_write_barrier();
     }
 };
+
+inline void copy_luma_16x16(uint8_t *dst, const uint8_t *src, unsigned stride) {
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto *sr = reinterpret_cast<const uint32_t *>(src + i * stride);
+        auto *dr = reinterpret_cast<uint32_t *>(dst + i * 16);
+        dr[0] = sr[0]; dr[1] = sr[1]; dr[2] = sr[2]; dr[3] = sr[3];
+    }
+}
 }  // namespace
 
 extern "C" void h264enc_thread() {
     const Picture p = picture_args();
     const auto slots = dram(record_buffer), recon = dram(recon_buffer);
+    auto &ws = *reinterpret_cast<WorkerScratch *>(aligned_slot(get_read_ptr(scratch_cb)));
     VisibleRows visible{};
     bool aborted = false;
     unsigned y0 = 0, y1 = p.rows();
     slice_row_bounds(p.rows(), arg(slice_id), arg(num_slices), y0, y1);
+    const unsigned cols = p.cols();
+
     for (unsigned y = y0 + arg(worker); y < y1 && !aborted; y += arg(workers)) {
-        for (unsigned x = 0; x < p.cols(); ++x) {
-            cb_wait_front(record_cb, 1);
+        unsigned flushed_x = 0;
+        auto flush_one = [&]() {
             invalidate_l1_cache();
             auto *slot = reinterpret_cast<Slot *>(aligned_slot(get_read_ptr(record_cb)));
             if (slot->ready == ready_abort) {
                 cb_pop_front(record_cb, 1);
                 aborted = true;
-                break;
+                return;
             }
-            const unsigned base = (y * p.cols() + x) * (slot_size / page_size);
+            const unsigned x = flushed_x;
+            const unsigned base = (y * cols + x) * (slot_size / page_size);
             const uint32_t addr = local(slot);
             noc_async_write_page(base, slots, addr);
             noc_async_write_page(base + 1, slots, addr + page_size);
@@ -63,10 +76,86 @@ extern "C" void h264enc_thread() {
 
             const unsigned index = x % group;
             visible.append(p, slot->record, index);
-            if (index + 1 == group || x + 1 == p.cols())
+            if (index + 1 == group || x + 1 == cols)
                 visible.flush(recon, p, x - index, y);
             cb_pop_front(record_cb, 1);
+            ++flushed_x;
+        };
+
+        if (!p.is_p) {
+            while (flushed_x < cols && !aborted) {
+                cb_wait_front(record_cb, 1);
+                flush_one();
+            }
+            continue;
         }
+
+        const uint32_t row_token = (p.tag << 12) | (y + 1u);
+        unsigned me_x = (y == y0) ? 1u : 0u;
+        bool me_started = false;
+        unsigned ry_stride = 0, src_stride = 0;
+        int me_qp = int(p.qp);
+        int prev_qx = 0, prev_qy = 0;
+        uint8_t src16[256];
+
+        auto drain_records = [&]() {
+            while (flushed_x < cols && !aborted && cb_pages_available_at_front(record_cb, 1))
+                flush_one();
+        };
+
+        while (flushed_x < cols && !aborted) {
+            drain_records();
+            if (flushed_x >= cols || aborted) break;
+
+            if (!me_started) {
+                invalidate_l1_cache();
+                if (ws.me_row_seq == row_token) {
+                    invalidate_l1_cache();
+                    ry_stride = ws.me_ry_stride;
+                    src_stride = ws.me_src_stride;
+                    me_qp = int(ws.me_qp);
+                    me_started = true;
+                } else {
+                    for (unsigned k = 0; k < 16; ++k) asm volatile("nop");
+                    continue;
+                }
+            }
+
+            if (me_x < cols) {
+                copy_luma_16x16(src16, ws.src_y + me_x * 16, src_stride);
+                const RefView rv{
+                    ws.ref_y + ref_luma_origin * ry_stride + ref_pad + me_x * 16,
+                    nullptr, nullptr, int(ry_stride), 0,
+                };
+                int qx = 0, qy = 0;
+                unsigned sad = 0;
+                const unsigned cur_me = me_x;
+                auto poll_cb = [&]() -> bool {
+                    drain_records();
+                    return aborted || flushed_x >= cols;
+                };
+                if (search_qpel_mv_lookahead(src16, ws.brisc_hcache, rv, prev_qx, prev_qy,
+                                             me_qp, qx, qy, sad, poll_cb)) {
+                    MeHint &h = ws.me_hint[cur_me];
+                    h.qx = int16_t(qx);
+                    h.qy = int16_t(qy);
+                    h.seed_x = int16_t(prev_qx);
+                    h.seed_y = int16_t(prev_qy);
+                    h.sad = sad;
+                    asm volatile("fence" ::: "memory");
+                    h.token = row_token;
+                    asm volatile("fence" ::: "memory");
+                    prev_qx = qx;
+                    prev_qy = qy;
+                    ++me_x;
+                }
+            } else {
+                cb_wait_front(record_cb, 1);
+                flush_one();
+            }
+        }
+        ws.me_row_ack = row_token;
+        asm volatile("fence" ::: "memory");
     }
 }
 

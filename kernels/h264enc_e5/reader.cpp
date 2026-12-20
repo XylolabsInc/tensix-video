@@ -3,27 +3,10 @@
 
 #include "noc.hpp"
 #include "tile_math.hpp"
+#include "worker_scratch.hpp"
 
 namespace {
 using namespace h264enc;
-
-constexpr unsigned ref_pad = dma_alignment;
-constexpr unsigned strip_y_max_stride = max_width + 2 * ref_pad;
-constexpr unsigned strip_uv_max_stride = max_width / 2 + 2 * ref_pad;
-
-struct alignas(dma_alignment) WorkerScratch {
-    Pixels pixels;
-    alignas(dma_alignment) uint8_t src_y[16 * max_width];
-    alignas(dma_alignment) uint8_t src_u[8 * (max_width / 2)];
-    alignas(dma_alignment) uint8_t src_v[8 * (max_width / 2)];
-    alignas(dma_alignment) uint8_t ref_y[ref_luma_span * strip_y_max_stride];
-    alignas(dma_alignment) uint8_t ref_u[ref_chroma_span * strip_uv_max_stride];
-    alignas(dma_alignment) uint8_t ref_v[ref_chroma_span * strip_uv_max_stride];
-    alignas(dma_alignment) uint8_t above_buf[2 * dma_alignment];
-    alignas(dma_alignment) uint8_t mvc_buf[dma_alignment];
-    alignas(dma_alignment) RateControlState rc;
-};
-static_assert(sizeof(WorkerScratch) <= 229376);
 
 template<class Access>
 void load_row_source_strip(const Access &src, const Picture &p, unsigned y, WorkerScratch &ws) {
@@ -160,10 +143,18 @@ extern "C" void h264enc_thread() {
     bool aborted = false;
 
     for (unsigned y = y0 + arg(worker); y < y1 && !aborted; y += arg(workers)) {
+        const uint32_t row_token = (p.tag << 12) | (y + 1u);
         load_row_source_strip(source, p, y, ws);
         unsigned ry_stride = 0, ruv_stride = 0;
-        if (p.is_p)
+        if (p.is_p) {
             load_row_ref_strip(ref, p, y, ws, ry_stride, ruv_stride);
+            ws.me_ry_stride = ry_stride;
+            ws.me_src_stride = p.stride(0);
+            ws.me_qp = int32_t(p.qp);
+            asm volatile("fence" ::: "memory");
+            ws.me_row_seq = row_token;
+            asm volatile("fence" ::: "memory");
+        }
 
         uint8_t prev_above_tl[3] = {128, 128, 128};
         uint8_t cur_tl[3] = {128, 128, 128};
@@ -224,6 +215,16 @@ extern "C" void h264enc_thread() {
 
             copy_mb_source_from_strip(p, x, ws);
 
+            const MeHint *hint_ptr = nullptr;
+            if (p.is_p && (x > 0 || y > y0)) {
+                for (;;) {
+                    invalidate_l1_cache();
+                    if (ws.me_hint[x].token == row_token) break;
+                    asm volatile("nop");
+                }
+                hint_ptr = &ws.me_hint[x];
+            }
+
             cb_reserve_back(record_cb, 1);
             auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
             *reinterpret_cast<volatile uint32_t *>(&slot.ready) = 0;
@@ -239,12 +240,19 @@ extern "C" void h264enc_thread() {
                     int(ruv_stride),
                 };
                 analyze_p(ws.pixels, slot.record, rv, above_ptr, x ? &left : nullptr,
-                          mv_a_ptr, mv_b_ptr, mv_c_ptr, mv_d_ptr, int(p.qp), math, tl_ptr);
+                          mv_a_ptr, mv_b_ptr, mv_c_ptr, mv_d_ptr, int(p.qp), math, tl_ptr, hint_ptr);
             }
             left = slot.record.edge;
             left_mv = slot.record.motion;
             asm volatile("fence" ::: "memory");
             cb_push_back(record_cb, 1);
+        }
+        if (p.is_p && !aborted && y + arg(workers) < y1) {
+            for (;;) {
+                invalidate_l1_cache();
+                if (ws.me_row_ack == row_token) break;
+                asm volatile("nop");
+            }
         }
     }
     math.finish();

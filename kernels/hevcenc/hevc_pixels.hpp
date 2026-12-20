@@ -564,7 +564,7 @@ inline void hevc_inter_predict_luma_rect(uint8_t *dst, int dst_stride, const Ref
     }
 }
 
-inline void hevc_inter_predict_luma_qpel(uint8_t *dst_y, const RefView &ref,
+__attribute__((noinline, optimize("Os"))) inline void hevc_inter_predict_luma_qpel(uint8_t *dst_y, const RefView &ref,
                                          int qmv_x, int qmv_y) {
     hevc_inter_predict_luma_rect(dst_y, 16, ref, 0, 0, 16, 16, qmv_x, qmv_y);
 }
@@ -680,7 +680,7 @@ struct PuChoice {
     uint32_t cost;
 };
 
-inline PuChoice search_pu_best(const uint8_t *src_y, const RefView &ref,
+__attribute__((noinline, optimize("Os"))) inline PuChoice search_pu_best(const uint8_t *src_y, const RefView &ref,
                                int ox, int oy, int rw, int rh,
                                const Mv merge_l[5], const Mv amvp_l[2],
                                Mv seed_mv, int qp) {
@@ -980,7 +980,7 @@ inline uint32_t sad_16x16_qpel_bounded(const uint8_t *src_y, const RefView &ref,
 }
 
 // Ultra-fast bilinear qpel SAD with zero-multiply half-pel paths + 4x-unrolled branchless iabs.
-inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
+__attribute__((noinline, optimize("Os"))) inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
                                         int qmv_x, int qmv_y, uint32_t limit) {
     const int dx = qmv_x >> 2;
     const int dy = qmv_y >> 2;
@@ -1126,13 +1126,131 @@ inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref
     return s;
 }
 
+struct MeHint {
+    int16_t qx, qy;
+    int16_t seed_x, seed_y;
+    uint32_t sad;
+    volatile uint32_t token;
+};
+
+// BRISC lookahead ME: integer diamond + bilinear qpel + exact 8-tap SATD verify on src_y/ref,
+// invoking poll() between stages to drain record_cb and exit early if stale.
+template<class PollFn>
+__attribute__((noinline, optimize("Os"))) inline bool search_qpel_mv_lookahead(const uint8_t *src_y, const RefView &ref,
+                                     int seed_x, int seed_y, int qp,
+                                     int &out_qx, int &out_qy, uint32_t &out_sad,
+                                     PollFn &&poll) {
+    const uint32_t lam = sad_lambda[clamp_int(qp, 0, 51)];
+    auto mvd_cost = [&](int qx, int qy) -> uint32_t {
+        return approx_mvd_bits(qx - seed_x, qy - seed_y);
+    };
+
+    int bx = 0, by = 0;
+    uint32_t best = sad_16x16_ref_bounded(src_y, ref, 0, 0, ~0u) + lam * mvd_cost(0, 0);
+    auto eval_int = [&](int dx, int dy) -> uint32_t {
+        const uint32_t pen = lam * mvd_cost(dx * 4, dy * 4);
+        if (pen >= best) return best;
+        return pen + sad_16x16_ref_bounded(src_y, ref, dx, dy, best - pen);
+    };
+    {
+        const int px = clamp_int(seed_x >> 2, -16, 16);
+        const int py = clamp_int(seed_y >> 2, -16, 16);
+        if (px != 0 || py != 0) {
+            const uint32_t c = eval_int(px, py);
+            if (c < best) { best = c; bx = px; by = py; }
+        }
+    }
+
+    static constexpr int steps[3] = {4, 2, 1};
+    static constexpr int ox4[4] = {-1, 1, 0, 0};
+    static constexpr int oy4[4] = {0, 0, -1, 1};
+    static constexpr int opp4[4] = {1, 0, 3, 2};
+    for (int si = 0; si < 3; ++si) {
+        if (si > 0 && poll()) return false;
+        const int st = steps[si];
+        int skip_d = -1;
+        for (int iter = 0; iter < 6; ++iter) {
+            int nx = bx, ny = by, win_d = -1;
+            for (int d = 0; d < 4; ++d) {
+                if (d == skip_d) continue;
+                const int cx = bx + ox4[d] * st, cy = by + oy4[d] * st;
+                if (cx < -16 || cx > 16 || cy < -16 || cy > 16) continue;
+                const uint32_t c = eval_int(cx, cy);
+                if (c < best) { best = c; nx = cx; ny = cy; win_d = d; }
+            }
+            if (win_d < 0) break;
+            bx = nx; by = ny;
+            skip_d = opp4[win_d];
+        }
+    }
+    static constexpr int dx4[4] = {-1, 1, -1, 1};
+    static constexpr int dy4[4] = {-1, -1, 1, 1};
+    {
+        const int ix0 = bx, iy0 = by;
+        for (int d = 0; d < 4; ++d) {
+            const int cx = ix0 + dx4[d], cy = iy0 + dy4[d];
+            if (cx < -16 || cx > 16 || cy < -16 || cy > 16) continue;
+            const uint32_t c = eval_int(cx, cy);
+            if (c < best) { best = c; bx = cx; by = cy; }
+        }
+    }
+
+    int qx = bx * 4, qy = by * 4;
+    const uint32_t int_pen = lam * mvd_cost(qx, qy);
+    const uint32_t int_sad = best > int_pen ? (best - int_pen) : 0u;
+    if (int_sad <= 128u) {
+        out_qx = qx; out_qy = qy; out_sad = int_sad;
+        return true;
+    }
+    if (poll()) return false;
+
+    uint8_t cand_py[256];
+    uint32_t best_sad_raw = int_sad;
+    hevc_inter_predict_luma_qpel(cand_py, ref, qx, qy);
+    uint32_t best_satd = block_satd(src_y, 16, 0, 0, cand_py, 16, 16, 16) + lam * mvd_cost(qx, qy);
+
+    auto try_exact = [&](int xq, int yq) {
+        const uint32_t pen = lam * mvd_cost(xq, yq);
+        if (pen >= best_satd) return;
+        hevc_inter_predict_luma_qpel(cand_py, ref, xq, yq);
+        const uint32_t s = block_satd(src_y, 16, 0, 0, cand_py, 16, 16, 16);
+        const uint32_t c = pen + s;
+        if (c < best_satd) {
+            best_satd = c; qx = xq; qy = yq;
+            best_sad_raw = block_sad(src_y, 16, 0, 0, cand_py, 16);
+            best = pen + best_sad_raw;
+        }
+    };
+
+    static constexpr int ox8[8] = {0, 0, -1, 1, -1, 1, -1, 1};
+    static constexpr int oy8[8] = {-1, 1, 0, 0, -1, -1, 1, 1};
+    for (int step = 2; step >= 1; --step) {
+        if (step == 1 && poll()) return false;
+        const int cx0 = qx, cy0 = qy;
+        uint32_t b1 = best + (best >> 3);
+        int x1 = cx0, y1 = cy0;
+        for (int d = 0; d < 8; ++d) {
+            const int nx = cx0 + ox8[d] * step, ny = cy0 + oy8[d] * step;
+            if (nx < -64 || nx > 64 || ny < -64 || ny > 64) continue;
+            const uint32_t pen = lam * mvd_cost(nx, ny);
+            if (pen >= b1) continue;
+            const uint32_t c = pen + sad_16x16_bilinear_qpel(src_y, ref, nx, ny, b1 - pen);
+            if (c < b1) { b1 = c; x1 = nx; y1 = ny; }
+        }
+        if (x1 != cx0 || y1 != cy0) try_exact(x1, y1);
+    }
+    out_qx = qx; out_qy = qy; out_sad = best_sad_raw;
+    return true;
+}
+
 // Integer axial diamond [-16,+16], bilinear half-pel, and 8-tap quarter-pel motion search.
 // -> 8-neighbor bilinear qpel + exact 8-tap verify.
 inline Mv search_qpel_mv(const uint8_t *src_y, const RefView &ref,
                          const Mv amvp[2], int qp,
                          uint8_t *out_py = nullptr, bool *out_has_py = nullptr,
                          uint32_t *out_sad_y = nullptr,
-                         const Mv *extra_seeds = nullptr, int num_extra = 0) {
+                         const Mv *extra_seeds = nullptr, int num_extra = 0,
+                         const MeHint *hint = nullptr) {
     if (out_has_py) *out_has_py = false;
     const uint32_t lam = sad_lambda[clamp_int(qp, 0, 51)];
     auto mvd_cost = [&](int qx, int qy) -> uint32_t {
@@ -1161,6 +1279,29 @@ inline Mv search_qpel_mv(const uint8_t *src_y, const RefView &ref,
         if (px == bx && py == by) continue;
         const uint32_t c = eval_int(px, py);
         if (c < best) { best = c; bx = px; by = py; }
+    }
+    if (hint) {
+        const int hix = clamp_int((int(hint->qx) + (hint->qx >= 0 ? 2 : -2)) / 4, -16, 16);
+        const int hiy = clamp_int((int(hint->qy) + (hint->qy >= 0 ? 2 : -2)) / 4, -16, 16);
+        if (hix != bx || hiy != by) {
+            const uint32_t c = eval_int(hix, hiy);
+            if (c < best) { best = c; bx = hix; by = hiy; }
+        }
+        const uint32_t hpen = lam * mvd_cost(int(hint->qx), int(hint->qy));
+        const uint32_t hcost = hint->sad + hpen;
+        if ((iabs(bx - hix) <= 1 && iabs(by - hiy) <= 1) || hcost <= best) {
+            if (hcost <= best) {
+                if (out_py) {
+                    hevc_inter_predict_luma_qpel(out_py, ref, int(hint->qx), int(hint->qy));
+                    if (out_has_py) *out_has_py = true;
+                }
+                if (out_sad_y) *out_sad_y = hint->sad;
+                return Mv{hint->qx, hint->qy};
+            }
+            const uint32_t ipen = lam * mvd_cost(bx * 4, by * 4);
+            if (out_sad_y) *out_sad_y = best > ipen ? (best - ipen) : 0u;
+            return Mv{int16_t(bx * 4), int16_t(by * 4)};
+        }
     }
 
     static constexpr int steps[3] = {4, 2, 1};
@@ -1860,7 +2001,8 @@ void analyze_ctu_i(const CtuPixels &px, CtuRecord &out, const CtuNeighbors &nb,
 // P-slice 16x16 CTU analysis: P_Skip, P_Merge, P_AMVP, and intra mode selection.
 template<class Math>
 void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
-                   const CtuNeighbors &nb, int qp, const Math &math) {
+                   const CtuNeighbors &nb, int qp, const Math &math,
+                   const MeHint *hint = nullptr) {
     const uint8_t *src_y = px.source;
     const uint8_t *src_u = px.source + 256;
     const uint8_t *src_v = px.source + 320;
@@ -1929,12 +2071,13 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
     }
 
     // 2+3. Smart single-residual inter decision: run ME first (if skip not cheap), encode Merge+AMVP only when close!
+    uint8_t amvp_py[256];
+    bool has_amvp_py = false;
     if (best_cost > lam * 18u) {
         const uint32_t slam = sad_lambda[clamp_int(qp, 0, 51)];
-        uint8_t py[256], pu[64], pv[64];
-        bool has_py = false;
+        uint8_t pu[64], pv[64];
         uint32_t amvp_sad = 0;
-        const Mv mv = search_qpel_mv(src_y, ref, amvp_list, qp, py, &has_py, &amvp_sad, merge_list, 4);
+        const Mv mv = search_qpel_mv(src_y, ref, amvp_list, qp, amvp_py, &has_amvp_py, &amvp_sad, merge_list, 4, hint);
         const uint32_t b0 = approx_mvd_bits(mv.x - amvp_list[0].x, mv.y - amvp_list[0].y);
         const uint32_t b1 = approx_mvd_bits(mv.x - amvp_list[1].x, mv.y - amvp_list[1].y);
         const uint8_t mvp_idx = (b1 < b0) ? 1u : 0u;
@@ -1946,9 +2089,10 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
         uint32_t amvp_score = 0xffffffffu;
         bool have_amvp = false;
         if (!(same_as_merge && 4u + best_merge_idx <= 5u + mvd_b)) {
-            if (!has_py) {
-                hevc_inter_predict_luma_qpel(py, ref, mv.x, mv.y);
-                amvp_sad = block_sad(src_y, 16, 0, 0, py, 16);
+            if (!has_amvp_py) {
+                hevc_inter_predict_luma_qpel(amvp_py, ref, mv.x, mv.y);
+                has_amvp_py = true;
+                amvp_sad = block_sad(src_y, 16, 0, 0, amvp_py, 16);
             }
             if (amvp_sad < best_inter_sad_y) best_inter_sad_y = amvp_sad;
             amvp_score = amvp_sad + slam * (5u + mvd_b);
@@ -1989,12 +2133,12 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
             uint8_t cy[4], cu[4], cv[4], ry[256], ru[64], rv[64];
             uint32_t rbits = 0; bool any_nz = false;
             uint32_t z_sse = 0;
-            for (int i = 0; i < 256; ++i) { const int d = int(src_y[i]) - int(py[i]); z_sse += uint32_t(d * d); }
+            for (int i = 0; i < 256; ++i) { const int d = int(src_y[i]) - int(amvp_py[i]); z_sse += uint32_t(d * d); }
             for (int i = 0; i < 64; ++i) {
                 const int du = int(src_u[i]) - int(pu[i]), dv = int(src_v[i]) - int(pv[i]);
                 z_sse += uint32_t(du * du + dv * dv);
             }
-            const uint32_t sse = encode_inter_residual(px, py, pu, pv, qp, math,
+            const uint32_t sse = encode_inter_residual(px, amvp_py, pu, pv, qp, math,
                                                        yc, uc, vc, cy, cu, cv, ry, ru, rv, rbits, any_nz);
             const uint32_t cost_z = z_sse + lam * (5u + mvd_b + 1u);
             const uint32_t cost_r = any_nz ? (sse + lam * (5u + mvd_b + rbits)) : 0xffffffffu;
@@ -2013,7 +2157,7 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
                     out.cbf_y[q * 4] = any_nz ? cy[q] : 0; out.cbf_y[q * 4 + 1] = out.cbf_y[q * 4 + 2] = out.cbf_y[q * 4 + 3] = 0;
                     out.cbf_u[q] = any_nz ? cu[q] : 0; out.cbf_v[q] = any_nz ? cv[q] : 0; out.split_tu[q] = 0;
                 }
-                for (int i = 0; i < 256; ++i) { out.y_coeff[i] = yc[i]; out.pixels[i] = any_nz ? ry[i] : py[i]; }
+                for (int i = 0; i < 256; ++i) { out.y_coeff[i] = yc[i]; out.pixels[i] = any_nz ? ry[i] : amvp_py[i]; }
                 for (int i = 0; i < 64; ++i) { out.u_coeff[i] = uc[i]; out.v_coeff[i] = vc[i]; out.pixels[256 + i] = any_nz ? ru[i] : pu[i]; out.pixels[320 + i] = any_nz ? rv[i] : pv[i]; }
             }
         }
@@ -2039,9 +2183,17 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
         const uint32_t cost_v = same_mv(v0.mv, v1.mv) ? 0xffffffffu : (v0.cost + v1.cost);
 
         const uint32_t slam_p = sad_lambda[clamp_int(qp, 0, 51)];
+        const uint8_t *p16_ptr = nullptr;
         uint8_t p16_tmp[256];
-        hevc_inter_predict_luma_qpel(p16_tmp, ref, seed_mv.x, seed_mv.y);
-        const uint32_t satd_16 = block_satd(src_y, 16, 0, 0, p16_tmp, 16, 16, 16);
+        if (out.cu_kind == cu_pamvp && has_amvp_py) {
+            p16_ptr = amvp_py;
+        } else if (out.cu_kind == cu_pskip || out.cu_kind == cu_pmerge) {
+            p16_ptr = best_m_py;
+        } else {
+            hevc_inter_predict_luma_qpel(p16_tmp, ref, seed_mv.x, seed_mv.y);
+            p16_ptr = p16_tmp;
+        }
+        const uint32_t satd_16 = block_satd(src_y, 16, 0, 0, p16_ptr, 16, 16, 16);
         const uint32_t p16_hdr = (out.cu_kind == cu_pskip || out.cu_kind == cu_pmerge)
                                ? (2u + out.merge_idx)
                                : (4u + approx_mvd_bits(out.mvd_x, out.mvd_y));

@@ -3,31 +3,10 @@
 
 #include "noc.hpp"
 #include "tile_math.hpp"
+#include "worker_scratch.hpp"
 
 namespace {
 using namespace hevcenc;
-
-constexpr unsigned ref_pad = dma_alignment;
-constexpr unsigned strip_y_max_stride = max_width + 2 * ref_pad;      // 2048 B @ 1080p
-constexpr unsigned strip_uv_max_stride = max_width / 2 + 2 * ref_pad; // 1088 B @ 1080p
-
-struct alignas(dma_alignment) WorkerScratch {
-    CtuPixels pixels;
-    CtuNeighbors nb;
-    alignas(dma_alignment) uint8_t src_y[16 * max_width];
-    alignas(dma_alignment) uint8_t src_u[8 * (max_width / 2)];
-    alignas(dma_alignment) uint8_t src_v[8 * (max_width / 2)];
-    alignas(dma_alignment) uint8_t ref_y[56 * strip_y_max_stride];
-    alignas(dma_alignment) uint8_t ref_u[28 * strip_uv_max_stride];
-    alignas(dma_alignment) uint8_t ref_v[28 * strip_uv_max_stride];
-    alignas(dma_alignment) Edges above_buf;
-    alignas(dma_alignment) Edges above_right_buf;
-    alignas(dma_alignment) MotionInfo above_mv_buf;
-    alignas(dma_alignment) MotionInfo above_right_mv_buf;
-    alignas(dma_alignment) uint32_t ready[dma_alignment / sizeof(uint32_t)];
-    alignas(dma_alignment) RateControlState rc;
-};
-static_assert(sizeof(WorkerScratch) <= 245760);
 
 template<class Access>
 void load_row_source_strip(const Access &src, const Picture &p, unsigned y, WorkerScratch &ws) {
@@ -151,11 +130,19 @@ extern "C" void hevcenc_thread() {
     bool aborted = false;
 
     for (unsigned y = row0 + arg(worker_id); y < row1 && !aborted; y += arg(worker_count)) {
+        const uint32_t row_token = (p.tag << 12) | (y + 1u);
         // Cache the CTU row source strip and reference search band once per row.
         load_row_source_strip(source, p, y, ws);
         unsigned ry_stride = 0, ruv_stride = 0;
-        if (p.is_p)
+        if (p.is_p) {
             load_row_ref_strip(ref, p, y, ws, ry_stride, ruv_stride);
+            ws.me_ry_stride = ry_stride;
+            ws.me_src_stride = p.stride(0);
+            ws.me_qp = int32_t(p.qp);
+            asm volatile("fence" ::: "memory");
+            ws.me_row_seq = row_token;
+            asm volatile("fence" ::: "memory");
+        }
 
         uint8_t prev_above_tl_y = 128, prev_above_tl_u = 128, prev_above_tl_v = 128;
         uint8_t left_y[16]{}, left_u[8]{}, left_v[8]{};
@@ -233,6 +220,16 @@ extern "C" void hevcenc_thread() {
 
             copy_ctu_source_from_strip(p, x, ws);
 
+            const MeHint *hint_ptr = nullptr;
+            if (p.is_p && (x > 0 || y > row0)) {
+                for (;;) {
+                    invalidate_l1_cache();
+                    if (ws.me_hint[x].token == row_token) break;
+                    asm volatile("nop");
+                }
+                hint_ptr = &ws.me_hint[x];
+            }
+
             cb_reserve_back(record_cb, 1);
             auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
             *reinterpret_cast<volatile uint32_t *>(&slot.ready) = 0;
@@ -247,7 +244,7 @@ extern "C" void hevcenc_thread() {
                     int(ry_stride),
                     int(ruv_stride),
                 };
-                analyze_ctu_p(ws.pixels, slot.record, rv, ws.nb, int(p.qp), math);
+                analyze_ctu_p(ws.pixels, slot.record, rv, ws.nb, int(p.qp), math, hint_ptr);
             }
 
             for (int i = 0; i < 16; ++i) left_y[i] = slot.record.pixels[i * 16 + 15];
@@ -264,6 +261,13 @@ extern "C" void hevcenc_thread() {
             }
             asm volatile("fence" ::: "memory");
             cb_push_back(record_cb, 1);
+        }
+        if (p.is_p && !aborted && y + arg(worker_count) < row1) {
+            for (;;) {
+                invalidate_l1_cache();
+                if (ws.me_row_ack == row_token) break;
+                asm volatile("nop");
+            }
         }
     }
     math.finish();

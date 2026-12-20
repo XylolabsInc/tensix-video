@@ -1602,12 +1602,166 @@ inline void copy_luma_from_cache(uint8_t *dst, const HalfPelCache &hc, const Ref
     }
 }
 
+struct MeHint {
+    int16_t qx, qy;
+    int16_t seed_x, seed_y;
+    uint32_t sad;
+    volatile uint32_t token;
+};
+
+// BRISC lookahead ME: runs full integer diamond + half-pel cache + SATD qpel search on src16/ref,
+// invoking poll() between stages so record_cb flushes stay low-latency and stale work exits early.
+template<class PollFn>
+inline bool search_qpel_mv_lookahead(const uint8_t *src, HalfPelCache &hc, const RefView &ref,
+                                     int mvp_x, int mvp_y, int qp,
+                                     int &best_qx, int &best_qy, unsigned &out_sad,
+                                     PollFn &&poll) {
+    const unsigned mv_weight = h264_sad_lambda[clamp_int(qp, 0, 51)];
+    auto eval_int = [&](int ix, int iy, unsigned cap_cost) -> MvScore {
+        const int qx = 4 * ix, qy = 4 * iy;
+        const int mdx = qx - mvp_x, mdy = qy - mvp_y;
+        const unsigned pen = mv_weight * (se_bits(mdx) + se_bits(mdy));
+        const unsigned lim = (cap_cost >= pen) ? (cap_cost - pen + 1u) : 0u;
+        const unsigned s = lim ? sad_16x16_int_bounded(src, ref, ix, iy, lim) : 1u;
+        return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
+    };
+
+    MvScore best = eval_int(0, 0, 0x3fffffffu);
+    const int pred_dx = clamp_int(round_shift(mvp_x, 2), -16, 16);
+    const int pred_dy = clamp_int(round_shift(mvp_y, 2), -16, 16);
+    if (pred_dx != 0 || pred_dy != 0) {
+        const MvScore cand = eval_int(pred_dx, pred_dy, best.cost);
+        if (better_mv(cand, best)) best = cand;
+    }
+
+    constexpr int step_dx[4]{0, 0, -1, 1};
+    constexpr int step_dy[4]{-1, 1, 0, 0};
+    constexpr int opp_dir[4]{1, 0, 3, 2};
+    int skip_d = -1;
+    for (unsigned iter = 0; iter < 32; ++iter) {
+        if ((iter & 3u) == 3u && poll()) return false;
+        MvScore next = best;
+        int win_d = -1;
+        const int bix = best.qx >> 2, biy = best.qy >> 2;
+        for (unsigned d = 0; d < 4; ++d) {
+            if (int(d) == skip_d) continue;
+            const int nix = bix + step_dx[d], niy = biy + step_dy[d];
+            if (nix < -16 || nix > 16 || niy < -16 || niy > 16) continue;
+            const MvScore cand = eval_int(nix, niy, next.cost);
+            if (better_mv(cand, next)) { next = cand; win_d = int(d); }
+        }
+        if (win_d < 0) break;
+        best = next;
+        skip_d = opp_dir[win_d];
+    }
+
+    const unsigned int_pen = mv_weight * (se_bits(best.qx - mvp_x) + se_bits(best.qy - mvp_y));
+    const unsigned int_sad = best.cost > int_pen ? (best.cost - int_pen) : 0u;
+    if (int_sad <= 192u) {
+        best_qx = best.qx; best_qy = best.qy;
+        out_sad = int_sad;
+        return true;
+    }
+    if (poll()) return false;
+
+    const int ix0 = best.qx >> 2, iy0 = best.qy >> 2;
+    build_halfpel_cache(hc, ref, ix0, iy0);
+    if (poll()) return false;
+
+    constexpr int off8_x[8]{0, 0, -1, 1, -1, 1, -1, 1};
+    constexpr int off8_y[8]{-1, 1, 0, 0, -1, -1, 1, 1};
+    auto eval_cached_sad = [&](int qx, int qy, unsigned cap_cost) -> MvScore {
+        const int mdx = qx - mvp_x, mdy = qy - mvp_y;
+        const unsigned pen = mv_weight * (se_bits(mdx) + se_bits(mdy));
+        const unsigned lim = (cap_cost >= pen) ? (cap_cost - pen + 1u) : 0u;
+        const unsigned s = lim ? sad_16x16_cached_bounded(src, hc, ref, ix0, iy0, qx, qy, lim) : 1u;
+        return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
+    };
+    auto eval_cached_satd = [&](int qx, int qy) -> MvScore {
+        const int mdx = qx - mvp_x, mdy = qy - mvp_y;
+        const unsigned pen = mv_weight * (se_bits(mdx) + se_bits(mdy));
+        const QpelPlanes qp_p = resolve_qpel_planes(hc, ref, ix0, iy0, qx, qy);
+        unsigned s = 0;
+        int d[16];
+        if (!qp_p.b) {
+            for (int y = 0; y < 16; y += 4) {
+                for (int x = 0; x < 16; x += 4) {
+                    for (int r = 0; r < 4; ++r) {
+                        const uint8_t *sr = src + (y + r) * 16 + x;
+                        const uint8_t *pa = qp_p.a + (y + r) * qp_p.sa + x;
+                        d[r * 4 + 0] = int(sr[0]) - int(pa[0]);
+                        d[r * 4 + 1] = int(sr[1]) - int(pa[1]);
+                        d[r * 4 + 2] = int(sr[2]) - int(pa[2]);
+                        d[r * 4 + 3] = int(sr[3]) - int(pa[3]);
+                    }
+                    s += satd_4x4_diff(d);
+                }
+            }
+        } else {
+            for (int y = 0; y < 16; y += 4) {
+                for (int x = 0; x < 16; x += 4) {
+                    for (int r = 0; r < 4; ++r) {
+                        const uint8_t *sr = src + (y + r) * 16 + x;
+                        const uint8_t *pa = qp_p.a + (y + r) * qp_p.sa + x;
+                        const uint8_t *pb = qp_p.b + (y + r) * qp_p.sb + x;
+                        d[r * 4 + 0] = int(sr[0]) - ((int(pa[0]) + int(pb[0]) + 1) >> 1);
+                        d[r * 4 + 1] = int(sr[1]) - ((int(pa[1]) + int(pb[1]) + 1) >> 1);
+                        d[r * 4 + 2] = int(sr[2]) - ((int(pa[2]) + int(pb[2]) + 1) >> 1);
+                        d[r * 4 + 3] = int(sr[3]) - ((int(pa[3]) + int(pb[3]) + 1) >> 1);
+                    }
+                    s += satd_4x4_diff(d);
+                }
+            }
+        }
+        return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
+    };
+
+    MvScore best_satd = eval_cached_satd(best.qx, best.qy);
+    unsigned best_true_sad = int_sad;
+    for (int step = 2; step >= 1; --step) {
+        if (step == 1 && poll()) return false;
+        const int cx = best_satd.qx, cy = best_satd.qy;
+        MvScore sad_top = {0xffffffffu, 0, cy, cx};
+        MvScore sad_sec = {0xffffffffu, 0, cy, cx};
+        for (int d = 0; d < 8; ++d) {
+            const int nx = cx + step * off8_x[d], ny = cy + step * off8_y[d];
+            if (nx < -64 || nx > 64 || ny < -64 || ny > 64) continue;
+            const MvScore cand = eval_cached_sad(nx, ny, sad_sec.cost);
+            if (better_mv(cand, sad_top)) { sad_sec = sad_top; sad_top = cand; }
+            else if (better_mv(cand, sad_sec)) { sad_sec = cand; }
+        }
+        MvScore next_satd = best_satd;
+        if (sad_top.cost < 0xffffffffu) {
+            const MvScore c1 = eval_cached_satd(sad_top.qx, sad_top.qy);
+            if (better_mv(c1, next_satd)) {
+                next_satd = c1;
+                const unsigned p1 = mv_weight * (se_bits(sad_top.qx - mvp_x) + se_bits(sad_top.qy - mvp_y));
+                best_true_sad = sad_top.cost > p1 ? (sad_top.cost - p1) : 0u;
+            }
+        }
+        if (sad_sec.cost < 0xffffffffu) {
+            const MvScore c2 = eval_cached_satd(sad_sec.qx, sad_sec.qy);
+            if (better_mv(c2, next_satd)) {
+                next_satd = c2;
+                const unsigned p2 = mv_weight * (se_bits(sad_sec.qx - mvp_x) + se_bits(sad_sec.qy - mvp_y));
+                best_true_sad = sad_sec.cost > p2 ? (sad_sec.cost - p2) : 0u;
+            }
+        }
+        best_satd = next_satd;
+    }
+
+    best_qx = best_satd.qx; best_qy = best_satd.qy;
+    out_sad = best_true_sad;
+    return true;
+}
+
 template<class Math>
 inline void search_qpel_mv(Pixels &w, const RefView &ref, int mvp_x, int mvp_y,
                            int qp, Math &, int &best_qx, int &best_qy,
                            unsigned *out_best_sad = nullptr,
                            const MotionInfo *mv_a = nullptr, const MotionInfo *mv_b = nullptr,
-                           const MotionInfo *mv_c = nullptr) {
+                           const MotionInfo *mv_c = nullptr,
+                           const MeHint *hint = nullptr) {
     const unsigned mv_weight = h264_sad_lambda[clamp_int(qp, 0, 51)];
     auto eval_int = [&](int ix, int iy, unsigned cap_cost) -> MvScore {
         const int qx = 4 * ix, qy = 4 * iy;
@@ -1632,6 +1786,27 @@ inline void search_qpel_mv(Pixels &w, const RefView &ref, int mvp_x, int mvp_y,
     if (mv_a && mv_a->is_inter) try_seed(round_shift(mv_a->mv_x[1], 2), round_shift(mv_a->mv_y[1], 2));
     if (mv_b && mv_b->is_inter) try_seed(round_shift(mv_b->mv_x[2], 2), round_shift(mv_b->mv_y[2], 2));
     if (mv_c && mv_c->is_inter) try_seed(round_shift(mv_c->mv_x[2], 2), round_shift(mv_c->mv_y[2], 2));
+    if (hint) {
+        const int hix = clamp_int(round_shift(int(hint->qx), 2), -16, 16);
+        const int hiy = clamp_int(round_shift(int(hint->qy), 2), -16, 16);
+        try_seed(hix, hiy);
+        const unsigned hpen = mv_weight * (se_bits(int(hint->qx) - mvp_x) + se_bits(int(hint->qy) - mvp_y));
+        const unsigned hcost = hint->sad + hpen;
+        const int bix = best.qx >> 2, biy = best.qy >> 2;
+        if ((magnitude(bix - hix) <= 1 && magnitude(biy - hiy) <= 1) || hcost <= best.cost) {
+            if (hcost <= best.cost) {
+                best_qx = int(hint->qx); best_qy = int(hint->qy);
+                inter_predict_luma_qpel(w.prediction, ref, best_qx, best_qy);
+                if (out_best_sad) *out_best_sad = hint->sad;
+                return;
+            }
+            const unsigned ipen = mv_weight * (se_bits(best.qx - mvp_x) + se_bits(best.qy - mvp_y));
+            best_qx = best.qx; best_qy = best.qy;
+            inter_predict_luma_qpel(w.prediction, ref, best_qx, best_qy);
+            if (out_best_sad) *out_best_sad = best.cost > ipen ? (best.cost - ipen) : 0u;
+            return;
+        }
+    }
 
     constexpr int step_dx[4]{0, 0, -1, 1};
     constexpr int step_dy[4]{-1, 1, 0, 0};
@@ -1754,7 +1929,8 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
                       const Edges *above, const Edges *left,
                       const MotionInfo *mv_a, const MotionInfo *mv_b,
                       const MotionInfo *mv_c, const MotionInfo *mv_d,
-                      int qp, Math &math, const uint8_t *tl = nullptr) {
+                      int qp, Math &math, const uint8_t *tl = nullptr,
+                      const MeHint *hint = nullptr) {
     int mvp_x = 0, mvp_y = 0, skip_x = 0, skip_y = 0;
     predict_mvp(mv_a, mv_b, mv_c, mv_d, mvp_x, mvp_y, skip_x, skip_y);
     const unsigned lambda = h264_rdo_lambda[clamp_int(qp, 0, 51)];
@@ -1782,7 +1958,7 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
 
     int best_qx = 0, best_qy = 0;
     unsigned inter_sad_y = 0;
-    search_qpel_mv(w, ref, mvp_x, mvp_y, qp, math, best_qx, best_qy, &inter_sad_y, mv_a, mv_b, mv_c);
+    search_qpel_mv(w, ref, mvp_x, mvp_y, qp, math, best_qx, best_qy, &inter_sad_y, mv_a, mv_b, mv_c, hint);
 
     // Candidate 1: P_L0_16x16 with quarter-pel MV (luma already in w.prediction!)
     encode_inter_candidate(w, out, ref, best_qx, best_qy, mvp_x, mvp_y, qp, math, true);

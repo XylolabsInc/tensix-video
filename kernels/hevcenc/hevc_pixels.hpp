@@ -262,7 +262,7 @@ inline uint8_t fetch_ref_sample(int sx, int sy, bool is_chroma, unsigned plane,
 
 // Fast exact H.265 8.4.4.2.2 reference sample substitution for 4x4/8x8 TBs inside 16x16 luma / 8x8 chroma CTU.
 // Zero per-pixel z_index_4x4 calls; bit-identical to general ref_sample_avail + fetch_ref_sample.
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, HEVC_I_OPT))
 inline void build_intra_ref(uint8_t ref[33], int bx, int by, int n,
                             unsigned plane, const CtuNeighbors &nb, const uint8_t *cur_plane) {
     const int side = plane ? 8 : 16;
@@ -525,7 +525,47 @@ inline void hevc_interp_v_row(uint8_t *out, const int16_t *trow) {
         out[x] = clip_u8((luma_tap8_f<Fy>(trow + x, 16) + 2048) >> 12);
 }
 
-// ITU-T H.265 8.5.3.3.3.2 Exact 8-tap luma quarter-pel prediction (rect & 16x16).
+template<int Fx>
+inline void hevc_luma_h_1d(uint8_t *dst, int dst_stride, const uint8_t *base, int S, int rw, int rh) {
+    for (int y = 0; y < rh; ++y) {
+        const uint8_t *row = base + y * S;
+        uint8_t *out = dst + y * dst_stride;
+        for (int x = 0; x < rw; ++x)
+            out[x] = clip_u8((luma_tap8_f<Fx>(row + x, 1) + 32) >> 6);
+    }
+}
+
+template<int Fy>
+inline void hevc_luma_v_1d(uint8_t *dst, int dst_stride, const uint8_t *base, int S, int rw, int rh) {
+    for (int y = 0; y < rh; ++y) {
+        const uint8_t *row = base + y * S;
+        uint8_t *out = dst + y * dst_stride;
+        for (int x = 0; x < rw; ++x)
+            out[x] = clip_u8((luma_tap8_f<Fy>(row + x, S) + 32) >> 6);
+    }
+}
+
+template<int Fx>
+inline void hevc_luma_h_tmp(int16_t *tmp, const uint8_t *base, int S, int rw, int rh) {
+    for (int y = -3; y < rh + 4; ++y) {
+        const uint8_t *row = base + y * S;
+        int16_t *trow = tmp + (y + 3) * rw;
+        for (int x = 0; x < rw; ++x)
+            trow[x] = int16_t(luma_tap8_f<Fx>(row + x, 1));
+    }
+}
+
+template<int Fy>
+inline void hevc_luma_v_tmp(uint8_t *dst, int dst_stride, const int16_t *tmp, int rw, int rh) {
+    for (int y = 0; y < rh; ++y) {
+        const int16_t *trow = tmp + (y + 3) * rw;
+        uint8_t *out = dst + y * dst_stride;
+        for (int x = 0; x < rw; ++x)
+            out[x] = clip_u8((luma_tap8_f<Fy>(trow + x, rw) + 2048) >> 12);
+    }
+}
+
+// ITU-T H.265 8.5.3.3.3.2 Exact 8-tap luma quarter-pel prediction (rect & 16x16, hoisted fx/fy).
 __attribute__((noinline, optimize("O2")))
 inline void hevc_inter_predict_luma_rect(uint8_t *dst, int dst_stride, const RefView &ref,
                                          int ox, int oy, int rw, int rh, int qmv_x, int qmv_y) {
@@ -537,30 +577,21 @@ inline void hevc_inter_predict_luma_rect(uint8_t *dst, int dst_stride, const Ref
         for (int y = 0; y < rh; ++y)
             __builtin_memcpy(dst + y * dst_stride, base + y * S, size_t(rw));
     } else if (fx != 0 && fy == 0) {
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *row = base + y * S;
-            for (int x = 0; x < rw; ++x)
-                dst[y * dst_stride + x] = clip_u8((luma_tap8(row + x, 1, fx) + 32) >> 6);
-        }
+        if (fx == 2) hevc_luma_h_1d<2>(dst, dst_stride, base, S, rw, rh);
+        else if (fx == 1) hevc_luma_h_1d<1>(dst, dst_stride, base, S, rw, rh);
+        else hevc_luma_h_1d<3>(dst, dst_stride, base, S, rw, rh);
     } else if (fx == 0 && fy != 0) {
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *row = base + y * S;
-            for (int x = 0; x < rw; ++x)
-                dst[y * dst_stride + x] = clip_u8((luma_tap8(row + x, S, fy) + 32) >> 6);
-        }
+        if (fy == 2) hevc_luma_v_1d<2>(dst, dst_stride, base, S, rw, rh);
+        else if (fy == 1) hevc_luma_v_1d<1>(dst, dst_stride, base, S, rw, rh);
+        else hevc_luma_v_1d<3>(dst, dst_stride, base, S, rw, rh);
     } else {
         int16_t tmp[23 * 16];
-        for (int y = -3; y < rh + 4; ++y) {
-            const uint8_t *row = base + y * S;
-            int16_t *trow = tmp + (y + 3) * rw;
-            for (int x = 0; x < rw; ++x)
-                trow[x] = int16_t(luma_tap8(row + x, 1, fx));
-        }
-        for (int y = 0; y < rh; ++y) {
-            const int16_t *trow = tmp + (y + 3) * rw;
-            for (int x = 0; x < rw; ++x)
-                dst[y * dst_stride + x] = clip_u8((luma_tap8(trow + x, rw, fy) + 2048) >> 12);
-        }
+        if (fx == 2) hevc_luma_h_tmp<2>(tmp, base, S, rw, rh);
+        else if (fx == 1) hevc_luma_h_tmp<1>(tmp, base, S, rw, rh);
+        else hevc_luma_h_tmp<3>(tmp, base, S, rw, rh);
+        if (fy == 2) hevc_luma_v_tmp<2>(dst, dst_stride, tmp, rw, rh);
+        else if (fy == 1) hevc_luma_v_tmp<1>(dst, dst_stride, tmp, rw, rh);
+        else hevc_luma_v_tmp<3>(dst, dst_stride, tmp, rw, rh);
     }
 }
 
@@ -570,7 +601,7 @@ inline void hevc_inter_predict_luma_qpel(uint8_t *dst_y, const RefView &ref,
 }
 
 // ITU-T H.265 8.5.3.3.3.3 Exact 4-tap chroma eighth-pel prediction (hoisted weights + sliding window).
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, HEVC_SLICE_OPT))
 inline void hevc_inter_predict_chroma_rect(uint8_t *dst, int dst_stride, const uint8_t *src, int stride,
                                            int ox, int oy, int rw, int rh, int qmv_x, int qmv_y) {
     const int cdx = qmv_x >> 3, cdy = qmv_y >> 3;
@@ -690,7 +721,7 @@ struct PuChoice {
     uint32_t cost;
 };
 
-__attribute__((noinline, optimize("Os"))) inline PuChoice search_pu_best(const uint8_t *src_y, const RefView &ref,
+__attribute__((noinline, HEVC_I_OPT)) inline PuChoice search_pu_best(const uint8_t *src_y, const RefView &ref,
                                int ox, int oy, int rw, int rh,
                                const Mv merge_l[5], const Mv amvp_l[2],
                                Mv seed_mv, int qp, const Mv *hint_pu = nullptr) {
@@ -1244,7 +1275,7 @@ __attribute__((noinline, optimize("O2"))) inline uint32_t sad_16x16_bilinear_qpe
     return s;
 }
 #else
-__attribute__((noinline, optimize("Os"))) inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
+__attribute__((noinline, HEVC_I_OPT)) inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
                                         int qmv_x, int qmv_y, uint32_t limit) {
     const int dx = qmv_x >> 2, dy = qmv_y >> 2, fx = qmv_x & 3, fy = qmv_y & 3;
     if (fx == 0 && fy == 0)
@@ -1397,7 +1428,7 @@ __attribute__((noinline, optimize("O2"))) inline bool search_qpel_mv_lookahead(c
 
 // Integer axial diamond [-16,+16], bilinear half-pel, and 8-tap quarter-pel motion search.
 // -> 8-neighbor bilinear qpel + exact 8-tap verify.
-__attribute__((noinline, optimize("Os"))) inline Mv search_qpel_mv(const uint8_t *src_y, const RefView &ref,
+__attribute__((noinline, HEVC_I_OPT)) inline Mv search_qpel_mv(const uint8_t *src_y, const RefView &ref,
                          const Mv amvp[2], int qp,
                          uint8_t *out_py = nullptr, bool *out_has_py = nullptr,
                          uint32_t *out_sad_y = nullptr,
@@ -1562,7 +1593,7 @@ __attribute__((noinline, optimize("Os"))) inline Mv search_qpel_mv(const uint8_t
 }
 
 template<class Math>
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, HEVC_SLICE_OPT))
 uint32_t encode_tb_4x4(const uint8_t *src_plane, uint8_t *rec_plane,
                        int bx, int by, unsigned plane, uint8_t mode, int qp,
                        const CtuNeighbors &nb, const Math &math,
@@ -1600,7 +1631,7 @@ uint32_t encode_tb_4x4(const uint8_t *src_plane, uint8_t *rec_plane,
 }
 
 template<class Math>
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, HEVC_I_OPT))
 uint32_t encode_tb_chroma_pair(const uint8_t *src_u, uint8_t *rec_u,
                                const uint8_t *src_v, uint8_t *rec_v,
                                int bx, int by, uint8_t mode, int qpc,
@@ -1637,7 +1668,7 @@ uint32_t encode_tb_chroma_pair(const uint8_t *src_u, uint8_t *rec_u,
 }
 
 template<class Math>
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, HEVC_I_OPT))
 uint32_t encode_tb_8x8_intra(const uint8_t *src_plane, uint8_t *rec_plane,
                              int bx, int by, uint8_t mode, int qp,
                              const CtuNeighbors &nb, const Math &math,
@@ -1860,8 +1891,7 @@ inline uint32_t mpm_mode_bits(uint8_t m, const uint8_t mpm[3]) {
     return 6u;
 }
 
-__attribute__((noinline, optimize("Os")))
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, HEVC_SLICE_OPT))
 inline uint8_t pick_luma_mode_8x8(const uint8_t *src_y, const uint8_t *rec_y,
                                   int bx, int by, const CtuNeighbors &nb,
                                   uint8_t cand_a = mode_dc, uint8_t cand_b = mode_dc, int qp = 26) {
@@ -1906,7 +1936,7 @@ inline uint8_t pick_luma_mode_8x8(const uint8_t *src_y, const uint8_t *rec_y,
     return best_m;
 }
 
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, HEVC_SLICE_OPT))
 inline uint8_t pick_luma_mode_16x16(const uint8_t *src_y, const CtuNeighbors &nb,
                                     uint32_t *out_sad = nullptr,
                                     uint8_t cand_a = mode_dc, int qp = 26,
@@ -1974,7 +2004,7 @@ inline uint8_t pick_luma_mode_16x16(const uint8_t *src_y, const CtuNeighbors &nb
     return best_m;
 }
 
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, HEVC_I_OPT))
 inline uint8_t pick_chroma_mode(const uint8_t *src_u, const uint8_t *rec_u,
                                 const uint8_t *src_v, const uint8_t *rec_v,
                                 int bx, int by, bool full_ctu, uint8_t luma_m,
@@ -2032,7 +2062,7 @@ inline void finalize_ctu_edges(CtuRecord &out) {
 }
 
 template<class Math>
-__attribute__((noinline, optimize("Os"))) void analyze_ctu_i(const CtuPixels &px, CtuRecord &out, const CtuNeighbors &nb,
+__attribute__((noinline, HEVC_SLICE_OPT)) void analyze_ctu_i(const CtuPixels &px, CtuRecord &out, const CtuNeighbors &nb,
                    int qp, const Math &math) {
     static constexpr int qx_y[4] = {0, 8, 0, 8};
     static constexpr int qy_y[4] = {0, 0, 8, 8};
@@ -2219,7 +2249,7 @@ inline void copy_rect_u8(uint8_t *dst, const uint8_t *src, int src_stride, int w
 }
 
 template<class Math>
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, HEVC_I_OPT))
 void try_intra_fallback_p(const CtuPixels &px, CtuRecord &out, const CtuNeighbors &nb,
                           int qp, const Math &math, uint32_t lam,
                           uint32_t best_inter_sad_y, uint32_t best_cost) {

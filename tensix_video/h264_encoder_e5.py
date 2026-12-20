@@ -234,7 +234,11 @@ class H264Encoder:
         self._entropy_scratch = max(2 * DMA_ALIGNMENT, aligned(self._cols * 16, DMA_ALIGNMENT) + DMA_ALIGNMENT)
 
         self._reader_src = _inline_source(KERNELS / "reader.cpp")
+        self._reader_i_src = "#define H264ENC_SLICE_I\n" + self._reader_src
+        self._reader_p_src = "#define H264ENC_SLICE_P\n" + self._reader_src
         self._writer_src = _inline_source(KERNELS / "writer.cpp")
+        self._writer_i_src = "#define H264ENC_SLICE_I\n" + self._writer_src
+        self._writer_p_src = "#define H264ENC_SLICE_P\n" + self._writer_src
         self._entropy_reader_src = _inline_source(KERNELS / "entropy_reader.cpp")
         self._entropy_writer_src = _inline_source(KERNELS / "entropy_writer.cpp")
         self._deblock_reader_src = _inline_source(KERNELS / "deblock_reader.cpp")
@@ -423,8 +427,14 @@ class H264Encoder:
         if not analyze:
             return buffers, tt.ProgramDescriptor(kernels=[er_desc, ew_desc], semaphores=[], cbs=self._entropy_cbs)
 
-        r_desc = self._kernel(self._reader_src, self._worker_grid, ct, w_args, tt.ReaderConfigDescriptor())
-        w_desc = self._kernel(self._writer_src, self._worker_grid, ct, w_args, tt.WriterConfigDescriptor())
+        r_desc = self._kernel(
+            self._reader_p_src if is_p else self._reader_i_src,
+            self._worker_grid, ct, w_args, tt.ReaderConfigDescriptor(),
+        )
+        w_desc = self._kernel(
+            self._writer_p_src if is_p else self._writer_i_src,
+            self._worker_grid, ct, w_args, tt.WriterConfigDescriptor(),
+        )
         return buffers, tt.ProgramDescriptor(
             kernels=[er_desc, ew_desc, r_desc, w_desc, self._compute_desc],
             semaphores=[],

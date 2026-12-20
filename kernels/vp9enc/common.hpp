@@ -16,6 +16,7 @@ constexpr uint32_t SB_SLOT_PAGES = SB_SLOT_BYTES / PAGE_BYTES;
 constexpr uint32_t MI_SLOT_BYTES = 512u;        /* 384 B Vp9V3SbMiMeta padded to 512 B */
 constexpr uint32_t PREV_MI_CB_OFFSET = 19456u;  /* 19 * 1024 B inside 20 KiB CB 8 slot */
 constexpr uint32_t LF_SYNC_OFFSET = 19456u;     /* Page 19 of DRAM SB record slot: +0 LF ready */
+constexpr uint32_t UNFILT_SYNC_OFFSET = 19520u; /* Page 19 + 64: unfiltered plane pixels flushed */
 constexpr uint32_t TILE_BUF_BYTES = 131072u;    /* 128 KiB direct L1/DRAM tile buffer per bool core */
 constexpr uint32_t COUNTS_STAGE_BYTES = 16384u; /* 16 KiB counts slot per bool core (>= 8256 B Vp9V3Counts) */
 constexpr uint32_t TILE_STAGE_SLOT_BYTES = TILE_BUF_BYTES + COUNTS_STAGE_BYTES; /* 144 KiB = 144 pages */
@@ -223,6 +224,12 @@ template <class Access>
 static inline bool wait_sb_ready(const Access &records, uint32_t slot_idx, uint32_t expected_tag,
                                  uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {
     return wait_dram_tag(records, slot_idx * SB_SLOT_BYTES, expected_tag, scratch64, frame_start, wait_unit);
+}
+
+template <class Access>
+static inline bool wait_unfilt_ready(const Access &records, uint32_t slot_idx, uint32_t expected_tag,
+                                     uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {
+    return wait_dram_tag(records, slot_idx * SB_SLOT_BYTES + UNFILT_SYNC_OFFSET, expected_tag, scratch64, frame_start, wait_unit);
 }
 
 }  // namespace vp9enc

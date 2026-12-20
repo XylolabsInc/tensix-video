@@ -27,6 +27,7 @@ using namespace vp9enc;
 #if defined(VP9ENC_ROLE_WORKER)
 
 struct alignas(64) WorkerWriterScratch {
+    alignas(64) uint32_t unfilt_line[16];
     alignas(64) uint8_t strip_u[32][64];
     alignas(64) uint8_t strip_v[32][64];
     alignas(64) uint8_t prev_u[32 * 32];
@@ -180,6 +181,7 @@ static void run_worker_writer() {
                 continue;
             }
 
+            /* Publish SB record + cur_mi + ready tag IMMEDIATELY to unblock downstream wavefront SBs & bool cores! */
             const uint32_t base_page = sb_idx * SB_SLOT_PAGES;
             rec->ready = 0u;
             fence_memory();
@@ -187,7 +189,14 @@ static void run_worker_writer() {
                 noc_async_write_page(base_page + p, rec_acc, src_addr + p * PAGE_BYTES);
             }
             write_dram_bytes(cur_mi_acc, sb_idx * MI_SLOT_BYTES, &rec->mi, sizeof(Vp9V3SbMiMeta));
+            noc_async_write_barrier();
 
+            rec->ready = tag;
+            fence_memory();
+            write_dram_bytes(rec_acc, sb_idx * SB_SLOT_BYTES, rec, DMA_ALIGN);
+            noc_async_write_barrier();
+
+            /* Flush unfiltered plane pixels overlapped with downstream SB execution, then signal LF. */
             uint32_t y_vis = min_u32(64u, height - sby * 64u);
             for (uint32_t y = 0u; y < y_vis; ++y) {
                 uint32_t py = sby * 64u + y;
@@ -206,16 +215,10 @@ static void run_worker_writer() {
                 invalidate_l1_cache();
                 uint32_t col_off = (sbx - 1u) * 32u;
                 for (uint32_t y = 0u; y < c_vis; ++y) {
-                    auto *du = reinterpret_cast<uint32_t *>(ws->strip_u[y]);
-                    auto *dv = reinterpret_cast<uint32_t *>(ws->strip_v[y]);
-                    const auto *pu = reinterpret_cast<const uint32_t *>(&ws->prev_u[y * 32u]);
-                    const auto *ru = reinterpret_cast<const uint32_t *>(&rec->recon_u[y * 32u]);
-                    const auto *pv = reinterpret_cast<const uint32_t *>(&ws->prev_v[y * 32u]);
-                    const auto *rv = reinterpret_cast<const uint32_t *>(&rec->recon_v[y * 32u]);
-                    for (uint32_t w = 0u; w < 8u; ++w) {
-                        du[w] = pu[w]; du[8u + w] = ru[w];
-                        dv[w] = pv[w]; dv[8u + w] = rv[w];
-                    }
+                    __builtin_memcpy(ws->strip_u[y], &ws->prev_u[y * 32u], 32u);
+                    __builtin_memcpy(ws->strip_u[y] + 32u, &rec->recon_u[y * 32u], 32u);
+                    __builtin_memcpy(ws->strip_v[y], &ws->prev_v[y * 32u], 32u);
+                    __builtin_memcpy(ws->strip_v[y] + 32u, &rec->recon_v[y * 32u], 32u);
                     uint32_t py = sby * 32u + y;
                     fence_memory();
                     write_dram_bytes(unfilt_acc, u_off + py * uv_stride + col_off, ws->strip_u[y], DMA_ALIGN);
@@ -224,14 +227,10 @@ static void run_worker_writer() {
             } else if (sbx + 1u == sb_cols) {
                 uint32_t col_off = sbx * 32u;
                 for (uint32_t y = 0u; y < c_vis; ++y) {
-                    auto *du = reinterpret_cast<uint32_t *>(ws->strip_u[y]);
-                    auto *dv = reinterpret_cast<uint32_t *>(ws->strip_v[y]);
-                    const auto *ru = reinterpret_cast<const uint32_t *>(&rec->recon_u[y * 32u]);
-                    const auto *rv = reinterpret_cast<const uint32_t *>(&rec->recon_v[y * 32u]);
-                    for (uint32_t w = 0u; w < 8u; ++w) {
-                        du[w] = ru[w]; du[8u + w] = 0u;
-                        dv[w] = rv[w]; dv[8u + w] = 0u;
-                    }
+                    __builtin_memcpy(ws->strip_u[y], &rec->recon_u[y * 32u], 32u);
+                    __builtin_memset(ws->strip_u[y] + 32u, 0, 32u);
+                    __builtin_memcpy(ws->strip_v[y], &rec->recon_v[y * 32u], 32u);
+                    __builtin_memset(ws->strip_v[y] + 32u, 0, 32u);
                     uint32_t py = sby * 32u + y;
                     fence_memory();
                     write_dram_bytes(unfilt_acc, u_off + py * uv_stride + col_off, ws->strip_u[y], DMA_ALIGN);
@@ -240,10 +239,9 @@ static void run_worker_writer() {
             }
             noc_async_write_barrier();
 
-            /* Publish ready tag after full records + cur_mi + unfilt barrier . */
-            rec->ready = tag;
+            ws->unfilt_line[0] = tag;
             fence_memory();
-            write_dram_bytes(rec_acc, sb_idx * SB_SLOT_BYTES, rec, DMA_ALIGN);
+            write_dram_bytes(rec_acc, sb_idx * SB_SLOT_BYTES + UNFILT_SYNC_OFFSET, ws->unfilt_line, DMA_ALIGN);
             noc_async_write_barrier();
 
             cb_pop_front(8, 1);

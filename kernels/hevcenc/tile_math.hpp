@@ -50,7 +50,7 @@ struct TileMath {
     }
 
     // 1-handshake fused 8-wide SFPU batch for 8 chroma 4x4 blocks (fwd DCT4 + deadzone Q/DQ + inv DCT4).
-    __attribute__((noinline, optimize("Os")))
+    __attribute__((noinline, HEVC_SLICE_OPT))
     void tx_quant_inv_4x4_batch8(const int16_t res[8][16], int16_t lv[8][16], int16_t rec[8][16],
                                  unsigned nz[8], int qp, bool is_inter = false) const {
         const int q_div = qp / 6;

@@ -105,10 +105,12 @@ inline bool wait_record_bytes(const Access &a, unsigned index, unsigned tag, voi
     invalidate_l1_cache();
     if (*ready == tag)
         return true;
+    uint32_t it = 0u, spins = 16u;
     for (;;) {
-        if (wall_units() - start_wall >= budget_units)
+        if (((++it & 63u) == 0u) && wall_units() - start_wall >= budget_units)
             return false;
-        for (unsigned k = 0; k < 16u; ++k) asm volatile("nop");
+        for (uint32_t k = 0; k < spins; ++k) asm volatile("nop");
+        if (spins < 512u) spins <<= 1;
         read_bytes(a, base, scratch, dma_alignment);
         noc_async_read_barrier();
         invalidate_l1_cache();

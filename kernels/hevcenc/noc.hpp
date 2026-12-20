@@ -124,10 +124,12 @@ bool wait_record_bytes(const Access &slots, unsigned index, uint32_t tag, void *
     invalidate_l1_cache();
     if (*word == tag)
         return true;
+    uint32_t it = 0u, spins = 16u;
     for (;;) {
-        if (budget && uint32_t(wall_units() - start_wall) > budget)
+        if (budget && ((++it & 63u) == 0u) && uint32_t(wall_units() - start_wall) > budget)
             return false;
-        for (unsigned k = 0; k < 16u; ++k) asm volatile("nop");
+        for (uint32_t k = 0; k < spins; ++k) asm volatile("nop");
+        if (spins < 512u) spins <<= 1;
         read_bytes(slots, base, scratch, dma_alignment);
         noc_async_read_barrier();
         invalidate_l1_cache();

@@ -466,12 +466,16 @@ class MultiStreamEncoder:
                         ))
                         states.append((is_p, frame_num, idr_pic_id))
                     ct, db_ct = e0._ct, e0._db_ct
+                    all_p = all(st[0] for st in states)
+                    all_i = all(not st[0] for st in states)
+                    r_src = e0._reader_p_src if all_p else (e0._reader_i_src if all_i else e0._reader_src)
+                    w_src = e0._writer_p_src if all_p else (e0._writer_i_src if all_i else e0._writer_src)
                     p1_desc = tt.ProgramDescriptor(
                         kernels=[
                             e0._kernel(e0._entropy_reader_src, self._h264_e_grid, ct, er_rt, tt.ReaderConfigDescriptor()),
                             e0._kernel(e0._entropy_writer_src, self._h264_e_grid, ct, er_rt, tt.WriterConfigDescriptor()),
-                            e0._kernel(e0._reader_src, self._h264_w_grid, ct, w_rt, tt.ReaderConfigDescriptor()),
-                            e0._kernel(e0._writer_src, self._h264_w_grid, ct, w_rt, tt.WriterConfigDescriptor()),
+                            e0._kernel(r_src, self._h264_w_grid, ct, w_rt, tt.ReaderConfigDescriptor()),
+                            e0._kernel(w_src, self._h264_w_grid, ct, w_rt, tt.WriterConfigDescriptor()),
                             self._h264_compute,
                         ],
                         semaphores=[],
@@ -521,10 +525,14 @@ class MultiStreamEncoder:
                     db_h_bufs_l.append(enc._fill_deblock_rt(is_p=is_p, poc=poc, db_pass=1, db_rt=db_h_rt))
                     states.append((is_p, poc))
                 ct = e0._ct
+                all_p = all(st[0] for st in states)
+                all_i = all(not st[0] for st in states)
+                r_src = e0._reader_p_src if all_p else (e0._reader_i_src if all_i else e0._reader_src)
+                w_src = e0._writer_p_src if all_p else (e0._writer_i_src if all_i else e0._writer_src)
                 p1_desc = tt.ProgramDescriptor(
                     kernels=[
-                        e0._kernel(e0._reader_src, self._hevc_w_grid, ct, w_rt, tt.ReaderConfigDescriptor()),
-                        e0._kernel(e0._writer_src, self._hevc_w_grid, ct, w_rt, tt.WriterConfigDescriptor()),
+                        e0._kernel(r_src, self._hevc_w_grid, ct, w_rt, tt.ReaderConfigDescriptor()),
+                        e0._kernel(w_src, self._hevc_w_grid, ct, w_rt, tt.WriterConfigDescriptor()),
                         self._hevc_compute,
                         e0._kernel(e0._entropy_reader_src, self._hevc_e_grid, ct, e_rt, tt.ReaderConfigDescriptor()),
                         e0._kernel(e0._entropy_writer_src, self._hevc_e_grid, ct, e_rt, tt.WriterConfigDescriptor()),

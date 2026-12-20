@@ -167,6 +167,7 @@ extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
         // Cache the CTU row source strip and reference search band once per row.
         load_row_source_strip(source, p, y, ws);
         unsigned ry_stride = 0, ruv_stride = 0;
+#ifndef HEVCENC_SLICE_I
         if (p.is_p) {
             load_row_ref_strip(ref, p, y, ws, ry_stride, ruv_stride);
             ws.me_ry_stride = ry_stride;
@@ -176,6 +177,7 @@ extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
             ws.me_row_seq = row_token;
             asm volatile("fence" ::: "memory");
         }
+#endif
 
         uint8_t prev_above_tl_y = 128, prev_above_tl_u = 128, prev_above_tl_v = 128;
         uint8_t left_y[16]{}, left_u[8]{}, left_v[8]{};
@@ -276,6 +278,18 @@ extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
             auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
             *reinterpret_cast<volatile uint32_t *>(&slot.ready) = 0;
             asm volatile("fence" ::: "memory");
+#if defined(HEVCENC_SLICE_I)
+            analyze_ctu_i(ws.pixels, slot.record, ws.nb, int(p.qp), math);
+#elif defined(HEVCENC_SLICE_P)
+            const RefView rv{
+                ws.ref_y + 20 * ry_stride + ref_pad + x * 16,
+                ws.ref_u + 10 * ruv_stride + ref_pad + x * 8,
+                ws.ref_v + 10 * ruv_stride + ref_pad + x * 8,
+                int(ry_stride),
+                int(ruv_stride),
+            };
+            analyze_ctu_p(ws.pixels, slot.record, rv, ws.nb, int(p.qp), math, hint_ptr, hint_tok);
+#else
             if (!p.is_p) {
                 analyze_ctu_i(ws.pixels, slot.record, ws.nb, int(p.qp), math);
             } else {
@@ -288,6 +302,7 @@ extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
                 };
                 analyze_ctu_p(ws.pixels, slot.record, rv, ws.nb, int(p.qp), math, hint_ptr, hint_tok);
             }
+#endif
 
             for (int i = 0; i < 16; ++i) left_y[i] = slot.record.pixels[i * 16 + 15];
             for (int i = 0; i < 8; ++i) {

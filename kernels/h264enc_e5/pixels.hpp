@@ -1438,7 +1438,13 @@ inline bool better_mv(const MvScore &a, const MvScore &b) {
     return a.qx < b.qx;
 }
 
-__attribute__((noinline, optimize("Os")))
+#if defined(H264ENC_SLICE_I) || defined(H264ENC_SLICE_P)
+#define H264_SLICE_OPT optimize("O2")
+#else
+#define H264_SLICE_OPT optimize("Os")
+#endif
+
+__attribute__((noinline, H264_SLICE_OPT))
 inline void search_part_mv(const uint8_t *src_mb, const RefView &ref,
                            int ox, int oy, int rw, int rh,
                            int mvp_x, int mvp_y, int seed1_x, int seed1_y,
@@ -1606,8 +1612,35 @@ inline void search_part_mv_lookahead(const uint8_t *src_mb, const RefView &ref,
         const int ix = floor_shift(qx, 2), iy = floor_shift(qy, 2);
         const int fx = qx & 3, fy = qy & 3;
         const uint8_t *base = ref.y + (oy + iy) * S + (ox + ix);
-        const int w00 = (4 - fx) * (4 - fy), w01 = fx * (4 - fy), w10 = (4 - fx) * fy, w11 = fx * fy;
         unsigned s = 0;
+        if (fy == 0 && fx == 2) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src + y * 16, *r0 = base + y * S;
+                for (int x = 0; x < rw; ++x)
+                    s += abs_diff_u8(sr[x], (int(r0[x]) + int(r0[x + 1]) + 1) >> 1);
+                if (s >= lim) break;
+            }
+            return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
+        }
+        if (fx == 0 && fy == 2) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
+                for (int x = 0; x < rw; ++x)
+                    s += abs_diff_u8(sr[x], (int(r0[x]) + int(r1[x]) + 1) >> 1);
+                if (s >= lim) break;
+            }
+            return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
+        }
+        if (fx == 2 && fy == 2) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
+                for (int x = 0; x < rw; ++x)
+                    s += abs_diff_u8(sr[x], (int(r0[x]) + int(r0[x + 1]) + int(r1[x]) + int(r1[x + 1]) + 2) >> 2);
+                if (s >= lim) break;
+            }
+            return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
+        }
+        const int w00 = (4 - fx) * (4 - fy), w01 = fx * (4 - fy), w10 = (4 - fx) * fy, w11 = fx * fy;
         for (int y = 0; y < rh; ++y) {
             const uint8_t *sr = src + y * 16;
             const uint8_t *r0 = base + y * S, *r1 = r0 + S;

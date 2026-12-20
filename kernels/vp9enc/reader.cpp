@@ -1236,7 +1236,7 @@ static __attribute__((noinline, VP9_HOT_OPT)) void eval_b8_v3(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void commit_skip_large_v3(
+static __attribute__((noinline, VP9_HOT_OPT)) void commit_skip_large_v3(
     WorkerScratch *ws, Vp9V3SbRecord *rec, unsigned bx_mi, unsigned by_mi, unsigned bsize,
     uint8_t mode, Vp9V3Mv mv)
 {
@@ -1277,7 +1277,7 @@ static __attribute__((noinline, optimize("Os"))) void commit_skip_large_v3(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void commit_b16_v3(
+static __attribute__((noinline, VP9_HOT_OPT)) void commit_b16_v3(
     Vp9V3SbRecord *rec, const Vp9V3Cand16 *c, unsigned bx_mi, unsigned by_mi)
 {
     unsigned lx0 = bx_mi * 8u, ly0 = by_mi * 8u, clx0 = lx0 >> 1, cly0 = ly0 >> 1;
@@ -1300,7 +1300,7 @@ static __attribute__((noinline, optimize("Os"))) void commit_b16_v3(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void commit_b8_v3(
+static __attribute__((noinline, VP9_HOT_OPT)) void commit_b8_v3(
     Vp9V3SbRecord *rec, const Vp9V3Cand8 *c, unsigned bx_mi, unsigned by_mi)
 {
     unsigned idx = by_mi * 8u + bx_mi;
@@ -1320,7 +1320,7 @@ static __attribute__((noinline, optimize("Os"))) void commit_b8_v3(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void encode_sb_v3(
+static __attribute__((noinline, VP9_HOT_OPT)) void encode_sb_v3(
     WorkerScratch *ws, const Vp9V3SbMiMeta *abv_mi, const Vp9V3SbMiMeta *lft_mi,
     const Vp9V3SbMiMeta *al_mi, const Vp9V3SbMiMeta *prev_mi,
     int is_key, int use_prev_mvs, int allow_hp, int enable_subpel,
@@ -1525,9 +1525,9 @@ static __attribute__((noinline, VP9_LF_OPT)) bool filter_rows_wpp_dram(
             const uint32_t half = sbx & 1u;
             const uint32_t pair_col = (sbx & ~1u) * 32u;
 
-            if (!wait_sb_ready(rec_acc, sb_idx, tag, ls->ready_line, frame_start, wait_unit)) return false;
+            if (!wait_unfilt_ready(rec_acc, sb_idx, tag, ls->ready_line, frame_start, wait_unit)) return false;
             if (half == 0u && sbx + 1u < sb_cols) {
-                if (!wait_sb_ready(rec_acc, sb_idx + 1u, tag, ls->ready_line, frame_start, wait_unit)) return false;
+                if (!wait_unfilt_ready(rec_acc, sb_idx + 1u, tag, ls->ready_line, frame_start, wait_unit)) return false;
             }
             if (sby > 0u && half == 0u) {
                 uint32_t dep_sbx = min_u32((sbx | 1u) + 1u, sb_cols - 1u);
@@ -2076,7 +2076,7 @@ static void run_worker_reader() {
     if (best_lf == 0u) {
         if (!timed_out) {
             for (uint32_t i = 0u; i < total_sbs; ++i) {
-                if (!wait_sb_ready(rec_acc, i, tag, ls->ready_line, frame_start, wait_unit)) {
+                if (!wait_unfilt_ready(rec_acc, i, tag, ls->ready_line, frame_start, wait_unit)) {
                     timed_out = true; timeout_site = SITE_LF_ALL_SBS; break;
                 }
             }

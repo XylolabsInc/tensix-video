@@ -215,7 +215,11 @@ class HEVCEncoder:
         self._deblock_grid = _coords_to_range_set(ttnn, self._deblock_coords)
 
         self._reader_src = _inline_source(KERNELS / "reader.cpp")
+        self._reader_i_src = "#define HEVCENC_SLICE_I\n" + self._reader_src
+        self._reader_p_src = "#define HEVCENC_SLICE_P\n" + self._reader_src
         self._writer_src = _inline_source(KERNELS / "writer.cpp")
+        self._writer_i_src = "#define HEVCENC_SLICE_I\n" + self._writer_src
+        self._writer_p_src = "#define HEVCENC_SLICE_P\n" + self._writer_src
         self._entropy_reader_src = _inline_source(KERNELS / "entropy_reader.cpp")
         self._entropy_writer_src = _inline_source(KERNELS / "entropy_writer.cpp")
         self._deblock_reader_src = _inline_source(KERNELS / "deblock_reader.cpp")
@@ -421,8 +425,14 @@ class HEVCEncoder:
         if not analyze:
             desc = tt.ProgramDescriptor(kernels=[e_reader, e_writer], semaphores=[], cbs=self._entropy_cbs)
             return buffers, desc
-        reader = self._kernel(self._reader_src, self._worker_grid, ct, w_rt, tt.ReaderConfigDescriptor())
-        writer = self._kernel(self._writer_src, self._worker_grid, ct, w_rt, tt.WriterConfigDescriptor())
+        reader = self._kernel(
+            self._reader_p_src if is_p else self._reader_i_src,
+            self._worker_grid, ct, w_rt, tt.ReaderConfigDescriptor(),
+        )
+        writer = self._kernel(
+            self._writer_p_src if is_p else self._writer_i_src,
+            self._worker_grid, ct, w_rt, tt.WriterConfigDescriptor(),
+        )
         desc = tt.ProgramDescriptor(
             kernels=[reader, writer, self._compute_desc, e_reader, e_writer],
             semaphores=[],

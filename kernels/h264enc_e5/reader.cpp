@@ -165,6 +165,7 @@ extern "C" void h264enc_thread() {
         const uint32_t row_token = (p.tag << 12) | (y + 1u);
         load_row_source_strip(source, p, y, ws);
         unsigned ry_stride = 0, ruv_stride = 0;
+#ifndef H264ENC_SLICE_I
         if (p.is_p) {
             load_row_ref_strip(ref, p, y, ws, ry_stride, ruv_stride);
             ws.me_ry_stride = ry_stride;
@@ -174,6 +175,7 @@ extern "C" void h264enc_thread() {
             ws.me_row_seq = row_token;
             asm volatile("fence" ::: "memory");
         }
+#endif
 
         uint8_t prev_above_tl[3] = {128, 128, 128};
         uint8_t cur_tl[3] = {128, 128, 128};
@@ -266,6 +268,19 @@ extern "C" void h264enc_thread() {
             auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
             *reinterpret_cast<volatile uint32_t *>(&slot.ready) = 0;
             asm volatile("fence" ::: "memory");
+#if defined(H264ENC_SLICE_I)
+            analyze_i16(ws.pixels, slot.record, above_ptr, x ? &left : nullptr, int(p.qp), math, tl_ptr);
+#elif defined(H264ENC_SLICE_P)
+            const RefView rv{
+                ws.ref_y + ref_luma_origin * ry_stride + ref_pad + x * 16,
+                ws.ref_u + ref_chroma_origin * ruv_stride + ref_pad + x * 8,
+                ws.ref_v + ref_chroma_origin * ruv_stride + ref_pad + x * 8,
+                int(ry_stride),
+                int(ruv_stride),
+            };
+            analyze_p(ws.pixels, slot.record, rv, above_ptr, x ? &left : nullptr,
+                      mv_a_ptr, mv_b_ptr, mv_c_ptr, mv_d_ptr, int(p.qp), math, tl_ptr, hint_ptr, hint_tok);
+#else
             if (!p.is_p) {
                 analyze_i16(ws.pixels, slot.record, above_ptr, x ? &left : nullptr, int(p.qp), math, tl_ptr);
             } else {
@@ -279,6 +294,7 @@ extern "C" void h264enc_thread() {
                 analyze_p(ws.pixels, slot.record, rv, above_ptr, x ? &left : nullptr,
                           mv_a_ptr, mv_b_ptr, mv_c_ptr, mv_d_ptr, int(p.qp), math, tl_ptr, hint_ptr, hint_tok);
             }
+#endif
             left = slot.record.edge;
             left_mv = slot.record.motion;
             asm volatile("fence" ::: "memory");

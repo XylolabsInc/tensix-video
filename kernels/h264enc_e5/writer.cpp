@@ -87,6 +87,13 @@ extern "C" __attribute__((optimize("Os"))) void h264enc_thread() {
             ++flushed_x;
         };
 
+#ifdef H264ENC_SLICE_I
+        while (flushed_x < cols && !aborted) {
+            cb_wait_front(record_cb, 1);
+            flush_one();
+        }
+        continue;
+#else
         if (!p.is_p) {
             while (flushed_x < cols && !aborted) {
                 cb_wait_front(record_cb, 1);
@@ -182,6 +189,7 @@ extern "C" __attribute__((optimize("Os"))) void h264enc_thread() {
         }
         ws.me_row_ack = row_token;
         asm volatile("fence" ::: "memory");
+#endif
     }
 }
 

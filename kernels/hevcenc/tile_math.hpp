@@ -43,79 +43,52 @@ struct TileMath {
         nz1 = sm.tx_quant_inv_4x4(res1, lv1, rec1, qp, false, is_inter);
     }
 
-    // 8-wide SFPU batch for 8 chroma 4x4 blocks with literal lane offsets and DC-only inverse shortcut.
-    __attribute__((noinline))
+    // 1-handshake fused 8-wide SFPU batch for 8 chroma 4x4 blocks (fwd DCT4 + deadzone Q/DQ + inv DCT4).
+    __attribute__((noinline, optimize("Os")))
     void tx_quant_inv_4x4_batch8(const int16_t res[8][16], int16_t lv[8][16], int16_t rec[8][16],
                                  unsigned nz[8], int qp, bool is_inter = false) const {
-        static constexpr uint16_t voff16[16] = {
-            0, 1, 64, 65, 128, 129, 192, 193,
-            256, 257, 320, 321, 384, 385, 448, 449
-        };
-        int32_t *__restrict__ t0 = reserve_input();
-        for (unsigned k = 0; k < 8; ++k) {
-            const unsigned lb = k * 2;
-            const int16_t *__restrict__ rk = res[k];
-            for (unsigned i = 0; i < 16; ++i) t0[voff16[i] + lb] = int32_t(rk[i]);
-        }
-        const int32_t *__restrict__ out = run_op(op_fwd_dct4);
-
         const int q_div = qp / 6;
         const int q_rem = qp % 6;
-        const int qbits = 19 + q_div;
-        const int qoff = (is_inter ? 145 : 171) << (qbits - 9);
-        const int qs = fwd_scale[q_rem];
-        const int ds = 16 * inv_scale[q_rem];
-        const uint32_t ac_min = ((1u << qbits) - uint32_t(qoff) + uint32_t(qs) - 1u) / uint32_t(qs);
-        const int ac_bias = int(ac_min) - 1;
-        const uint32_t ac_span = uint32_t(ac_bias) << 1;
-        int32_t deq[8][16];
-        unsigned any_nz = 0, any_ac = 0;
+        const int32_t qs2 = int32_t(fwd_scale[q_rem]) << (8 - q_div);
+        const int32_t qoff2 = int32_t(is_inter ? 145 : 171) << 18;
+        const int32_t deq_mul = int32_t(inv_scale[q_rem]) << q_div;
+        const int32_t deq_add = (q_div == 0) ? 1 : 0;
+
+        int32_t *__restrict__ t0 = reserve_input();
         for (unsigned k = 0; k < 8; ++k) {
-            const unsigned lb = k * 2;
+            int32_t *__restrict__ p = t0 + k * 2;
+            const int16_t *__restrict__ rk = res[k];
+            for (unsigned r = 0; r < 4; ++r) {
+                int32_t *__restrict__ pr = p + r * 128;
+                const int16_t *__restrict__ sr = rk + r * 4;
+                pr[0] = sr[0]; pr[1] = sr[1]; pr[64] = sr[2]; pr[65] = sr[3];
+            }
+            int32_t *__restrict__ pq = p + 512;
+            pq[0] = qs2; pq[1] = qoff2; pq[64] = deq_mul; pq[65] = deq_add;
+        }
+        const int32_t *__restrict__ out = run_op(op_fused_dct4_qdq);
+
+        for (unsigned k = 0; k < 8; ++k) {
+            const int32_t *__restrict__ pl = out + 512 + k * 2;
             int16_t *__restrict__ lk = lv[k];
-            int32_t *__restrict__ dk = deq[k];
             unsigned cnz = 0;
-            for (unsigned i = 0; i < 16; ++i) {
-                const int cv = int(out[voff16[i] + lb]);
-                if (uint32_t(cv + ac_bias) <= ac_span) {
-                    lk[i] = 0;
-                    dk[i] = 0;
-                    continue;
-                }
-                const int l = hevc_quant_32(cv, qs, qoff, qbits);
-                lk[i] = int16_t(l);
-                ++cnz;
-                if (i != 0) any_ac = 1;
-                dk[i] = hevc_dequant_4x4(l, ds, q_div);
+            for (unsigned r = 0; r < 4; ++r) {
+                const int32_t *__restrict__ pr = pl + r * 128;
+                int16_t *__restrict__ dr = lk + r * 4;
+                int32_t v0 = pr[0], v1 = pr[1], v2 = pr[64], v3 = pr[65];
+                dr[0] = int16_t(v0); dr[1] = int16_t(v1); dr[2] = int16_t(v2); dr[3] = int16_t(v3);
+                cnz += (v0 != 0) + (v1 != 0) + (v2 != 0) + (v3 != 0);
             }
             nz[k] = cnz;
-            any_nz |= cnz;
-        }
-        release_result();
-
-        if (!any_nz) return;
-        if (!any_ac) {
-            for (unsigned k = 0; k < 8; ++k) {
-                if (nz[k]) {
-                    const int v0 = clip_s16((deq[k][0] * 64 + 64) >> 7);
-                    const int16_t ov = clip_s16((v0 * 64 + 2048) >> 12);
-                    for (unsigned i = 0; i < 16; ++i) rec[k][i] = ov;
-                }
-            }
-            return;
-        }
-        int32_t *__restrict__ t1 = reserve_input();
-        for (unsigned k = 0; k < 8; ++k) {
-            const unsigned lb = k * 2;
-            const int32_t *__restrict__ dk = deq[k];
-            for (unsigned i = 0; i < 16; ++i) t1[voff16[i] + lb] = dk[i];
-        }
-        const int32_t *__restrict__ iout = run_op(op_inv_dct4);
-        for (unsigned k = 0; k < 8; ++k) {
-            if (nz[k]) {
-                const unsigned lb = k * 2;
+            if (cnz) {
+                const int32_t *__restrict__ pr0 = out + k * 2;
                 int16_t *__restrict__ rck = rec[k];
-                for (unsigned i = 0; i < 16; ++i) rck[i] = int16_t(iout[voff16[i] + lb]);
+                for (unsigned r = 0; r < 4; ++r) {
+                    const int32_t *__restrict__ pr = pr0 + r * 128;
+                    int16_t *__restrict__ dr = rck + r * 4;
+                    dr[0] = int16_t(pr[0]); dr[1] = int16_t(pr[1]);
+                    dr[2] = int16_t(pr[64]); dr[3] = int16_t(pr[65]);
+                }
             }
         }
         release_result();
@@ -130,19 +103,18 @@ struct TileMath {
             nz[0] = nz[1] = nz[2] = nz[3] = 0;
             return;
         }
-        static constexpr uint16_t coff8[8] = {0, 1, 64, 65, 128, 129, 192, 193};
-        // Four 8-row lane groups invariant under 16x16 face transpose (G0->G0, G1<->G2, G3->G3).
-        static constexpr uint16_t g0_lb[8] = {0, 16, 4, 20, 8, 24, 12, 28};
-        static constexpr uint16_t gb_in[4] = {0, 32, 2, 34};
-        static constexpr uint16_t gb_out[4] = {0, 2, 32, 34};
+        auto coff8_of  = [](unsigned i) -> unsigned { return ((i >> 1) << 6) | (i & 1u); };
+        auto g0_lb_of  = [](unsigned i) -> unsigned { return ((i & 1u) << 4) | ((i & 6u) << 1); };
+        auto gb_in_of  = [](unsigned q) -> unsigned { return ((q & 1u) << 5) | (q & 2u); };
+        auto gb_out_of = [](unsigned q) -> unsigned { return ((q & 2u) << 4) | ((q & 1u) << 1); };
 
         int32_t *__restrict__ t0 = reserve_input();
         for (unsigned q = 0; q < 4; ++q) {
             if (!(active_mask & (1u << q))) continue;
-            const unsigned qb = gb_in[q];
+            const unsigned qb = gb_in_of(q);
             const int16_t *__restrict__ rq = res[q];
             for (unsigned r = 0; r < 8; ++r) {
-                const unsigned lb = qb + g0_lb[r];
+                const unsigned lb = qb + g0_lb_of(r);
                 const int16_t *__restrict__ rr = rq + r * 8;
                 t0[lb + 0] = rr[0];   t0[lb + 1] = rr[1];
                 t0[lb + 64] = rr[2];  t0[lb + 65] = rr[3];
@@ -160,11 +132,11 @@ struct TileMath {
                 nz[q] = 0;
                 continue;
             }
-            const unsigned qb = gb_out[q];
+            const unsigned qb = gb_out_of(q);
             int16_t *__restrict__ lq = lv[q];
             int32_t *__restrict__ dq = deq[q];
             for (unsigned r = 0; r < 8; ++r) {
-                const unsigned co_r = coff8[r] + qb;
+                const unsigned co_r = coff8_of(r) + qb;
                 int *__restrict__ cr = coeff_q + r * 8;
                 cr[0] = int(o1[co_r + 0]);  cr[1] = int(o1[co_r + 16]);
                 cr[2] = int(o1[co_r + 4]);  cr[3] = int(o1[co_r + 20]);
@@ -194,10 +166,10 @@ struct TileMath {
         int32_t *__restrict__ t2 = reserve_input();
         for (unsigned q = 0; q < 4; ++q) {
             if (!nz[q]) continue;
-            const unsigned qb = gb_in[q];
+            const unsigned qb = gb_in_of(q);
             const int32_t *__restrict__ dq = deq[q];
             for (unsigned r = 0; r < 8; ++r) {
-                const unsigned co_r = coff8[r] + qb;
+                const unsigned co_r = coff8_of(r) + qb;
                 const int32_t *__restrict__ dr = dq + r * 8;
                 t2[co_r + 0]  = dr[0]; t2[co_r + 16] = dr[1];
                 t2[co_r + 4]  = dr[2]; t2[co_r + 20] = dr[3];
@@ -208,10 +180,10 @@ struct TileMath {
         const int32_t *__restrict__ o3 = run_op(op_inv_dct8_2d);
         for (unsigned q = 0; q < 4; ++q) {
             if (nz[q]) {
-                const unsigned qb = gb_out[q];
+                const unsigned qb = gb_out_of(q);
                 int16_t *__restrict__ rcq = rec[q];
                 for (unsigned r = 0; r < 8; ++r) {
-                    const unsigned lb = qb + g0_lb[r];
+                    const unsigned lb = qb + g0_lb_of(r);
                     int16_t *__restrict__ dr = rcq + r * 8;
                     dr[0] = int16_t(o3[lb + 0]);   dr[1] = int16_t(o3[lb + 1]);
                     dr[2] = int16_t(o3[lb + 64]);  dr[3] = int16_t(o3[lb + 65]);

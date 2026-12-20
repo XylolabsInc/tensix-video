@@ -11,13 +11,17 @@
 
 static inline void issue(const volatile uint32_t* image, uint32_t op) {
     const volatile uint32_t* program = image + image[2 * op];
-    const uint32_t size = image[2 * op + 1];
-    for (uint32_t i = 0; i < size; ++i) {
-        ckernel::instrn_buffer[0] = program[i];
+    uint32_t size = image[2 * op + 1];
+    while (size >= 8) {
+#pragma GCC unroll 8
+        for (unsigned j = 0; j < 8; ++j) ckernel::instrn_buffer[0] = program[j];
+        program += 8;
+        size -= 8;
     }
+    while (size--) ckernel::instrn_buffer[0] = *program++;
 }
 
-static inline void run_sfpu(const volatile uint32_t* image, uint32_t op) {
+static __attribute__((noinline)) void run_sfpu(const volatile uint32_t* image, uint32_t op) {
     ckernel::addr_mod_t{}.set(ckernel::ADDR_MOD_7);
     ckernel::math::reset_counters(p_setrwc::SET_ABD_F);
     _llk_math_eltwise_sfpu_start_(0);
@@ -71,6 +75,12 @@ void kernel_main() {
             copy_ready = false;
 #ifdef TRISC_MATH
             run_sfpu(image, pass1);
+#endif
+        } else if (op == 7) {
+#ifdef TRISC_MATH
+            run_sfpu(image, 4u);
+            run_sfpu(image, 6u);
+            run_sfpu(image, 5u);
 #endif
         } else {
 #ifdef TRISC_MATH

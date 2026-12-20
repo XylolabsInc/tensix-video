@@ -10,16 +10,19 @@
 
 static inline void issue(const volatile uint32_t* image, uint32_t op) {
     const volatile uint32_t* program = image + image[2 * op];
-    const uint32_t size = image[2 * op + 1];
-    for (uint32_t i = 0; i < size; ++i) {
-        ckernel::instrn_buffer[0] = program[i];
+    uint32_t size = image[2 * op + 1];
+    while (size >= 8) {
+#pragma GCC unroll 8
+        for (unsigned j = 0; j < 8; ++j) ckernel::instrn_buffer[0] = program[j];
+        program += 8;
+        size -= 8;
     }
+    while (size--) ckernel::instrn_buffer[0] = *program++;
 }
 #endif
 
 void kernel_main() {
     constexpr uint32_t pages = get_compile_time_arg_val(0);
-    constexpr uint32_t deblock_op = 25;
     compute_kernel_hw_startup(0, 16);
     copy_init(0);
 #ifdef TRISC_MATH
@@ -52,16 +55,7 @@ void kernel_main() {
         if (c) copy_tile(2, 0, 2);
 #ifdef TRISC_MATH
         _llk_math_eltwise_sfpu_start_(0);
-        const uint32_t op = cmd & 255;
-        if (op == deblock_op) {
-            const uint32_t edges = (cmd >> 12) & 15;
-            for (uint32_t e = 0; e < 4; ++e) {
-                if (edges & (1u << e))
-                    issue(image, deblock_op + (e == 0 && (cmd & (1u << 16)) ? 4 : e));
-            }
-        } else {
-            issue(image, op);
-        }
+        issue(image, cmd & 255);
         _llk_math_eltwise_sfpu_done_();
 #endif
         tile_regs_commit();

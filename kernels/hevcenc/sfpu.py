@@ -42,5 +42,8 @@ class SFPU(InstructionStream):
     def absolute(self, dest, source):
         self.alu(0x7d, source, dest, 0)
 
+    def bitand(self, dest, source):
+        self.alu(0x7e, source, dest, 0)
+
     def mul24(self, dest, x, y, high=False):
         self.emit(0x98, (x << 16) | (y << 12) | (ZERO << 8) | (dest << 4) | int(high))

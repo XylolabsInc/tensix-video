@@ -159,7 +159,7 @@ inline unsigned hevc_rdoq_quant_dequant(const int *coeff, int16_t *level, int32_
 }
 
 struct ScalarMath {
-    __attribute__((noinline))
+    __attribute__((noinline, optimize("Os")))
     unsigned tx_quant_inv_4x4(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_dst, bool is_inter = false) const {
         int tmp[16], coeff[16];
@@ -310,7 +310,7 @@ struct ScalarMath {
             nz[q] = (active_mask & (1u << q)) ? tx_quant_inv_8x8(res[q], lv[q], rec[q], qp, is_inter) : 0u;
     }
 
-    __attribute__((noinline))
+    __attribute__((noinline, optimize("Os")))
     unsigned tx_quant_inv_8x8(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_inter = false) const {
         // Exact H.265 8x8 DCT-II even/odd butterfly decomposition.

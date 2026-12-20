@@ -366,6 +366,7 @@ class VP9Encoder:
         self.unfilt = self.rc_state = self.probs_state = None
         self.pic_slots = [None, None, None]
         self.mi_slots = [None, None]
+        self._src_contiguous = (self.width == self.y_stride and self.cw == self.uv_stride)
         self._src_buf = np.zeros(self.recon_pages * PAGE_BYTES, dtype=np.uint8)
         self._src_torch = torch.from_numpy(self._src_buf).view(torch.uint32).reshape(self.recon_pages, PAGE_BYTES // 4)
         try:
@@ -411,17 +412,20 @@ class VP9Encoder:
 
     def _upload_source(self, raw_i420: bytes) -> None:
         src_arr = np.frombuffer(raw_i420, dtype=np.uint8)
-        src = dst = 0
-        for w, h, stride in (
-            (self.width, self.height, self.y_stride),
-            (self.cw, self.ch, self.uv_stride),
-            (self.cw, self.ch, self.uv_stride),
-        ):
-            self._src_buf[dst : dst + h * stride].reshape(h, stride)[:, :w] = (
-                src_arr[src : src + h * w].reshape(h, w)
-            )
-            dst += h * stride
-            src += h * w
+        if self._src_contiguous:
+            self._src_buf[: self.visible_bytes] = src_arr
+        else:
+            src = dst = 0
+            for w, h, stride in (
+                (self.width, self.height, self.y_stride),
+                (self.cw, self.ch, self.uv_stride),
+                (self.cw, self.ch, self.uv_stride),
+            ):
+                self._src_buf[dst : dst + h * stride].reshape(h, stride)[:, :w] = (
+                    src_arr[src : src + h * w].reshape(h, w)
+                )
+                dst += h * stride
+                src += h * w
         host = ttnn.from_torch(self._src_torch, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
         ttnn.copy_host_to_device_tensor(host, self.source)
 
@@ -441,7 +445,7 @@ class VP9Encoder:
             dst += h * w
         return out.tobytes()
 
-    def encode(self, raw_i420: bytes, *, force_key: bool = False, timed: bool = False) -> VP9EncodedFrame:
+    def _fill_program_rt(self, raw_i420: bytes, *, force_key: bool, w_rt, b_rt):
         self.tag += 1
         frame_tag = self.frame_idx + 1
         is_key = bool(force_key or (self.frame_idx % self.gop_size == 0))
@@ -472,7 +476,6 @@ class VP9Encoder:
             self.tile_stage,
             self.probs_state,
         ]
-        ct = self._ct
         common_rt = [
             *(t.buffer_address() for t in tensors[:11]),
             self.width,
@@ -495,18 +498,17 @@ class VP9Encoder:
             tensors[11].buffer_address(),
             tensors[12].buffer_address(),
         ]
-
-        def pad32(vals: list[int]) -> list[int]:
-            return [*vals, *([0] * (32 - len(vals)))]
-
-        w_rt = ttnn.RuntimeArgs()
+        pad = [0] * (32 - len(common_rt) - 1 - len(tail_rt))
         for rank, (x, y) in enumerate(self.worker_coords):
-            w_rt[x][y] = pad32([*common_rt, rank, *tail_rt])
-
-        b_rt = ttnn.RuntimeArgs()
+            w_rt[x][y] = [*common_rt, rank, *tail_rt, *pad]
         for br, (bx, by) in enumerate(self.bool_coords):
-            b_rt[bx][by] = pad32([*common_rt, br, *tail_rt])
+            b_rt[bx][by] = [*common_rt, br, *tail_rt, *pad]
+        return (is_key, recon_slot), tensors
 
+    def _prepare_program(self, raw_i420: bytes, *, force_key: bool = False):
+        w_rt, b_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        state, tensors = self._fill_program_rt(raw_i420, force_key=force_key, w_rt=w_rt, b_rt=b_rt)
+        ct = self._ct
         w_reader = ttnn.KernelDescriptor(
             kernel_source=self.w_reader_src,
             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
@@ -539,21 +541,14 @@ class VP9Encoder:
             runtime_args=b_rt,
             config=ttnn.WriterConfigDescriptor(),
         )
-
         desc = ttnn.ProgramDescriptor(
             kernels=[w_writer, w_reader, b_writer, b_reader, self.compute_desc],
             cbs=self.cbs,
         )
-        if timed:
-            ttnn.synchronize_device(self.device)
-            t0 = perf_counter_ns()
-            ttnn.generic_op(tensors, desc)
-            ttnn.synchronize_device(self.device)
-            elapsed_ns = perf_counter_ns() - t0
-        else:
-            ttnn.generic_op(tensors, desc)
-            elapsed_ns = 0
+        return state, tensors, desc
 
+    def _finish_program(self, state, elapsed_ns: int) -> VP9EncodedFrame:
+        is_key, recon_slot = state
         comp = _read_u32(self.completion).tobytes()
         status, frame_bytes, _comp_hdr, timeout_site, done_tag, chosen_q, chosen_lf = unpack_from("<7I", comp)
         self.last_device_ticks = unpack_from("<I", comp, 44)[0]
@@ -583,6 +578,19 @@ class VP9Encoder:
             elapsed_ns=elapsed_ns,
             device_ticks=self.last_device_ticks,
         )
+
+    def encode(self, raw_i420: bytes, *, force_key: bool = False, timed: bool = False) -> VP9EncodedFrame:
+        state, tensors, desc = self._prepare_program(raw_i420, force_key=force_key)
+        if timed:
+            ttnn.synchronize_device(self.device)
+            t0 = perf_counter_ns()
+            ttnn.generic_op(tensors, desc)
+            ttnn.synchronize_device(self.device)
+            elapsed_ns = perf_counter_ns() - t0
+        else:
+            ttnn.generic_op(tensors, desc)
+            elapsed_ns = 0
+        return self._finish_program(state, elapsed_ns)
 
     def close(self) -> None:
         for name in (

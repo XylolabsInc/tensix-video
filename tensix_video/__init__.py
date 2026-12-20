@@ -17,10 +17,12 @@ _EXPORTS = {
     "H264MultiCoreDecoder": (".h264_decoder_grid", "H264Decoder"),
     "HEVCDecoder": (".hevc_decoder", "HEVCDecoder"),
     "HEVCEncoder": (".hevc_encoder", "HEVCEncoder"),
+    "MultiStreamEncoder": (".multi_stream", "MultiStreamEncoder"),
     "VP9Decoder": (".decoder", "VP9Decoder"),
     "VP9DecoderStreamed": (".vp9_decoder_streamed", "VP9DecoderStreamed"),
     "VP9Encoder": (".vp9_encoder", "VP9Encoder"),
     "open_decoder_device": (".decoder", "open_decoder_device"),
+    "partition_grid": (".multi_stream", "partition_grid"),
 }
 
 __all__ = list(_EXPORTS)

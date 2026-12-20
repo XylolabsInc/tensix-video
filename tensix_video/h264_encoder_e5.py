@@ -241,7 +241,9 @@ class H264Encoder:
         self._compute_src = (KERNELS / "compute.cpp").read_text()
 
         self._source = self._records = self._unfiltered = self._recon = self._ref = None
-        self._dmeta = self._rc = self._db_sync = self._completion = self._output = self._code = None
+        self._dmeta = self._rc = self._db_sync = self._completion = self._db_completion = self._output = self._code = None
+        self._prev_used_qp = self._init_qp
+        self._src_contiguous = all(w == s for w, _, s in self._layout)
         self._src_pages = pages(self._picture_bytes, PAGE)
         self._src_buf = np.zeros(self._src_pages * PAGE, dtype=np.uint8)
         self._src_torch = self._torch.from_numpy(self._src_buf).view(self._torch.uint32).reshape(self._src_pages, PAGE // 4)
@@ -262,6 +264,7 @@ class H264Encoder:
             pack_into("<qQ4I", rc_init, 0, 0, 0, self._init_qp, self._target_bps, 0, self._init_qp)
             self._rc = self._upload_bytes(rc_init)
             self._completion = self._upload_bytes(bytes(PAGE))
+            self._db_completion = self._upload_bytes(bytes(PAGE))
             default_cap = max(256 * 1024, self._cols * self._rows * 512)
             raw_cap = default_cap if output_capacity is None else output_capacity
             cap = aligned(max(raw_cap, self._num_slices * PAGE), self._num_slices * PAGE)
@@ -343,12 +346,15 @@ class H264Encoder:
 
     def _upload_source(self, raw: memoryview) -> None:
         src_arr = np.frombuffer(raw, dtype=np.uint8)
-        src = dst = 0
-        for width, height, stride in self._layout:
-            plane_dst = self._src_buf[dst:dst + height * stride].reshape(height, stride)
-            plane_dst[:, :width] = src_arr[src:src + height * width].reshape(height, width)
-            src += height * width
-            dst += height * stride
+        if self._src_contiguous:
+            self._src_buf[:self._visible_bytes] = src_arr
+        else:
+            src = dst = 0
+            for width, height, stride in self._layout:
+                plane_dst = self._src_buf[dst:dst + height * stride].reshape(height, stride)
+                plane_dst[:, :width] = src_arr[src:src + height * width].reshape(height, width)
+                src += height * width
+                dst += height * stride
         host = self._tt.from_torch(self._src_torch, dtype=self._tt.uint32, layout=self._tt.ROW_MAJOR_LAYOUT)
         self._tt.copy_host_to_device_tensor(host, self._source)
 
@@ -389,8 +395,8 @@ class H264Encoder:
         code_args = tt.TensorAccessorArgs(self._code).get_compile_time_args()
         return [self._code_pages, 3, 3 + len(page_args), *page_args, *code_args]
 
-    def _build_pass1(self, source, *, analyze: bool, is_p: bool, frame_num: int, idr_pic_id: int):
-        tt = self._tt
+    def _fill_pass1_rt(self, source, *, analyze: bool, is_p: bool, frame_num: int, idr_pic_id: int,
+                       er_args, w_args=None) -> list:
         buffers = [source, self._records, self._unfiltered, self._output,
                    self._completion, self._code, self._ref, self._dmeta, self._rc]
         common = [b.buffer_address() for b in buffers] + [
@@ -398,46 +404,51 @@ class H264Encoder:
         ]
         count = len(self._worker_coords)
         out_pages = self._output_pages
-        ct = self._ct
-
         ns = self._num_slices
-        er_args, ew_args = tt.RuntimeArgs(), tt.RuntimeArgs()
         for sid, (ex, ey) in enumerate(self._entropy_coords):
-            row = self._pad_rt([*common, 0, count, out_pages, self._wait_unit, sid, ns])
-            er_args[ex][ey] = row
-            ew_args[ex][ey] = list(row)
+            er_args[ex][ey] = self._pad_rt([*common, 0, count, out_pages, self._wait_unit, sid, ns])
+        if analyze and w_args is not None:
+            for (x, y), sid, r_idx, nw in self._worker_assignments:
+                w_args[x][y] = self._pad_rt([*common, r_idx, nw, out_pages, self._wait_unit, sid, ns])
+        return buffers
 
+    def _build_pass1(self, source, *, analyze: bool, is_p: bool, frame_num: int, idr_pic_id: int):
+        tt = self._tt
+        ct = self._ct
+        er_args = tt.RuntimeArgs()
+        w_args = tt.RuntimeArgs() if analyze else None
+        buffers = self._fill_pass1_rt(source, analyze=analyze, is_p=is_p, frame_num=frame_num,
+                                      idr_pic_id=idr_pic_id, er_args=er_args, w_args=w_args)
         er_desc = self._kernel(self._entropy_reader_src, self._entropy_grid, ct, er_args, tt.ReaderConfigDescriptor())
-        ew_desc = self._kernel(self._entropy_writer_src, self._entropy_grid, ct, ew_args, tt.WriterConfigDescriptor())
+        ew_desc = self._kernel(self._entropy_writer_src, self._entropy_grid, ct, er_args, tt.WriterConfigDescriptor())
         if not analyze:
             return buffers, tt.ProgramDescriptor(kernels=[er_desc, ew_desc], semaphores=[], cbs=self._entropy_cbs)
 
-        w_args, w_args2 = tt.RuntimeArgs(), tt.RuntimeArgs()
-        for (x, y), sid, r_idx, nw in self._worker_assignments:
-            row = self._pad_rt([*common, r_idx, nw, out_pages, self._wait_unit, sid, ns])
-            w_args[x][y] = row
-            w_args2[x][y] = list(row)
         r_desc = self._kernel(self._reader_src, self._worker_grid, ct, w_args, tt.ReaderConfigDescriptor())
-        w_desc = self._kernel(self._writer_src, self._worker_grid, ct, w_args2, tt.WriterConfigDescriptor())
+        w_desc = self._kernel(self._writer_src, self._worker_grid, ct, w_args, tt.WriterConfigDescriptor())
         return buffers, tt.ProgramDescriptor(
             kernels=[er_desc, ew_desc, r_desc, w_desc, self._compute_desc],
             semaphores=[],
             cbs=self._all_pass1_cbs,
         )
 
-    def _build_deblock(self, *, is_p: bool, frame_num: int, idr_pic_id: int):
-        tt = self._tt
+    def _fill_deblock_rt(self, *, is_p: bool, frame_num: int, idr_pic_id: int, db_args) -> list:
         buffers = [self._unfiltered, self._db_sync, self._recon, self._unfiltered,
-                   self._completion, self._code, self._ref, self._dmeta, self._rc]
+                   self._db_completion, self._code, self._ref, self._dmeta, self._rc]
         common = [b.buffer_address() for b in buffers] + [
             *self._picture, self._tag, int(is_p), frame_num, idr_pic_id, 1, 1, self._init_qp,
         ]
         db_count = len(self._db_coords)
-        db_args = tt.RuntimeArgs()
         use_l1 = 1 if self._db_l1_sync else 0
         for rank, (x, y) in enumerate(self._db_coords):
             nx, ny = self._db_next_noc[rank]
             db_args[x][y] = self._pad_rt([*common, rank, db_count, use_l1, self._wait_unit, nx, ny])
+        return buffers
+
+    def _build_deblock(self, *, is_p: bool, frame_num: int, idr_pic_id: int):
+        tt = self._tt
+        db_args = tt.RuntimeArgs()
+        buffers = self._fill_deblock_rt(is_p=is_p, frame_num=frame_num, idr_pic_id=idr_pic_id, db_args=db_args)
         r_desc = self._kernel(self._deblock_reader_src, self._deblock_grid, self._db_ct, db_args, tt.ReaderConfigDescriptor())
         return buffers, tt.ProgramDescriptor(kernels=[r_desc], semaphores=[], cbs=self._deblock_cbs)
 
@@ -447,7 +458,7 @@ class H264Encoder:
         self._tt.synchronize_device(self._device)
         return perf_counter() - t0
 
-    def encode(self, i420) -> EncodedFrame:
+    def _validate_frame(self, i420) -> memoryview:
         if self._device is None or self._failed:
             raise RuntimeError("encoder is closed or failed")
         raw = memoryview(i420).cast("B")
@@ -455,63 +466,83 @@ class H264Encoder:
             raise ValueError(f"expected {self._visible_bytes} bytes of I420")
         if self._tag > 0xFFFFFFFF:
             raise OverflowError("encoder frame tag overflowed uint32")
+        return raw
 
+    def _prepare_frame(self, raw: memoryview):
         is_p = (self._frame_idx % self._gop) != 0
         frame_num = (self._frame_idx % self._gop) % 16 if is_p else 0
         idr_pic_id = self._idr_count & 1
+        self._upload_source(raw)
+        p1_bufs, p1_desc = self._build_pass1(self._source, analyze=True, is_p=is_p,
+                                             frame_num=frame_num, idr_pic_id=idr_pic_id)
+        db_bufs, db_desc = self._build_deblock(is_p=is_p, frame_num=frame_num, idr_pic_id=idr_pic_id)
+        return (is_p, frame_num, idr_pic_id), (p1_bufs, p1_desc), (db_bufs, db_desc)
 
-        try:
-            self._upload_source(raw)
-            buffers, desc = self._build_pass1(self._source, analyze=True, is_p=is_p,
+    def _finish_frame(self, state, dev_s: float) -> EncodedFrame:
+        is_p, frame_num, idr_pic_id = state
+        deblock_s = 0.0
+        status, size, level, next_qp, used_qp, debt_lo, debt_hi = unpack_from(
+            "<7I", self._download(self._completion)
+        )
+        if status == 1:
+            new_cap = aligned(max(size, self._output_pages * PAGE * 2), self._num_slices * PAGE)
+            self._tt.deallocate(self._output)
+            self._output = None
+            self._output = self._allocate(new_cap)
+            self._output_pages = pages(new_cap, PAGE)
+            buffers, desc = self._build_pass1(self._source, analyze=False, is_p=is_p,
                                               frame_num=frame_num, idr_pic_id=idr_pic_id)
-            dev_s = self._run_op(buffers, desc)
+            dev_s += self._run_op(buffers, desc)
             status, size, level, next_qp, used_qp, debt_lo, debt_hi = unpack_from(
                 "<7I", self._download(self._completion)
             )
-            if status == 1:
-                new_cap = aligned(max(size, self._output_pages * PAGE * 2), self._num_slices * PAGE)
-                self._tt.deallocate(self._output)
-                self._output = None
-                self._output = self._allocate(new_cap)
-                self._output_pages = pages(new_cap, PAGE)
-                buffers, desc = self._build_pass1(self._source, analyze=False, is_p=is_p,
-                                                  frame_num=frame_num, idr_pic_id=idr_pic_id)
-                dev_s += self._run_op(buffers, desc)
-                status, size, level, next_qp, used_qp, debt_lo, debt_hi = unpack_from(
-                    "<7I", self._download(self._completion)
-                )
-            if status == 3:
-                raise RuntimeError("encoder cross-core wait timed out")
-            if status == 2:
-                raise ValueError("picture exceeds supported Main profile levels")
-            if status or not 0 < size <= self._output_pages * PAGE or not level:
-                raise RuntimeError(f"invalid encoder completion status {status}, byte count {size}")
+            if status == 0 and self._target_bps > 0 and used_qp != self._prev_used_qp:
+                self._tag += 1
+                db_bufs, db_desc = self._build_deblock(is_p=is_p, frame_num=frame_num, idr_pic_id=idr_pic_id)
+                deblock_s = self._run_op(db_bufs, db_desc)
+                dev_s += deblock_s
+        if status == 3:
+            raise RuntimeError("encoder cross-core wait timed out")
+        if status == 2:
+            raise ValueError("picture exceeds supported Main profile levels")
+        if status or not 0 < size <= self._output_pages * PAGE or not level:
+            raise RuntimeError(f"invalid encoder completion status {status}, byte count {size}")
 
-            debt_u64 = (debt_hi << 32) | debt_lo
-            debt_s64 = debt_u64 - (1 << 64) if debt_u64 >= (1 << 63) else debt_u64
+        (db_status,) = unpack_from("<I", self._download(self._db_completion))
+        if db_status != 0:
+            raise RuntimeError(f"encoder Pass-2 deblock wait timed out (status={db_status})")
 
-            db_buffers, db_desc = self._build_deblock(is_p=is_p, frame_num=frame_num, idr_pic_id=idr_pic_id)
-            deblock_s = self._run_op(db_buffers, db_desc)
-            (db_status,) = unpack_from("<I", self._download(self._completion))
-            if db_status != 0:
-                raise RuntimeError(f"encoder Pass-2 deblock wait timed out (status={db_status})")
+        debt_u64 = (debt_hi << 32) | debt_lo
+        debt_s64 = debt_u64 - (1 << 64) if debt_u64 >= (1 << 63) else debt_u64
 
-            annex_b = self._download_prefix(self._output, size, self._output_pages)
-            recon = self._visible_from_mb(self._download_u8(self._recon)) if self._return_recon else None
-            self._ref, self._recon = self._recon, self._ref
-        except BaseException:
-            self._failed = True
-            raise
+        annex_b = self._download_prefix(self._output, size, self._output_pages)
+        recon = self._visible_from_mb(self._download_u8(self._recon)) if self._return_recon else None
+        self._ref, self._recon = self._recon, self._ref
 
         if not is_p:
             self._idr_count += 1
         self._frame_idx += 1
         self._tag += 1
-        return EncodedFrame(annex_b, level, recon, is_p, used_qp, next_qp, debt_s64, dev_s + deblock_s, deblock_s)
+        self._prev_used_qp = used_qp
+        return EncodedFrame(annex_b, level, recon, is_p, used_qp, next_qp, debt_s64, dev_s, deblock_s)
+
+    def encode(self, i420) -> EncodedFrame:
+        raw = self._validate_frame(i420)
+        try:
+            state, (p1_bufs, p1_desc), (db_bufs, db_desc) = self._prepare_frame(raw)
+            t0 = perf_counter()
+            self._tt.generic_op(p1_bufs, p1_desc)
+            self._tt.generic_op(db_bufs, db_desc)
+            self._tt.synchronize_device(self._device)
+            dev_s = perf_counter() - t0
+            return self._finish_frame(state, dev_s)
+        except BaseException:
+            self._failed = True
+            raise
 
     def close(self) -> None:
         for name in ("_source", "_records", "_unfiltered", "_recon", "_ref", "_dmeta", "_rc",
-                     "_db_sync", "_completion", "_output", "_code"):
+                     "_db_sync", "_completion", "_db_completion", "_output", "_code"):
             tensor = getattr(self, name, None)
             setattr(self, name, None)
             if tensor is not None:

@@ -242,7 +242,9 @@ class AV1Encoder:
             total_cores = len(all_coords)
             if total_cores < 2:
                 raise RuntimeError(f"core_coords needs at least 2 cores, got {total_cores}")
-            target_ec = min(num_tiles, max(1, total_cores // 5))
+            raw_ec = min(num_tiles, max(1, total_cores // 5))
+            tiles_per_ec = (num_tiles + raw_ec - 1) // raw_ec
+            target_ec = (num_tiles + tiles_per_ec - 1) // tiles_per_ec
             self.ec_coords = all_coords[-target_ec:]
         else:
             grid = device.compute_with_storage_grid_size()
@@ -251,7 +253,9 @@ class AV1Encoder:
             if total_cores < 2:
                 raise RuntimeError(f"Device grid {gx}x{gy} needs at least 2 cores")
             all_coords = [(x, y) for y in range(gy) for x in range(gx)]
-            target_ec = min(num_tiles, max(1, total_cores // 5))
+            raw_ec = min(num_tiles, max(1, total_cores // 5))
+            tiles_per_ec = (num_tiles + raw_ec - 1) // raw_ec
+            target_ec = (num_tiles + tiles_per_ec - 1) // tiles_per_ec
             if target_ec == 1:
                 self.ec_coords = [(gx - 1, gy - 1)]
             elif gx >= 2 and gy >= target_ec:
@@ -325,6 +329,7 @@ class AV1Encoder:
         self.source = self.code = self.records = self.ref_buf = self.recon_buf = None
         self.unfilt = self.rc_state = self.output = self.completion = None
         self.tile_stage = self.cdf_state = None
+        self._src_contiguous = (self.width == self.y_stride and self.cw == self.uv_stride)
         self._src_buf = np.zeros(self.recon_pages * PAGE_BYTES, dtype=np.uint8)
         self._src_torch = torch.from_numpy(self._src_buf).view(torch.uint32).reshape(self.recon_pages, PAGE_BYTES // 4)
         try:
@@ -372,17 +377,20 @@ class AV1Encoder:
 
     def _upload_source(self, raw_i420: bytes) -> None:
         src_arr = np.frombuffer(raw_i420, dtype=np.uint8)
-        src = dst = 0
-        for w, h, stride in (
-            (self.width, self.height, self.y_stride),
-            (self.cw, self.ch, self.uv_stride),
-            (self.cw, self.ch, self.uv_stride),
-        ):
-            self._src_buf[dst : dst + h * stride].reshape(h, stride)[:, :w] = (
-                src_arr[src : src + h * w].reshape(h, w)
-            )
-            dst += h * stride
-            src += h * w
+        if self._src_contiguous:
+            self._src_buf[: self.visible_bytes] = src_arr
+        else:
+            src = dst = 0
+            for w, h, stride in (
+                (self.width, self.height, self.y_stride),
+                (self.cw, self.ch, self.uv_stride),
+                (self.cw, self.ch, self.uv_stride),
+            ):
+                self._src_buf[dst : dst + h * stride].reshape(h, stride)[:, :w] = (
+                    src_arr[src : src + h * w].reshape(h, w)
+                )
+                dst += h * stride
+                src += h * w
         host = ttnn.from_torch(self._src_torch, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
         ttnn.copy_host_to_device_tensor(host, self.source)
 
@@ -402,7 +410,7 @@ class AV1Encoder:
             dst += h * w
         return out.tobytes()
 
-    def encode(self, raw_i420: bytes, *, force_key: bool = False, timed: bool = False) -> AV1EncodedFrame:
+    def _fill_program_rt(self, raw_i420: bytes, *, force_key: bool, w_rt, ec_rt):
         self.tag += 1
         frame_tag = self.frame_idx + 1
         is_inter = 0 if (force_key or self.gop <= 0 or (self.frame_idx % self.gop) == 0) else 1
@@ -420,7 +428,6 @@ class AV1Encoder:
             self.tile_stage,
             self.cdf_state,
         ]
-        ct = self._ct
         common_rt = [
             *(t.buffer_address() for t in tensors),
             self.width,
@@ -441,18 +448,17 @@ class AV1Encoder:
             frame_tag,
             self.num_ec,
         ]
-
-        def pad32(vals: list[int]) -> list[int]:
-            return [*vals, *([0] * (32 - len(vals)))]
-
-        w_rt = ttnn.RuntimeArgs()
+        pad = [0] * (32 - len(common_rt) - 1 - len(tail_rt))
         for rank, (x, y) in enumerate(self.worker_coords):
-            w_rt[x][y] = pad32([*common_rt, rank, *tail_rt])
-
-        ec_rt = ttnn.RuntimeArgs()
+            w_rt[x][y] = [*common_rt, rank, *tail_rt, *pad]
         for idx, (ex, ey) in enumerate(self.ec_coords):
-            ec_rt[ex][ey] = pad32([*common_rt, self.num_workers + idx, *tail_rt])
+            ec_rt[ex][ey] = [*common_rt, self.num_workers + idx, *tail_rt, *pad]
+        return is_inter, tensors
 
+    def _prepare_program(self, raw_i420: bytes, *, force_key: bool = False):
+        w_rt, ec_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        is_inter, tensors = self._fill_program_rt(raw_i420, force_key=force_key, w_rt=w_rt, ec_rt=ec_rt)
+        ct = self._ct
         w_reader = ttnn.KernelDescriptor(
             kernel_source=self.w_reader_src,
             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
@@ -485,21 +491,13 @@ class AV1Encoder:
             runtime_args=ec_rt,
             config=ttnn.WriterConfigDescriptor(),
         )
-
         desc = ttnn.ProgramDescriptor(
             kernels=[w_writer, w_reader, ec_writer, ec_reader, self.compute_desc],
             cbs=self.cbs,
         )
-        if timed:
-            ttnn.synchronize_device(self.device)
-            t0 = perf_counter_ns()
-            ttnn.generic_op(tensors, desc)
-            ttnn.synchronize_device(self.device)
-            elapsed_ns = perf_counter_ns() - t0
-        else:
-            ttnn.generic_op(tensors, desc)
-            elapsed_ns = 0
+        return is_inter, tensors, desc
 
+    def _finish_program(self, is_inter: int, elapsed_ns: int) -> AV1EncodedFrame:
         comp = _read_u32(self.completion).tobytes()
         status, frame_bytes, _hdr_len, timeout_site, done_tag, chosen_q, chosen_lf = unpack_from("<7I", comp)
         self.last_device_ticks = unpack_from("<I", comp, 44)[0]
@@ -522,6 +520,19 @@ class AV1Encoder:
             elapsed_ns=elapsed_ns,
             device_ticks=self.last_device_ticks,
         )
+
+    def encode(self, raw_i420: bytes, *, force_key: bool = False, timed: bool = False) -> AV1EncodedFrame:
+        is_inter, tensors, desc = self._prepare_program(raw_i420, force_key=force_key)
+        if timed:
+            ttnn.synchronize_device(self.device)
+            t0 = perf_counter_ns()
+            ttnn.generic_op(tensors, desc)
+            ttnn.synchronize_device(self.device)
+            elapsed_ns = perf_counter_ns() - t0
+        else:
+            ttnn.generic_op(tensors, desc)
+            elapsed_ns = 0
+        return self._finish_program(is_inter, elapsed_ns)
 
     def close(self) -> None:
         for name in (

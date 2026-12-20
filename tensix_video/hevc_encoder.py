@@ -223,6 +223,9 @@ class HEVCEncoder:
 
         self._source = self._records = self._unfiltered = self._recon = self._ref = None
         self._dmeta = self._completion = self._output = self._code = self._rc = None
+        self._prev_used_qp = self._init_qp
+        self._prev_next_qp = self._init_qp
+        self._src_contiguous = all(w == s for w, _, s in self._layout)
         self._src_pages = pages(self._picture_bytes, PAGE)
         self._src_buf = np.zeros(self._src_pages * PAGE, dtype=np.uint8)
         self._src_torch = self._torch.from_numpy(self._src_buf).view(self._torch.uint32).reshape(self._src_pages, PAGE // 4)
@@ -320,12 +323,15 @@ class HEVCEncoder:
         if len(raw) != self._visible_bytes:
             raise ValueError(f"expected {self._visible_bytes} I420 bytes, got {len(raw)}")
         src_arr = np.frombuffer(raw, dtype=np.uint8)
-        src = dst = 0
-        for w, h, stride in self._layout:
-            plane_dst = self._src_buf[dst:dst + h * stride].reshape(h, stride)
-            plane_dst[:, :w] = src_arr[src:src + h * w].reshape(h, w)
-            src += h * w
-            dst += h * stride
+        if self._src_contiguous:
+            self._src_buf[:self._visible_bytes] = src_arr
+        else:
+            src = dst = 0
+            for w, h, stride in self._layout:
+                plane_dst = self._src_buf[dst:dst + h * stride].reshape(h, stride)
+                plane_dst[:, :w] = src_arr[src:src + h * w].reshape(h, w)
+                src += h * w
+                dst += h * stride
         host = self._tt.from_torch(self._src_torch, dtype=self._tt.uint32, layout=self._tt.ROW_MAJOR_LAYOUT)
         self._tt.copy_host_to_device_tensor(host, self._source)
 
@@ -372,14 +378,9 @@ class HEVCEncoder:
         code_ct = tt.TensorAccessorArgs(self._code).get_compile_time_args()
         return [self._code_pages, 3, 3 + len(page_ct), *page_ct, *code_ct]
 
-    def _build_pass1(self, source, *, analyze: bool, is_p: bool, poc: int):
-        tt = self._tt
-        ct = self._ct
+    def _fill_pass1_rt(self, source, *, analyze: bool, is_p: bool, poc: int, e_rt, w_rt=None) -> list:
         workers = len(self._worker_coords)
-
-        base_worker = self._base_args(source, self._unfiltered, is_p=is_p, poc=poc, workers=workers)
         base_entropy = self._base_args(self._output, self._unfiltered, is_p=is_p, poc=poc, workers=workers)
-        e_rt, e_rt2 = tt.RuntimeArgs(), tt.RuntimeArgs()
         for sid, (ex, ey) in enumerate(self._entropy_coords):
             r0, r1 = self._slice_rows[sid]
             args = list(base_entropy)
@@ -388,18 +389,11 @@ class HEVCEncoder:
             args[24] = r0
             args[25] = r1
             args[26] = self._slice_cap_pages
-            padded_e = args + [0] * (RUNTIME_SLOTS - len(args))
-            e_rt[ex][ey] = padded_e
-            e_rt2[ex][ey] = list(padded_e)
-
-        e_reader = self._kernel(self._entropy_reader_src, self._entropy_grid, ct, e_rt, tt.ReaderConfigDescriptor())
-        e_writer = self._kernel(self._entropy_writer_src, self._entropy_grid, ct, e_rt2, tt.WriterConfigDescriptor())
+            e_rt[ex][ey] = args + [0] * (RUNTIME_SLOTS - len(args))
         if not analyze:
-            desc = tt.ProgramDescriptor(kernels=[e_reader, e_writer], semaphores=[], cbs=self._entropy_cbs)
             return [self._output, self._records, self._unfiltered, self._completion,
-                    self._code, self._ref, self._dmeta, self._rc], desc
-
-        w_rt, w_rt2 = tt.RuntimeArgs(), tt.RuntimeArgs()
+                    self._code, self._ref, self._dmeta, self._rc]
+        base_worker = self._base_args(source, self._unfiltered, is_p=is_p, poc=poc, workers=workers)
         for sid, grp in enumerate(self._slice_workers):
             r0, r1 = self._slice_rows[sid]
             sw = len(grp)
@@ -412,34 +406,46 @@ class HEVCEncoder:
                 args[24] = r0
                 args[25] = r1
                 args[26] = self._slice_cap_pages
-                padded = args + [0] * (RUNTIME_SLOTS - len(args))
-                w_rt[x][y] = padded
-                w_rt2[x][y] = list(padded)
+                w_rt[x][y] = args + [0] * (RUNTIME_SLOTS - len(args))
+        return [source, self._records, self._unfiltered, self._completion,
+                self._code, self._ref, self._dmeta, self._output, self._rc]
 
+    def _build_pass1(self, source, *, analyze: bool, is_p: bool, poc: int):
+        tt = self._tt
+        ct = self._ct
+        e_rt = tt.RuntimeArgs()
+        w_rt = tt.RuntimeArgs() if analyze else None
+        buffers = self._fill_pass1_rt(source, analyze=analyze, is_p=is_p, poc=poc, e_rt=e_rt, w_rt=w_rt)
+        e_reader = self._kernel(self._entropy_reader_src, self._entropy_grid, ct, e_rt, tt.ReaderConfigDescriptor())
+        e_writer = self._kernel(self._entropy_writer_src, self._entropy_grid, ct, e_rt, tt.WriterConfigDescriptor())
+        if not analyze:
+            desc = tt.ProgramDescriptor(kernels=[e_reader, e_writer], semaphores=[], cbs=self._entropy_cbs)
+            return buffers, desc
         reader = self._kernel(self._reader_src, self._worker_grid, ct, w_rt, tt.ReaderConfigDescriptor())
-        writer = self._kernel(self._writer_src, self._worker_grid, ct, w_rt2, tt.WriterConfigDescriptor())
+        writer = self._kernel(self._writer_src, self._worker_grid, ct, w_rt, tt.WriterConfigDescriptor())
         desc = tt.ProgramDescriptor(
             kernels=[reader, writer, self._compute_desc, e_reader, e_writer],
             semaphores=[],
             cbs=self._all_pass1_cbs,
         )
-        buffers = [source, self._records, self._unfiltered, self._completion,
-                   self._code, self._ref, self._dmeta, self._output, self._rc]
         return buffers, desc
 
-    def _build_deblock(self, *, is_p: bool, poc: int, db_pass: int):
-        tt = self._tt
+    def _fill_deblock_rt(self, *, is_p: bool, poc: int, db_pass: int, db_rt) -> list:
         n_db = len(self._deblock_coords)
         base_db = self._base_args(self._unfiltered, self._recon, is_p=is_p, poc=poc, workers=n_db, db_pass=db_pass)
-        db_rt = tt.RuntimeArgs()
         for rank, (x, y) in enumerate(self._deblock_coords):
             args = list(base_db)
             args[13] = rank
             db_rt[x][y] = args + [0] * (RUNTIME_SLOTS - len(args))
+        return [self._unfiltered, self._records, self._recon, self._completion,
+                self._code, self._ref, self._dmeta, self._rc]
+
+    def _build_deblock(self, *, is_p: bool, poc: int, db_pass: int):
+        tt = self._tt
+        db_rt = tt.RuntimeArgs()
+        buffers = self._fill_deblock_rt(is_p=is_p, poc=poc, db_pass=db_pass, db_rt=db_rt)
         db_reader = self._kernel(self._deblock_reader_src, self._deblock_grid, self._ct, db_rt, tt.ReaderConfigDescriptor())
         desc = tt.ProgramDescriptor(kernels=[db_reader], semaphores=[], cbs=self._deblock_cbs)
-        buffers = [self._unfiltered, self._records, self._recon, self._completion,
-                   self._code, self._ref, self._dmeta, self._rc]
         return buffers, desc
 
     def _run_op(self, buffers, desc) -> float:
@@ -448,55 +454,84 @@ class HEVCEncoder:
         self._tt.synchronize_device(self._device)
         return perf_counter() - t0
 
-    def encode(self, raw) -> HEVCEncodedFrame:
+    @property
+    def _can_fuse_deblock(self) -> bool:
+        return self._target_bps == 0 or self._prev_used_qp == self._prev_next_qp
+
+    def _validate_frame(self, raw) -> memoryview:
         if self._failed or self._device is None:
             raise RuntimeError("encoder is closed or failed")
         mv = memoryview(raw).cast("B")
+        if len(mv) != self._visible_bytes:
+            raise ValueError(f"expected {self._visible_bytes} I420 bytes, got {len(mv)}")
+        return mv
+
+    def _prepare_frame(self, mv: memoryview):
         poc = self._frame_idx % self._gop
         is_p = (poc != 0)
-        try:
-            self._upload_source(mv)
-            buffers, desc = self._build_pass1(self._source, analyze=True, is_p=is_p, poc=poc)
-            dev_s = self._run_op(buffers, desc)
-            status, size, level, next_qp, used_qp, debt = unpack_from("<5Iq", self._download(self._completion))
-            if status == 1 and size > 0:
-                new_cap_pages = max(self._slice_cap_pages * 2, pages((size + self._slice_count - 1) // self._slice_count, PAGE))
-                self._tt.deallocate(self._output)
-                self._output = None
-                self._slice_cap_pages = new_cap_pages
-                self._output_pages = new_cap_pages * self._slice_count
-                self._output = self._allocate(self._output_pages * PAGE)
-                buffers, desc = self._build_pass1(self._source, analyze=False, is_p=is_p, poc=poc)
-                dev_s += self._run_op(buffers, desc)
-                status, size, level, next_qp, used_qp, debt = unpack_from("<5Iq", self._download(self._completion))
-            if status == 3:
-                raise RuntimeError("HEVC encoder cross-core wait timed out")
-            if status == 2:
-                raise ValueError("picture exceeds supported HEVC Main levels")
-            if status or not 0 < size <= self._output_pages * PAGE or not level:
-                raise RuntimeError(f"invalid HEVC encoder completion status={status} bytes={size}")
+        self._upload_source(mv)
+        p1 = self._build_pass1(self._source, analyze=True, is_p=is_p, poc=poc)
+        db_v = self._build_deblock(is_p=is_p, poc=poc, db_pass=0)
+        db_h = self._build_deblock(is_p=is_p, poc=poc, db_pass=1)
+        return (is_p, poc), p1, db_v, db_h
 
-            db_v_bufs, db_v_desc = self._build_deblock(is_p=is_p, poc=poc, db_pass=0)
-            db_h_bufs, db_h_desc = self._build_deblock(is_p=is_p, poc=poc, db_pass=1)
+    def _check_pass1(self, is_p: bool, poc: int, dev_s: float):
+        status, size, level, next_qp, used_qp, debt = unpack_from("<5Iq", self._download(self._completion))
+        if status == 1 and size > 0:
+            new_cap_pages = max(self._slice_cap_pages * 2, pages((size + self._slice_count - 1) // self._slice_count, PAGE))
+            self._tt.deallocate(self._output)
+            self._output = None
+            self._slice_cap_pages = new_cap_pages
+            self._output_pages = new_cap_pages * self._slice_count
+            self._output = self._allocate(self._output_pages * PAGE)
+            buffers, desc = self._build_pass1(self._source, analyze=False, is_p=is_p, poc=poc)
+            dev_s += self._run_op(buffers, desc)
+            status, size, level, next_qp, used_qp, debt = unpack_from("<5Iq", self._download(self._completion))
+        if status == 3:
+            raise RuntimeError("HEVC encoder cross-core wait timed out")
+        if status == 2:
+            raise ValueError("picture exceeds supported HEVC Main levels")
+        if status or not 0 < size <= self._output_pages * PAGE or not level:
+            raise RuntimeError(f"invalid HEVC encoder completion status={status} bytes={size}")
+        return size, level, next_qp, used_qp, debt, dev_s
+
+    def _finalize_frame(self, is_p: bool, poc: int, size: int, level: int,
+                        next_qp: int, used_qp: int, debt: int,
+                        dev_s: float, deblock_s: float) -> HEVCEncodedFrame:
+        annex_b = self._download_prefix(self._output, size, self._output_pages)
+        recon = self._visible_from_ctu(self._download_u8(self._recon)) if self._return_recon else None
+        self._ref, self._recon = self._recon, self._ref
+        self._frame_idx += 1
+        self._tag += 1
+        self._prev_used_qp = used_qp
+        self._prev_next_qp = next_qp
+        return HEVCEncodedFrame(annex_b, level, is_p, poc, used_qp, next_qp, debt, recon,
+                                dev_s + deblock_s, deblock_s, deblock_s, 0.0)
+
+    def encode(self, raw) -> HEVCEncodedFrame:
+        mv = self._validate_frame(raw)
+        try:
+            (is_p, poc), (p1_bufs, p1_desc), (db_v_bufs, db_v_desc), (db_h_bufs, db_h_desc) = self._prepare_frame(mv)
+            if self._can_fuse_deblock:
+                t0 = perf_counter()
+                self._tt.generic_op(p1_bufs, p1_desc)
+                self._tt.generic_op(db_v_bufs, db_v_desc)
+                self._tt.generic_op(db_h_bufs, db_h_desc)
+                self._tt.synchronize_device(self._device)
+                dev_s = perf_counter() - t0
+                size, level, next_qp, used_qp, debt, dev_s = self._check_pass1(is_p, poc, dev_s)
+                return self._finalize_frame(is_p, poc, size, level, next_qp, used_qp, debt, dev_s, 0.0)
+            dev_s = self._run_op(p1_bufs, p1_desc)
+            size, level, next_qp, used_qp, debt, dev_s = self._check_pass1(is_p, poc, dev_s)
             t_db = perf_counter()
             self._tt.generic_op(db_v_bufs, db_v_desc)
             self._tt.generic_op(db_h_bufs, db_h_desc)
             self._tt.synchronize_device(self._device)
             deblock_s = perf_counter() - t_db
-            deblock_v_s = deblock_s
-            deblock_h_s = 0.0
-
-            annex_b = self._download_prefix(self._output, size, self._output_pages)
-            recon = self._visible_from_ctu(self._download_u8(self._recon)) if self._return_recon else None
-            self._ref, self._recon = self._recon, self._ref
+            return self._finalize_frame(is_p, poc, size, level, next_qp, used_qp, debt, dev_s, deblock_s)
         except BaseException:
             self._failed = True
             raise
-
-        self._frame_idx += 1
-        self._tag += 1
-        return HEVCEncodedFrame(annex_b, level, is_p, poc, used_qp, next_qp, debt, recon,
-                                dev_s + deblock_s, deblock_s, deblock_v_s, deblock_h_s)
 
     def close(self) -> None:
         for name in ("_source", "_records", "_unfiltered", "_recon", "_ref", "_dmeta",

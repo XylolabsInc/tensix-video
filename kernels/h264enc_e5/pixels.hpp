@@ -36,20 +36,9 @@ inline unsigned ue_bits(unsigned v) {
     return 2 * w - 1;
 }
 
-inline constexpr uint8_t se_bits_lut[129] = {
-    1,3,3,5,5,5,5,7,7,7,7,7,7,7,7,9,
-    9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,11,
-    11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,
-    11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,13,
-    13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,
-    13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,
-    13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,
-    13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,15,
-    15
-};
 inline unsigned se_bits(int v) {
     const unsigned a = unsigned(magnitude(v));
-    if (a <= 128u) return se_bits_lut[a];
+    if (a <= 128u) return 63u - 2u * unsigned(__builtin_clz(a + 1u));
     return ue_bits(v <= 0 ? unsigned(-2 * v) : unsigned(2 * v - 1));
 }
 
@@ -694,12 +683,43 @@ inline void inter_predict_chroma(uint8_t *dst, const uint8_t *plane, int stride,
     const int cy = floor_shift(qmv_y, 3);
     const unsigned fx = unsigned(qmv_x & 7);
     const unsigned fy = unsigned(qmv_y & 7);
-    const uint8_t *base0 = plane + cy * stride + cx;
+    const uint8_t *base = plane + cy * stride + cx;
     if (fx == 0 && fy == 0) {
+        for (int iy = 0; iy < 8; ++iy)
+            __builtin_memcpy(dst + iy * 8, base + iy * stride, 8);
+        return;
+    }
+    if (fy == 0) {
+        if (fx == 4) {
+            for (int iy = 0; iy < 8; ++iy) {
+                const uint8_t *r0 = base + iy * stride;
+                uint8_t *out = dst + iy * 8;
+                for (int ix = 0; ix < 8; ++ix) out[ix] = uint8_t((unsigned(r0[ix]) + unsigned(r0[ix + 1]) + 1u) >> 1);
+            }
+            return;
+        }
+        const unsigned w0 = 8u - fx;
         for (int iy = 0; iy < 8; ++iy) {
-            const uint8_t *r0 = base0 + iy * stride;
+            const uint8_t *r0 = base + iy * stride;
             uint8_t *out = dst + iy * 8;
-            for (int ix = 0; ix < 8; ++ix) out[ix] = r0[ix];
+            for (int ix = 0; ix < 8; ++ix) out[ix] = uint8_t((w0 * r0[ix] + fx * r0[ix + 1] + 4u) >> 3);
+        }
+        return;
+    }
+    if (fx == 0) {
+        if (fy == 4) {
+            for (int iy = 0; iy < 8; ++iy) {
+                const uint8_t *r0 = base + iy * stride, *r1 = r0 + stride;
+                uint8_t *out = dst + iy * 8;
+                for (int ix = 0; ix < 8; ++ix) out[ix] = uint8_t((unsigned(r0[ix]) + unsigned(r1[ix]) + 1u) >> 1);
+            }
+            return;
+        }
+        const unsigned w0 = 8u - fy;
+        for (int iy = 0; iy < 8; ++iy) {
+            const uint8_t *r0 = base + iy * stride, *r1 = r0 + stride;
+            uint8_t *out = dst + iy * 8;
+            for (int ix = 0; ix < 8; ++ix) out[ix] = uint8_t((w0 * r0[ix] + fy * r1[ix] + 4u) >> 3);
         }
         return;
     }
@@ -707,7 +727,6 @@ inline void inter_predict_chroma(uint8_t *dst, const uint8_t *plane, int stride,
     const unsigned w10 = fx * (8 - fy);
     const unsigned w01 = (8 - fx) * fy;
     const unsigned w11 = fx * fy;
-    const uint8_t *base = plane + cy * stride + cx;
     for (int iy = 0; iy < 8; ++iy) {
         const uint8_t *r0 = base + iy * stride;
         const uint8_t *r1 = r0 + stride;
@@ -1533,7 +1552,7 @@ inline void search_part_mv(const uint8_t *src_mb, const RefView &ref,
 }
 
 // BRISC lookahead sub-MB partition search (integer diamond + 4-dir bilinear qpel).
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, optimize("O2")))
 inline void search_part_mv_lookahead(const uint8_t *src_mb, const RefView &ref,
                                      int ox, int oy, int rw, int rh,
                                      int seed_x, int seed_y, int prev_x, int prev_y,
@@ -1779,7 +1798,7 @@ struct MeHint {
 // BRISC lookahead ME: runs full integer diamond + half-pel cache + SATD qpel search on src16/ref,
 // invoking poll() between stages so record_cb flushes stay low-latency and stale work exits early.
 template<class PollFn>
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, optimize("O2")))
 inline bool search_qpel_mv_lookahead(const uint8_t *src, HalfPelCache &hc, const RefView &ref,
                                      int mvp_x, int mvp_y, int qp,
                                      int &best_qx, int &best_qy, unsigned &out_sad,

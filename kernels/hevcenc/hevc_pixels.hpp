@@ -526,7 +526,7 @@ inline void hevc_interp_v_row(uint8_t *out, const int16_t *trow) {
 }
 
 // ITU-T H.265 8.5.3.3.3.2 Exact 8-tap luma quarter-pel prediction (rect & 16x16).
-__attribute__((noinline))
+__attribute__((noinline, optimize("O2")))
 inline void hevc_inter_predict_luma_rect(uint8_t *dst, int dst_stride, const RefView &ref,
                                          int ox, int oy, int rw, int rh, int qmv_x, int qmv_y) {
     const int dx = qmv_x >> 2, dy = qmv_y >> 2;
@@ -535,8 +535,7 @@ inline void hevc_inter_predict_luma_rect(uint8_t *dst, int dst_stride, const Ref
     const uint8_t *base = ref.y + (oy + dy) * S + (ox + dx);
     if (fx == 0 && fy == 0) {
         for (int y = 0; y < rh; ++y)
-            for (int x = 0; x < rw; ++x)
-                dst[y * dst_stride + x] = base[y * S + x];
+            __builtin_memcpy(dst + y * dst_stride, base + y * S, size_t(rw));
     } else if (fx != 0 && fy == 0) {
         for (int y = 0; y < rh; ++y) {
             const uint8_t *row = base + y * S;
@@ -565,12 +564,12 @@ inline void hevc_inter_predict_luma_rect(uint8_t *dst, int dst_stride, const Ref
     }
 }
 
-__attribute__((noinline)) inline void hevc_inter_predict_luma_qpel(uint8_t *dst_y, const RefView &ref,
+inline void hevc_inter_predict_luma_qpel(uint8_t *dst_y, const RefView &ref,
                                          int qmv_x, int qmv_y) {
     hevc_inter_predict_luma_rect(dst_y, 16, ref, 0, 0, 16, 16, qmv_x, qmv_y);
 }
 
-// ITU-T H.265 8.5.3.3.3.3 Exact 4-tap chroma eighth-pel prediction (rect & 8x8).
+// ITU-T H.265 8.5.3.3.3.3 Exact 4-tap chroma eighth-pel prediction (hoisted weights + sliding window).
 __attribute__((noinline, optimize("Os")))
 inline void hevc_inter_predict_chroma_rect(uint8_t *dst, int dst_stride, const uint8_t *src, int stride,
                                            int ox, int oy, int rw, int rh, int qmv_x, int qmv_y) {
@@ -579,36 +578,62 @@ inline void hevc_inter_predict_chroma_rect(uint8_t *dst, int dst_stride, const u
     const uint8_t *base = src + (oy + cdy) * stride + (ox + cdx);
     if (fx == 0 && fy == 0) {
         for (int y = 0; y < rh; ++y)
-            for (int x = 0; x < rw; ++x)
-                dst[y * dst_stride + x] = base[y * stride + x];
+            __builtin_memcpy(dst + y * dst_stride, base + y * stride, size_t(rw));
     } else if (fx != 0 && fy == 0) {
         const int8_t *f = chroma_epel_flt[fx - 1];
+        const int c0 = f[0], c1 = f[1], c2 = f[2], c3 = f[3];
         for (int y = 0; y < rh; ++y) {
-            const uint8_t *row = base + y * stride;
-            for (int x = 0; x < rw; ++x)
-                dst[y * dst_stride + x] = clip_u8((f[0]*row[x-1] + f[1]*row[x] + f[2]*row[x+1] + f[3]*row[x+2] + 32) >> 6);
+            const uint8_t *r = base + y * stride - 1;
+            uint8_t *out = dst + y * dst_stride;
+            int a0 = r[0], a1 = r[1], a2 = r[2];
+            for (int x = 0; x < rw; ++x) {
+                const int a3 = r[x + 3];
+                out[x] = clip_u8((c0 * a0 + c1 * a1 + c2 * a2 + c3 * a3 + 32) >> 6);
+                a0 = a1; a1 = a2; a2 = a3;
+            }
         }
     } else if (fx == 0 && fy != 0) {
         const int8_t *f = chroma_epel_flt[fy - 1];
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *row = base + y * stride;
-            for (int x = 0; x < rw; ++x)
-                dst[y * dst_stride + x] = clip_u8((f[0]*row[x-stride] + f[1]*row[x] + f[2]*row[x+stride] + f[3]*row[x+2*stride] + 32) >> 6);
+        const int c0 = f[0], c1 = f[1], c2 = f[2], c3 = f[3];
+        for (int x = 0; x < rw; ++x) {
+            const uint8_t *p = base - stride + x;
+            int a0 = p[0], a1 = p[stride], a2 = p[2 * stride];
+            const uint8_t *np = p + 3 * stride;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; ++y) {
+                const int a3 = *np; np += stride;
+                *out = clip_u8((c0 * a0 + c1 * a1 + c2 * a2 + c3 * a3 + 32) >> 6);
+                out += dst_stride;
+                a0 = a1; a1 = a2; a2 = a3;
+            }
         }
     } else {
         const int8_t *fh = chroma_epel_flt[fx - 1];
         const int8_t *fv = chroma_epel_flt[fy - 1];
+        const int h0 = fh[0], h1 = fh[1], h2 = fh[2], h3 = fh[3];
+        const int v0 = fv[0], v1 = fv[1], v2 = fv[2], v3 = fv[3];
         int16_t tmp[11 * 8];
         for (int y = -1; y <= rh + 1; ++y) {
-            const uint8_t *row = base + y * stride;
+            const uint8_t *r = base + y * stride - 1;
             int16_t *trow = tmp + (y + 1) * rw;
-            for (int x = 0; x < rw; ++x)
-                trow[x] = int16_t(fh[0]*row[x-1] + fh[1]*row[x] + fh[2]*row[x+1] + fh[3]*row[x+2]);
+            int a0 = r[0], a1 = r[1], a2 = r[2];
+            for (int x = 0; x < rw; ++x) {
+                const int a3 = r[x + 3];
+                trow[x] = int16_t(h0 * a0 + h1 * a1 + h2 * a2 + h3 * a3);
+                a0 = a1; a1 = a2; a2 = a3;
+            }
         }
-        for (int y = 0; y < rh; ++y) {
-            const int16_t *trow = tmp + y * rw;
-            for (int x = 0; x < rw; ++x)
-                dst[y * dst_stride + x] = clip_u8((fv[0]*trow[x] + fv[1]*trow[x+rw] + fv[2]*trow[x+2*rw] + fv[3]*trow[x+3*rw] + 2048) >> 12);
+        for (int x = 0; x < rw; ++x) {
+            const int16_t *p = tmp + x;
+            int a0 = p[0], a1 = p[rw], a2 = p[2 * rw];
+            const int16_t *np = p + 3 * rw;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; ++y) {
+                const int a3 = *np; np += rw;
+                *out = clip_u8((v0 * a0 + v1 * a1 + v2 * a2 + v3 * a3 + 2048) >> 12);
+                out += dst_stride;
+                a0 = a1; a1 = a2; a2 = a3;
+            }
         }
     }
 }
@@ -629,14 +654,6 @@ inline void hevc_inter_predict(uint8_t *dst_y, uint8_t *dst_u, uint8_t *dst_v,
     hevc_inter_predict(dst_y, dst_u, dst_v, make_ref_view(ref), qmv_x, qmv_y);
 }
 
-constexpr uint8_t hevc_mvd_bits_lut[65] = {
-    1, 3, 5, 5, 7, 7, 7, 7, 9, 9, 9, 9, 9, 9, 9, 9,
-    11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
-    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
-    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
-    15
-};
-
 __attribute__((noinline))
 inline uint32_t approx_coeff_bits(const int16_t *lv, unsigned count) {
     uint32_t bits = 0;
@@ -648,23 +665,15 @@ inline uint32_t approx_coeff_bits(const int16_t *lv, unsigned count) {
         const unsigned a = unsigned(iabs(v));
         if (a == 1) { bits += 3; }
         else if (a == 2) { bits += 5; }
-        else {
-            bits += 5;
-            unsigned rem = a - 2u;
-            while (rem) { bits += 2; rem >>= 1; }
-        }
+        else { bits += 5u + 2u * (32u - unsigned(__builtin_clz(a - 2u))); }
     }
     return nz ? (bits + 5u) : 1u;
 }
 
-__attribute__((noinline))
 inline uint32_t approx_mvd_bits(int dx, int dy) {
     auto comp = [](int v) -> uint32_t {
         const unsigned a = unsigned(iabs(v));
-        if (a <= 64u) return hevc_mvd_bits_lut[a];
-        unsigned rem = a, b = 3;
-        while (rem > 1) { b += 2; rem >>= 1; }
-        return b;
+        return a ? (65u - 2u * unsigned(__builtin_clz(a))) : 1u;
     };
     return comp(dx) + comp(dy);
 }
@@ -1242,7 +1251,7 @@ struct MeHint {
 // BRISC lookahead ME: integer diamond + bilinear qpel + exact 8-tap SATD verify on src_y/ref,
 // invoking poll() between stages to drain record_cb and exit early if stale.
 template<class PollFn>
-__attribute__((noinline, optimize("Os"))) inline bool search_qpel_mv_lookahead(const uint8_t *src_y, const RefView &ref,
+__attribute__((noinline, optimize("O2"))) inline bool search_qpel_mv_lookahead(const uint8_t *src_y, const RefView &ref,
                                      int seed_x, int seed_y, int qp,
                                      int &out_qx, int &out_qy, uint32_t &out_sad,
                                      PollFn &&poll) {
@@ -1814,6 +1823,7 @@ inline uint32_t mpm_mode_bits(uint8_t m, const uint8_t mpm[3]) {
 }
 
 __attribute__((noinline, optimize("Os")))
+__attribute__((noinline, optimize("Os")))
 inline uint8_t pick_luma_mode_8x8(const uint8_t *src_y, const uint8_t *rec_y,
                                   int bx, int by, const CtuNeighbors &nb,
                                   uint8_t cand_a = mode_dc, uint8_t cand_b = mode_dc, int qp = 26) {
@@ -2139,11 +2149,12 @@ __attribute__((noinline, optimize("Os"))) void analyze_ctu_i(const CtuPixels &px
             out.cbf_u[q] = best16_cu[q];
             out.cbf_v[q] = best16_cv[q];
         }
-        for (int i = 0; i < 256; ++i) { out.y_coeff[i] = best16_yc[i]; out.pixels[i] = best16_rec_y[i]; }
-        for (int i = 0; i < 64; ++i) {
-            out.u_coeff[i] = best16_uc[i]; out.v_coeff[i] = best16_vc[i];
-            out.pixels[256 + i] = best16_rec_u[i]; out.pixels[320 + i] = best16_rec_v[i];
-        }
+        __builtin_memcpy(out.y_coeff, best16_yc, 256 * sizeof(int16_t));
+        __builtin_memcpy(out.pixels, best16_rec_y, 256);
+        __builtin_memcpy(out.u_coeff, best16_uc, 64 * sizeof(int16_t));
+        __builtin_memcpy(out.v_coeff, best16_vc, 64 * sizeof(int16_t));
+        __builtin_memcpy(out.pixels + 256, best16_rec_u, 64);
+        __builtin_memcpy(out.pixels + 320, best16_rec_v, 64);
     } else {
         out.split_cu = 1;
         for (int q = 0; q < 4; ++q) {
@@ -2154,17 +2165,80 @@ __attribute__((noinline, optimize("Os"))) void analyze_ctu_i(const CtuPixels &px
             out.cbf_u[q] = cu8[q];
             out.cbf_v[q] = cv8[q];
         }
-        for (int i = 0; i < 256; ++i) { out.y_coeff[i] = yc8[i]; out.pixels[i] = rec8_y[i]; }
-        for (int i = 0; i < 64; ++i) {
-            out.u_coeff[i] = uc8[i]; out.v_coeff[i] = vc8[i];
-            out.pixels[256 + i] = rec8_u[i]; out.pixels[320 + i] = rec8_v[i];
-        }
+        __builtin_memcpy(out.y_coeff, yc8, 256 * sizeof(int16_t));
+        __builtin_memcpy(out.pixels, rec8_y, 256);
+        __builtin_memcpy(out.u_coeff, uc8, 64 * sizeof(int16_t));
+        __builtin_memcpy(out.v_coeff, vc8, 64 * sizeof(int16_t));
+        __builtin_memcpy(out.pixels + 256, rec8_u, 64);
+        __builtin_memcpy(out.pixels + 320, rec8_v, 64);
     }
     finalize_ctu_edges(out);
 }
 
+inline void copy_rect_u8(uint8_t *dst, const uint8_t *src, int src_stride, int w, int h) {
+    for (int y = 0; y < h; ++y)
+        __builtin_memcpy(dst + y * w, src + y * src_stride, size_t(w));
+}
+
+template<class Math>
+__attribute__((noinline, optimize("Os")))
+void try_intra_fallback_p(const CtuPixels &px, CtuRecord &out, const CtuNeighbors &nb,
+                          int qp, const Math &math, uint32_t lam,
+                          uint32_t best_inter_sad_y, uint32_t best_cost) {
+    const uint8_t *src_y = px.source;
+    const uint8_t *src_u = px.source + 256;
+    const uint8_t *src_v = px.source + 320;
+    uint32_t intra_sad_y = 0;
+    const uint8_t ca_p = nb.has_left ? nb.left_luma_mode[0] : mode_dc;
+    const uint32_t max_s1 = (best_inter_sad_y * 3u + 1u) >> 1;
+    const uint8_t lm = pick_luma_mode_16x16(src_y, nb, &intra_sad_y, ca_p, qp, max_s1);
+    if (intra_sad_y * 2u >= best_inter_sad_y * 3u) return;
+    static constexpr int qx_y[4] = {0, 8, 0, 8};
+    static constexpr int qy_y[4] = {0, 0, 8, 8};
+    static constexpr int qx_c[4] = {0, 4, 0, 4};
+    static constexpr int qy_c[4] = {0, 0, 4, 4};
+    const int qpc = chroma_qp(qp);
+    const uint8_t cs = pick_chroma_mode(src_u, src_u, src_v, src_v, 0, 0, true, lm, nb);
+    const uint8_t cm = resolve_chroma_mode(cs, lm);
+    uint8_t ry[256], ru[64], rv[64];
+    int16_t yc[256], uc[64], vc[64];
+    uint8_t cy[4], cu[4], cv[4];
+    uint32_t sse = 0, bits = 7u + (cs == mode_dm ? 1u : 3u);
+    for (int q = 0; q < 4; ++q) {
+        sse += encode_tb_8x8_intra(src_y, ry, qx_y[q], qy_y[q], lm, qp, nb, math, yc + q * 64, cy[q]);
+        bits += cy[q] ? approx_coeff_bits(yc + q * 64, 64) : 1u;
+        sse += encode_tb_chroma_pair(src_u, ru, src_v, rv, qx_c[q], qy_c[q], cm, qpc, nb, math,
+                                     uc + q * 16, cu[q], vc + q * 16, cv[q]);
+        bits += (cu[q] ? approx_coeff_bits(uc + q * 16, 16) : 1u) + (cv[q] ? approx_coeff_bits(vc + q * 16, 16) : 1u);
+    }
+    if (sse + lam * bits >= best_cost) return;
+    out.cu_kind = cu_intra;
+    out.split_cu = 0;
+    out.merge_idx = 0;
+    out.mvp_flag = 0;
+    out.root_cbf = 1;
+    out.mvd_x = 0; out.mvd_y = 0;
+    set_motion_uniform(out.motion, 0, 0, 0, 0);
+    out.part_mode = 0; out.merge_flag2 = 0; out.merge_idx2 = 0; out.mvp_flag2 = 0; out.mvd2_x = 0; out.mvd2_y = 0;
+    for (int q = 0; q < 4; ++q) {
+        out.luma_mode[q] = lm;
+        out.chroma_mode[q] = cs;
+        out.split_tu[q] = 0;
+        out.cbf_y[q * 4] = cy[q];
+        out.cbf_y[q * 4 + 1] = out.cbf_y[q * 4 + 2] = out.cbf_y[q * 4 + 3] = 0;
+        out.cbf_u[q] = cu[q]; out.cbf_v[q] = cv[q];
+    }
+    __builtin_memcpy(out.y_coeff, yc, 256 * sizeof(int16_t));
+    __builtin_memcpy(out.pixels, ry, 256);
+    __builtin_memcpy(out.u_coeff, uc, 64 * sizeof(int16_t));
+    __builtin_memcpy(out.v_coeff, vc, 64 * sizeof(int16_t));
+    __builtin_memcpy(out.pixels + 256, ru, 64);
+    __builtin_memcpy(out.pixels + 320, rv, 64);
+}
+
 // P-slice 16x16 CTU analysis: P_Skip, P_Merge, P_AMVP, and intra mode selection.
 template<class Math>
+__attribute__((noinline))
 void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
                    const CtuNeighbors &nb, int qp, const Math &math,
                    const MeHint *hint = nullptr) {
@@ -2215,26 +2289,34 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
         }
         if (sady < best_inter_sad_y) best_inter_sad_y = sady;
         if (sse + lam * (2u + mi) >= best_cost && sse >= best_skip_sse) continue;
-        hevc_inter_predict_chroma_epel(pu, ref.u, ref.uv_stride, merge_list[mi].x, merge_list[mi].y);
-        hevc_inter_predict_chroma_epel(pv, ref.v, ref.uv_stride, merge_list[mi].x, merge_list[mi].y);
-        for (int i = 0; i < 64; ++i) {
-            int du = int(src_u[i]) - int(pu[i]);
-            int dv = int(src_v[i]) - int(pv[i]);
-            sse += uint32_t(du * du + dv * dv);
+        const bool int_uv = ((merge_list[mi].x | merge_list[mi].y) & 7) == 0;
+        const uint8_t *pu_src = pu, *pv_src = pv;
+        int uv_str = 8;
+        if (int_uv) {
+            uv_str = ref.uv_stride;
+            const int uv_off = (merge_list[mi].y >> 3) * uv_str + (merge_list[mi].x >> 3);
+            pu_src = ref.u + uv_off;
+            pv_src = ref.v + uv_off;
+        } else {
+            hevc_inter_predict_chroma_epel(pu, ref.u, ref.uv_stride, merge_list[mi].x, merge_list[mi].y);
+            hevc_inter_predict_chroma_epel(pv, ref.v, ref.uv_stride, merge_list[mi].x, merge_list[mi].y);
+        }
+        for (int y = 0; y < 8; ++y) {
+            const uint8_t *su = src_u + y * 8, *sv = src_v + y * 8;
+            const uint8_t *ru = pu_src + y * uv_str, *rv = pv_src + y * uv_str;
+            for (int x = 0; x < 8; ++x) {
+                int du = int(su[x]) - int(ru[x]);
+                int dv = int(sv[x]) - int(rv[x]);
+                sse += uint32_t(du * du + dv * dv);
+            }
         }
         const uint32_t cost = sse + lam * (2u + mi);
-        auto copy_y = [&](uint8_t *dst) {
-            for (int y = 0; y < 16; ++y) {
-                const uint8_t *sr = py_src + y * py_str;
-                uint8_t *dr = dst + y * 16;
-                for (int x = 0; x < 16; ++x) dr[x] = sr[x];
-            }
-        };
         if (sse < best_skip_sse) {
             best_skip_sse = sse;
             best_merge_idx = mi;
-            copy_y(best_m_py);
-            for (int i = 0; i < 64; ++i) { best_m_pu[i] = pu[i]; best_m_pv[i] = pv[i]; }
+            copy_rect_u8(best_m_py, py_src, py_str, 16, 16);
+            copy_rect_u8(best_m_pu, pu_src, uv_str, 8, 8);
+            copy_rect_u8(best_m_pv, pv_src, uv_str, 8, 8);
         }
         if (cost < best_cost) {
             best_cost = cost;
@@ -2248,8 +2330,9 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
             out.part_mode = 0; out.merge_flag2 = 0; out.merge_idx2 = 0; out.mvp_flag2 = 0; out.mvd2_x = 0; out.mvd2_y = 0;
             for (int i = 0; i < 16; ++i) out.cbf_y[i] = 0;
             for (int i = 0; i < 4; ++i) { out.cbf_u[i] = 0; out.cbf_v[i] = 0; out.split_tu[i] = 0; }
-            copy_y(out.pixels);
-            for (int i = 0; i < 64; ++i) { out.pixels[256 + i] = pu[i]; out.pixels[320 + i] = pv[i]; }
+            copy_rect_u8(out.pixels, py_src, py_str, 16, 16);
+            copy_rect_u8(out.pixels + 256, pu_src, uv_str, 8, 8);
+            copy_rect_u8(out.pixels + 320, pv_src, uv_str, 8, 8);
             if (best_cost <= lam * 8u) break;
         }
     }
@@ -2305,8 +2388,12 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
                         out.cbf_y[q * 4] = cy[q]; out.cbf_y[q * 4 + 1] = out.cbf_y[q * 4 + 2] = out.cbf_y[q * 4 + 3] = 0;
                         out.cbf_u[q] = cu[q]; out.cbf_v[q] = cv[q]; out.split_tu[q] = 0;
                     }
-                    for (int i = 0; i < 256; ++i) { out.y_coeff[i] = yc[i]; out.pixels[i] = ry[i]; }
-                    for (int i = 0; i < 64; ++i) { out.u_coeff[i] = uc[i]; out.v_coeff[i] = vc[i]; out.pixels[256 + i] = ru[i]; out.pixels[320 + i] = rv[i]; }
+                    __builtin_memcpy(out.y_coeff, yc, 256 * sizeof(int16_t));
+                    __builtin_memcpy(out.pixels, ry, 256);
+                    __builtin_memcpy(out.u_coeff, uc, 64 * sizeof(int16_t));
+                    __builtin_memcpy(out.v_coeff, vc, 64 * sizeof(int16_t));
+                    __builtin_memcpy(out.pixels + 256, ru, 64);
+                    __builtin_memcpy(out.pixels + 320, rv, 64);
                 }
             }
         }
@@ -2335,8 +2422,12 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
                     out.cbf_y[q * 4] = any_nz ? cy[q] : 0; out.cbf_y[q * 4 + 1] = out.cbf_y[q * 4 + 2] = out.cbf_y[q * 4 + 3] = 0;
                     out.cbf_u[q] = any_nz ? cu[q] : 0; out.cbf_v[q] = any_nz ? cv[q] : 0; out.split_tu[q] = 0;
                 }
-                for (int i = 0; i < 256; ++i) { out.y_coeff[i] = yc[i]; out.pixels[i] = any_nz ? ry[i] : amvp_py[i]; }
-                for (int i = 0; i < 64; ++i) { out.u_coeff[i] = uc[i]; out.v_coeff[i] = vc[i]; out.pixels[256 + i] = any_nz ? ru[i] : pu[i]; out.pixels[320 + i] = any_nz ? rv[i] : pv[i]; }
+                __builtin_memcpy(out.y_coeff, yc, 256 * sizeof(int16_t));
+                __builtin_memcpy(out.pixels, any_nz ? ry : amvp_py, 256);
+                __builtin_memcpy(out.u_coeff, uc, 64 * sizeof(int16_t));
+                __builtin_memcpy(out.v_coeff, vc, 64 * sizeof(int16_t));
+                __builtin_memcpy(out.pixels + 256, any_nz ? ru : pu, 64);
+                __builtin_memcpy(out.pixels + 320, any_nz ? rv : pv, 64);
             }
         }
     }
@@ -2445,67 +2536,19 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
                     out.cbf_v[q] = use_res ? cv[q] : 0;
                     out.split_tu[q] = 0;
                 }
-                for (int i = 0; i < 256; ++i) { out.y_coeff[i] = yc[i]; out.pixels[i] = use_res ? ry[i] : py[i]; }
-                for (int i = 0; i < 64; ++i) {
-                    out.u_coeff[i] = uc[i]; out.v_coeff[i] = vc[i];
-                    out.pixels[256 + i] = use_res ? ru[i] : pu[i];
-                    out.pixels[320 + i] = use_res ? rv[i] : pv[i];
-                }
+                __builtin_memcpy(out.y_coeff, yc, 256 * sizeof(int16_t));
+                __builtin_memcpy(out.pixels, use_res ? ry : py, 256);
+                __builtin_memcpy(out.u_coeff, uc, 64 * sizeof(int16_t));
+                __builtin_memcpy(out.v_coeff, vc, 64 * sizeof(int16_t));
+                __builtin_memcpy(out.pixels + 256, use_res ? ru : pu, 64);
+                __builtin_memcpy(out.pixels + 320, use_res ? rv : pv, 64);
             }
         }
     }
 
     // 4. 16x16 Intra fallback in P-slice (provably skipped if best_cost <= lam*20, Stage-1 SAD gated)
-    if (best_cost > lam * 20u && best_inter_sad_y > 256u) {
-        uint32_t intra_sad_y = 0;
-        const uint8_t ca_p = nb.has_left ? nb.left_luma_mode[0] : mode_dc;
-        const uint32_t max_s1 = (best_inter_sad_y * 3u + 1u) >> 1;
-        const uint8_t lm = pick_luma_mode_16x16(src_y, nb, &intra_sad_y, ca_p, qp, max_s1);
-        if (intra_sad_y * 2u < best_inter_sad_y * 3u) {
-            static constexpr int qx_y[4] = {0, 8, 0, 8};
-            static constexpr int qy_y[4] = {0, 0, 8, 8};
-            static constexpr int qx_c[4] = {0, 4, 0, 4};
-            static constexpr int qy_c[4] = {0, 0, 4, 4};
-            const int qpc = chroma_qp(qp);
-            const uint8_t cs = pick_chroma_mode(src_u, src_u, src_v, src_v, 0, 0, true, lm, nb);
-            const uint8_t cm = resolve_chroma_mode(cs, lm);
-            uint8_t ry[256], ru[64], rv[64];
-            int16_t yc[256], uc[64], vc[64];
-            uint8_t cy[4], cu[4], cv[4];
-            uint32_t sse = 0, bits = 7u + (cs == mode_dm ? 1u : 3u);
-            for (int q = 0; q < 4; ++q) {
-                sse += encode_tb_8x8_intra(src_y, ry, qx_y[q], qy_y[q], lm, qp, nb, math, yc + q * 64, cy[q]);
-                bits += cy[q] ? approx_coeff_bits(yc + q * 64, 64) : 1u;
-                sse += encode_tb_chroma_pair(src_u, ru, src_v, rv, qx_c[q], qy_c[q], cm, qpc, nb, math,
-                                             uc + q * 16, cu[q], vc + q * 16, cv[q]);
-                bits += (cu[q] ? approx_coeff_bits(uc + q * 16, 16) : 1u) + (cv[q] ? approx_coeff_bits(vc + q * 16, 16) : 1u);
-            }
-            const uint32_t cost = sse + lam * bits;
-            if (cost < best_cost) {
-                out.cu_kind = cu_intra;
-                out.split_cu = 0;
-                out.merge_idx = 0;
-                out.mvp_flag = 0;
-                out.root_cbf = 1;
-                out.mvd_x = 0; out.mvd_y = 0;
-                set_motion_uniform(out.motion, 0, 0, 0, 0);
-                out.part_mode = 0; out.merge_flag2 = 0; out.merge_idx2 = 0; out.mvp_flag2 = 0; out.mvd2_x = 0; out.mvd2_y = 0;
-                for (int q = 0; q < 4; ++q) {
-                    out.luma_mode[q] = lm;
-                    out.chroma_mode[q] = cs;
-                    out.split_tu[q] = 0;
-                    out.cbf_y[q * 4] = cy[q];
-                    out.cbf_y[q * 4 + 1] = out.cbf_y[q * 4 + 2] = out.cbf_y[q * 4 + 3] = 0;
-                    out.cbf_u[q] = cu[q]; out.cbf_v[q] = cv[q];
-                }
-                for (int i = 0; i < 256; ++i) { out.y_coeff[i] = yc[i]; out.pixels[i] = ry[i]; }
-                for (int i = 0; i < 64; ++i) {
-                    out.u_coeff[i] = uc[i]; out.v_coeff[i] = vc[i];
-                    out.pixels[256 + i] = ru[i]; out.pixels[320 + i] = rv[i];
-                }
-            }
-        }
-    }
+    if (best_cost > lam * 20u && best_inter_sad_y > 256u)
+        try_intra_fallback_p(px, out, nb, qp, math, lam, best_inter_sad_y, best_cost);
 
     finalize_ctu_edges(out);
 }

@@ -9,13 +9,13 @@
 namespace hevcenc {
 
 struct TileMath {
-    mutable HevcRdoqCache rdoq_cache{};
+    mutable ScalarMath scalar{};
 
     const HevcRdoqParams &rdoq8_params(int qp, bool is_inter) const {
-        return rdoq_cache.get8(qp, is_inter);
+        return scalar.rdoq8_params(qp, is_inter);
     }
     uint32_t chroma_inter_ac_min(int qpc) const {
-        return rdoq_cache.get_chroma_inter_ac_min(qpc);
+        return scalar.chroma_inter_ac_min(qpc);
     }
     int32_t *reserve_input() const {
         cb_reserve_back(0, 1);
@@ -39,16 +39,14 @@ struct TileMath {
 
     unsigned tx_quant_inv_4x4(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_dst, bool is_inter = false) const {
-        ScalarMath sm;
-        return sm.tx_quant_inv_4x4(res, level, rec_res, qp, is_dst, is_inter);
+        return scalar.tx_quant_inv_4x4(res, level, rec_res, qp, is_dst, is_inter);
     }
 
     void tx_quant_inv_4x4_pair(const int16_t *res0, int16_t *lv0, int16_t *rec0, unsigned &nz0,
                                const int16_t *res1, int16_t *lv1, int16_t *rec1, unsigned &nz1,
                                int qp, bool is_inter = false) const {
-        ScalarMath sm;
-        nz0 = sm.tx_quant_inv_4x4(res0, lv0, rec0, qp, false, is_inter);
-        nz1 = sm.tx_quant_inv_4x4(res1, lv1, rec1, qp, false, is_inter);
+        nz0 = scalar.tx_quant_inv_4x4(res0, lv0, rec0, qp, false, is_inter);
+        nz1 = scalar.tx_quant_inv_4x4(res1, lv1, rec1, qp, false, is_inter);
     }
 
     // 1-handshake fused 8-wide SFPU batch for 8 chroma 4x4 blocks (fwd DCT4 + deadzone Q/DQ + inv DCT4).
@@ -219,8 +217,7 @@ struct TileMath {
 
     unsigned tx_quant_inv_8x8(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_inter = false) const {
-        ScalarMath sm;
-        return sm.tx_quant_inv_8x8(res, level, rec_res, qp, is_inter);
+        return scalar.tx_quant_inv_8x8(res, level, rec_res, qp, is_inter);
     }
 
     void finish() const {

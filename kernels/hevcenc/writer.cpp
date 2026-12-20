@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+#define HEVCENC_BRISC_WRITER
 #include "noc.hpp"
 #include "worker_scratch.hpp"
 
@@ -45,7 +46,7 @@ inline void copy_luma_16x16(uint8_t *dst, const uint8_t *src, unsigned stride) {
 }
 }  // namespace
 
-extern "C" void hevcenc_thread() {
+extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
     const Picture p = picture_args();
     const auto slots = dram(record_buffer), recon = dram(recon_buffer);
     auto &ws = *reinterpret_cast<WorkerScratch *>(aligned_slot(get_read_ptr(scratch_cb)));

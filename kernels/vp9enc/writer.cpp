@@ -3,6 +3,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #pragma GCC optimize("O2")
+#define VP9ENC_BRISC_WRITER
 
 #if defined(VP9ENC_ROLE_WORKER)
 #define VP9ENC_NO_TILE_WRITER
@@ -34,7 +35,7 @@ struct alignas(64) WorkerWriterScratch {
 
 static_assert(sizeof(WorkerWriterScratch) <= 16384u, "WorkerWriterScratch exceeds CB 10");
 
-static __attribute__((noinline, optimize("Os"))) void run_brisc_pre_me(
+static __attribute__((noinline)) void run_brisc_pre_me(
     Vp9MeHandoff *me, uint32_t sb_seq)
 {
     if (me->cancel_seq == sb_seq) {

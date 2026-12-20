@@ -23,9 +23,7 @@ template<class Access>
 void load_meta_row(const Access &dmeta, const Picture &p, unsigned cy,
                    DeblockMeta *dst) {
     const unsigned row_stride = p.dmeta_row_stride();
-    const unsigned base = cy * row_stride;
-    for (unsigned off = 0; off < row_stride; off += dma_alignment)
-        read_bytes(dmeta, base + off, reinterpret_cast<uint8_t *>(dst) + off, dma_alignment);
+    read_range(dmeta, cy * row_stride, dst, row_stride);
     noc_async_read_barrier();
     invalidate_l1_cache();
 }
@@ -34,11 +32,7 @@ template<class Access>
 void read_plane_rows(const Access &src, const Picture &p, unsigned plane,
                      unsigned first_row, unsigned count, uint8_t *dst) {
     const unsigned stride = p.ctu_stride(plane), base_off = p.ctu_offset(plane);
-    for (unsigned r = 0; r < count; ++r) {
-        for (unsigned col = 0; col < stride; col += dma_alignment)
-            read_bytes(src, base_off + (first_row + r) * stride + col,
-                       dst + r * stride + col, dma_alignment);
-    }
+    read_range(src, base_off + first_row * stride, dst, count * stride);
     noc_async_read_barrier();
     invalidate_l1_cache();
 }
@@ -47,12 +41,7 @@ template<class Access>
 void write_plane_rows(const Access &dst, const Picture &p, unsigned plane,
                       unsigned first_row, unsigned count, const uint8_t *src) {
     const unsigned stride = p.ctu_stride(plane), base_off = p.ctu_offset(plane);
-    asm volatile("fence" ::: "memory");
-    for (unsigned r = 0; r < count; ++r) {
-        for (unsigned col = 0; col < stride; col += dma_alignment)
-            write_bytes(dst, base_off + (first_row + r) * stride + col,
-                        src + r * stride + col, dma_alignment);
-    }
+    write_range(dst, base_off + first_row * stride, src, count * stride);
     noc_async_write_barrier();
 }
 

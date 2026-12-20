@@ -49,8 +49,7 @@ void load_row_source_strip(const Access &src, const Picture &p, unsigned y, Work
                 const uint8_t *prev = dst + (r - 1) * stride;
                 for (unsigned c = 0; c < stride; ++c) row_dst[c] = prev[c];
             } else {
-                for (unsigned col = 0; col < stride; col += dma_alignment)
-                    read_bytes(src, base_off + sy * stride + col, row_dst + col, dma_alignment);
+                read_range(src, base_off + sy * stride, row_dst, stride);
                 prev_sy = sy;
             }
         }
@@ -98,9 +97,7 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
     for (unsigned r = 0; r < win_h; ++r) {
         const int sy = clamp_int(oy + int(r), 0, ph - 1);
         if (sy != prev_sy) {
-            uint8_t *row_dst = dst + r * dst_stride + ref_pad;
-            for (unsigned col = 0; col < dram_stride; col += dma_alignment)
-                read_bytes(ref, base_off + unsigned(sy) * dram_stride + col, row_dst + col, dma_alignment);
+            read_range(ref, base_off + unsigned(sy) * dram_stride, dst + r * dst_stride + ref_pad, dram_stride);
             prev_sy = sy;
         }
     }

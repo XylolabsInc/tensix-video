@@ -470,8 +470,48 @@ static __attribute__((noinline, optimize("O2"))) void av1v3_mc_win(
     };
     const int16_t *tx = (W <= 4) ? subpel_4tap[fx] : av1enc_subpel_taps[fx];
     const int16_t *ty = (H <= 4) ? subpel_4tap[fy] : av1enc_subpel_taps[fy];
-    int r0 = fy ? -3 : 0, r1 = fy ? H + 4 : H;
     int fast_x = (bx >= 3 && bx + W + 4 <= win_stride);
+    int fast_y = (by >= 3 && by + H + 4 <= win_h);
+    /* Direct 1D fast paths (all AV1 regular/4-tap filters have t0 == 0 and t7 == 0). */
+    if (fy == 0) {
+        int32_t t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6];
+        for (int r = 0; r < H; ++r) {
+            int sy = av1enc_clamp_i32(by + r, 0, win_h - 1);
+            const uint8_t *sr = win + sy * win_stride;
+            uint8_t *dr = dst + r * W;
+            if (fast_x) {
+                const uint8_t *p = sr + bx - 2;
+                for (int c = 0; c < W; ++c) {
+                    int32_t s = p[c] * t1 + p[c + 1] * t2 + p[c + 2] * t3
+                              + p[c + 3] * t4 + p[c + 4] * t5 + p[c + 5] * t6;
+                    dr[c] = av1enc_clip8((((s + 4) >> 3) + 8) >> 4);
+                }
+            } else {
+                for (int c = 0; c < W; ++c) {
+                    int32_t s = 0;
+                    for (int k = 1; k <= 6; ++k) s += (int32_t)sr[av1enc_clamp_i32(bx + c + k - 3, 0, win_stride - 1)] * tx[k];
+                    dr[c] = av1enc_clip8((((s + 4) >> 3) + 8) >> 4);
+                }
+            }
+        }
+        return;
+    }
+    if (fx == 0 && fast_x && fast_y) {
+        int32_t t1 = ty[1], t2 = ty[2], t3 = ty[3], t4 = ty[4], t5 = ty[5], t6 = ty[6];
+        for (int r = 0; r < H; ++r) {
+            const uint8_t *i1 = win + (by + r - 2) * win_stride + bx;
+            const uint8_t *i2 = i1 + win_stride, *i3 = i2 + win_stride;
+            const uint8_t *i4 = i3 + win_stride, *i5 = i4 + win_stride, *i6 = i5 + win_stride;
+            uint8_t *dr = dst + r * W;
+            for (int c = 0; c < W; ++c) {
+                int32_t s = i1[c] * t1 + i2[c] * t2 + i3[c] * t3
+                          + i4[c] * t4 + i5[c] * t5 + i6[c] * t6;
+                dr[c] = av1enc_clip8((s + 64) >> 7);
+            }
+        }
+        return;
+    }
+    int r0 = -2, r1 = H + 3;
     if (fx == 0) {
         for (int r = r0; r < r1; ++r) {
             int sy = av1enc_clamp_i32(by + r, 0, win_h - 1);
@@ -485,43 +525,36 @@ static __attribute__((noinline, optimize("O2"))) void av1v3_mc_win(
             }
         }
     } else {
-        int32_t t0 = tx[0], t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6], t7 = tx[7];
+        int32_t t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6];
         for (int r = r0; r < r1; ++r) {
             int sy = av1enc_clamp_i32(by + r, 0, win_h - 1);
             const uint8_t *sr = win + sy * win_stride;
             int16_t *ir = im_scratch + (r - r0) * W;
             if (fast_x) {
-                const uint8_t *p = sr + bx - 3;
+                const uint8_t *p = sr + bx - 2;
                 for (int c = 0; c < W; ++c) {
-                    int32_t s = p[c] * t0 + p[c + 1] * t1 + p[c + 2] * t2 + p[c + 3] * t3
-                              + p[c + 4] * t4 + p[c + 5] * t5 + p[c + 6] * t6 + p[c + 7] * t7;
+                    int32_t s = p[c] * t1 + p[c + 1] * t2 + p[c + 2] * t3
+                              + p[c + 3] * t4 + p[c + 4] * t5 + p[c + 5] * t6;
                     ir[c] = (int16_t)((s + 4) >> 3);
                 }
             } else {
                 for (int c = 0; c < W; ++c) {
                     int32_t s = 0;
-                    for (int k = 0; k < 8; ++k) s += (int32_t)sr[av1enc_clamp_i32(bx + c + k - 3, 0, win_stride - 1)] * tx[k];
+                    for (int k = 1; k <= 6; ++k) s += (int32_t)sr[av1enc_clamp_i32(bx + c + k - 3, 0, win_stride - 1)] * tx[k];
                     ir[c] = (int16_t)av1enc_clamp_i32((s + 4) >> 3, -32768, 32767);
                 }
             }
         }
     }
-    if (fy == 0) {
+    {
+        int32_t t1 = ty[1], t2 = ty[2], t3 = ty[3], t4 = ty[4], t5 = ty[5], t6 = ty[6];
         for (int r = 0; r < H; ++r) {
-            const int16_t *ir = im_scratch + r * W;
-            uint8_t *dr = dst + r * W;
-            for (int c = 0; c < W; ++c) dr[c] = av1enc_clip8((ir[c] + 8) >> 4);
-        }
-    } else {
-        int32_t t0 = ty[0], t1 = ty[1], t2 = ty[2], t3 = ty[3], t4 = ty[4], t5 = ty[5], t6 = ty[6], t7 = ty[7];
-        for (int r = 0; r < H; ++r) {
-            const int16_t *i0 = im_scratch + r * W;
-            const int16_t *i1 = i0 + W, *i2 = i1 + W, *i3 = i2 + W;
-            const int16_t *i4 = i3 + W, *i5 = i4 + W, *i6 = i5 + W, *i7 = i6 + W;
+            const int16_t *i1 = im_scratch + r * W;
+            const int16_t *i2 = i1 + W, *i3 = i2 + W, *i4 = i3 + W, *i5 = i4 + W, *i6 = i5 + W;
             uint8_t *dr = dst + r * W;
             for (int c = 0; c < W; ++c) {
-                int32_t s = i0[c] * t0 + i1[c] * t1 + i2[c] * t2 + i3[c] * t3
-                          + i4[c] * t4 + i5[c] * t5 + i6[c] * t6 + i7[c] * t7;
+                int32_t s = i1[c] * t1 + i2[c] * t2 + i3[c] * t3
+                          + i4[c] * t4 + i5[c] * t5 + i6[c] * t6;
                 dr[c] = av1enc_clip8((s + 1024) >> 11);
             }
         }
@@ -546,48 +579,108 @@ static inline uint32_t av1v3_est_mv_diff_bits(Av1V3Mv mv, Av1V3Mv pred, int allo
     return b;
 }
 
-static inline uint32_t av1v3_eval_int_sad(
+static inline uint32_t av1v3_iabs(int d) {
+    int m = d >> 31;
+    return (uint32_t)((d ^ m) - m);
+}
+
+static __attribute__((noinline, optimize("O2"))) uint32_t av1v3_sad_int_bounded(
     const uint8_t *sy, int N, const uint8_t *rw_y, int lx0, int ly0,
-    int dx, int dy, Av1V3Mv pred, uint32_t mv_lam, int allow_hp)
+    int dx, int dy, uint32_t limit = ~0u)
 {
     uint32_t sad = 0u;
     int bx = lx0 + 19 + dx, by = ly0 + 19 + dy;
     for (int r = 0; r < N; ++r) {
         const uint8_t *sr = sy + r * N, *rr = rw_y + (by + r) * 104 + bx;
-        for (int c = 0; c < N; ++c) {
-            int d = (int)sr[c] - (int)rr[c];
-            sad += (uint32_t)(d < 0 ? -d : d);
+        for (int c = 0; c < N; c += 4) {
+            sad += av1v3_iabs((int)sr[c + 0] - (int)rr[c + 0])
+                 + av1v3_iabs((int)sr[c + 1] - (int)rr[c + 1])
+                 + av1v3_iabs((int)sr[c + 2] - (int)rr[c + 2])
+                 + av1v3_iabs((int)sr[c + 3] - (int)rr[c + 3]);
         }
+        if (sad >= limit) return sad;
     }
-    Av1V3Mv cand = { (int16_t)(dy * 8), (int16_t)(dx * 8) };
-    return sad + mv_lam * av1v3_est_mv_diff_bits(cand, pred, allow_hp);
+    return sad;
 }
 
-static __attribute__((noinline, optimize("O2"))) uint32_t av1v3_eval_bilin_sad(
+static __attribute__((noinline, optimize("O2"))) uint32_t av1v3_sad_bilin_bounded(
     const uint8_t *sy, int N, const uint8_t *rw_y, int lx0, int ly0,
-    int mv_x, int mv_y, Av1V3Mv pred, uint32_t mv_lam, int allow_hp)
+    int mv_x, int mv_y, uint32_t limit = ~0u)
 {
     int dx = mv_x >> 3, fx = mv_x & 7;
     int dy = mv_y >> 3, fy = mv_y & 7;
-    if (!fx && !fy) return av1v3_eval_int_sad(sy, N, rw_y, lx0, ly0, dx, dy, pred, mv_lam, allow_hp);
-    int w00 = (8 - fx) * (8 - fy), w01 = fx * (8 - fy), w10 = (8 - fx) * fy, w11 = fx * fy;
+    if (!fx && !fy) return av1v3_sad_int_bounded(sy, N, rw_y, lx0, ly0, dx, dy, limit);
     int bx = lx0 + 19 + dx, by = ly0 + 19 + dy;
     uint32_t sad = 0u;
+    if (fy == 0) {
+        if (fx == 4) {
+            for (int r = 0; r < N; ++r) {
+                const uint8_t *sr = sy + r * N, *r0 = rw_y + (by + r) * 104 + bx;
+                for (int c = 0; c < N; c += 4) {
+                    sad += av1v3_iabs((int)sr[c + 0] - (((int)r0[c + 0] + (int)r0[c + 1] + 1) >> 1))
+                         + av1v3_iabs((int)sr[c + 1] - (((int)r0[c + 1] + (int)r0[c + 2] + 1) >> 1))
+                         + av1v3_iabs((int)sr[c + 2] - (((int)r0[c + 2] + (int)r0[c + 3] + 1) >> 1))
+                         + av1v3_iabs((int)sr[c + 3] - (((int)r0[c + 3] + (int)r0[c + 4] + 1) >> 1));
+                }
+                if (sad >= limit) return sad;
+            }
+            return sad;
+        }
+        int w0 = 8 - fx, w1 = fx;
+        for (int r = 0; r < N; ++r) {
+            const uint8_t *sr = sy + r * N, *r0 = rw_y + (by + r) * 104 + bx;
+            for (int c = 0; c < N; c += 4) {
+                sad += av1v3_iabs((int)sr[c + 0] - ((w0 * r0[c + 0] + w1 * r0[c + 1] + 4) >> 3))
+                     + av1v3_iabs((int)sr[c + 1] - ((w0 * r0[c + 1] + w1 * r0[c + 2] + 4) >> 3))
+                     + av1v3_iabs((int)sr[c + 2] - ((w0 * r0[c + 2] + w1 * r0[c + 3] + 4) >> 3))
+                     + av1v3_iabs((int)sr[c + 3] - ((w0 * r0[c + 3] + w1 * r0[c + 4] + 4) >> 3));
+            }
+            if (sad >= limit) return sad;
+        }
+        return sad;
+    }
+    if (fx == 0) {
+        if (fy == 4) {
+            for (int r = 0; r < N; ++r) {
+                const uint8_t *sr = sy + r * N, *r0 = rw_y + (by + r) * 104 + bx, *r1 = r0 + 104;
+                for (int c = 0; c < N; c += 4) {
+                    sad += av1v3_iabs((int)sr[c + 0] - (((int)r0[c + 0] + (int)r1[c + 0] + 1) >> 1))
+                         + av1v3_iabs((int)sr[c + 1] - (((int)r0[c + 1] + (int)r1[c + 1] + 1) >> 1))
+                         + av1v3_iabs((int)sr[c + 2] - (((int)r0[c + 2] + (int)r1[c + 2] + 1) >> 1))
+                         + av1v3_iabs((int)sr[c + 3] - (((int)r0[c + 3] + (int)r1[c + 3] + 1) >> 1));
+                }
+                if (sad >= limit) return sad;
+            }
+            return sad;
+        }
+        int w0 = 8 - fy, w1 = fy;
+        for (int r = 0; r < N; ++r) {
+            const uint8_t *sr = sy + r * N, *r0 = rw_y + (by + r) * 104 + bx, *r1 = r0 + 104;
+            for (int c = 0; c < N; c += 4) {
+                sad += av1v3_iabs((int)sr[c + 0] - ((w0 * r0[c + 0] + w1 * r1[c + 0] + 4) >> 3))
+                     + av1v3_iabs((int)sr[c + 1] - ((w0 * r0[c + 1] + w1 * r1[c + 1] + 4) >> 3))
+                     + av1v3_iabs((int)sr[c + 2] - ((w0 * r0[c + 2] + w1 * r1[c + 2] + 4) >> 3))
+                     + av1v3_iabs((int)sr[c + 3] - ((w0 * r0[c + 3] + w1 * r1[c + 3] + 4) >> 3));
+            }
+            if (sad >= limit) return sad;
+        }
+        return sad;
+    }
+    int w00 = (8 - fx) * (8 - fy), w01 = fx * (8 - fy), w10 = (8 - fx) * fy, w11 = fx * fy;
     for (int r = 0; r < N; ++r) {
         const uint8_t *sr = sy + r * N;
         const uint8_t *r0 = rw_y + (by + r) * 104 + bx;
         const uint8_t *r1 = r0 + 104;
         for (int c = 0; c < N; ++c) {
             int p = (w00 * r0[c] + w01 * r0[c + 1] + w10 * r1[c] + w11 * r1[c + 1] + 32) >> 6;
-            int d = (int)sr[c] - p;
-            sad += (uint32_t)(d < 0 ? -d : d);
+            sad += av1v3_iabs((int)sr[c] - p);
         }
+        if (sad >= limit) return sad;
     }
-    Av1V3Mv cand = { (int16_t)mv_y, (int16_t)mv_x };
-    return sad + mv_lam * av1v3_est_mv_diff_bits(cand, pred, allow_hp);
+    return sad;
 }
 
-/* Fast integer diamond + 4-dir bilinear quarter-pel ME on clamped 104x104 luma window (offset +19). */
+/* Fast integer diamond + 4-dir bilinear quarter-pel ME (bounded early-exit + opposite-dir skip). */
 static __attribute__((noinline, optimize("Os"))) Av1V3Mv av1v3_search_mv_win(
     const uint8_t *sy, int N, const uint8_t *rw_y, int lx0, int ly0,
     Av1V3Mv pred, uint32_t ac_q, int allow_hp, int enable_subpel, int16_t *im_scratch)
@@ -596,25 +689,38 @@ static __attribute__((noinline, optimize("Os"))) Av1V3Mv av1v3_search_mv_win(
     uint32_t mv_lam = ac_q >> 3; if (!mv_lam) mv_lam = 1u;
     int best_dx = av1enc_clamp_i32((pred.x + 4) >> 3, -12, 12);
     int best_dy = av1enc_clamp_i32((pred.y + 4) >> 3, -12, 12);
-    uint32_t best_c = av1v3_eval_int_sad(sy, N, rw_y, lx0, ly0, best_dx, best_dy, pred, mv_lam, allow_hp);
+    Av1V3Mv c_init = { (int16_t)(best_dy * 8), (int16_t)(best_dx * 8) };
+    uint32_t best_c = av1v3_sad_int_bounded(sy, N, rw_y, lx0, ly0, best_dx, best_dy)
+                    + mv_lam * av1v3_est_mv_diff_bits(c_init, pred, allow_hp);
     if (best_dx != 0 || best_dy != 0) {
-        uint32_t c0 = av1v3_eval_int_sad(sy, N, rw_y, lx0, ly0, 0, 0, pred, mv_lam, allow_hp);
-        if (c0 < best_c) { best_c = c0; best_dx = 0; best_dy = 0; }
+        Av1V3Mv z = {0, 0};
+        uint32_t pen = mv_lam * av1v3_est_mv_diff_bits(z, pred, allow_hp);
+        if (pen < best_c) {
+            uint32_t c0 = pen + av1v3_sad_int_bounded(sy, N, rw_y, lx0, ly0, 0, 0, best_c - pen);
+            if (c0 < best_c) { best_c = c0; best_dx = 0; best_dy = 0; }
+        }
     }
     static const int8_t steps[4][2] = {{0,-1},{0,1},{-1,0},{1,0}};
+    static const int8_t opp4[4] = {1, 0, 3, 2};
     int s0 = (N >= 16) ? 4 : 2;
     for (int step = s0; step >= 1; step >>= 1) {
         int max_it = (step == 1) ? 3 : 2;
+        int skip_k = -1;
         for (int it = 0; it < max_it; ++it) {
-            int moved = 0, ndx = best_dx, ndy = best_dy;
+            int win_k = -1, ndx = best_dx, ndy = best_dy;
             for (int k = 0; k < 4; ++k) {
+                if (k == skip_k) continue;
                 int cx = best_dx + steps[k][0] * step, cy = best_dy + steps[k][1] * step;
                 if (cx < -12 || cx > 12 || cy < -12 || cy > 12) continue;
-                uint32_t c = av1v3_eval_int_sad(sy, N, rw_y, lx0, ly0, cx, cy, pred, mv_lam, allow_hp);
-                if (c < best_c) { best_c = c; ndx = cx; ndy = cy; moved = 1; }
+                Av1V3Mv cand = { (int16_t)(cy * 8), (int16_t)(cx * 8) };
+                uint32_t pen = mv_lam * av1v3_est_mv_diff_bits(cand, pred, allow_hp);
+                if (pen >= best_c) continue;
+                uint32_t c = pen + av1v3_sad_int_bounded(sy, N, rw_y, lx0, ly0, cx, cy, best_c - pen);
+                if (c < best_c) { best_c = c; ndx = cx; ndy = cy; win_k = k; }
             }
             best_dx = ndx; best_dy = ndy;
-            if (!moved) break;
+            if (win_k < 0) break;
+            skip_k = opp4[win_k];
         }
     }
     int mv_x = best_dx * 8, mv_y = best_dy * 8;
@@ -624,7 +730,10 @@ static __attribute__((noinline, optimize("Os"))) Av1V3Mv av1v3_search_mv_win(
             for (int k = 0; k < 4; ++k) {
                 int cx = mv_x + steps[k][0] * sp, cy = mv_y + steps[k][1] * sp;
                 if (cx < -96 || cx > 96 || cy < -96 || cy > 96) continue;
-                uint32_t c = av1v3_eval_bilin_sad(sy, N, rw_y, lx0, ly0, cx, cy, pred, mv_lam, allow_hp);
+                Av1V3Mv cand = { (int16_t)cy, (int16_t)cx };
+                uint32_t pen = mv_lam * av1v3_est_mv_diff_bits(cand, pred, allow_hp);
+                if (pen >= best_c) continue;
+                uint32_t c = pen + av1v3_sad_bilin_bounded(sy, N, rw_y, lx0, ly0, cx, cy, best_c - pen);
                 if (c < best_c) { best_c = c; bx = cx; by = cy; }
             }
             mv_x = bx; mv_y = by;

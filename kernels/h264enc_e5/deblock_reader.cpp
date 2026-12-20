@@ -19,52 +19,43 @@ struct alignas(dma_alignment) DeblockScratch {
     alignas(dma_alignment) uint8_t band_v[12 * max_stride_uv];
     alignas(dma_alignment) DeblockMeta meta_row[2][max_cols];
     alignas(dma_alignment) RateControlState rc;
-    alignas(dma_alignment) uint8_t sync_pkt[db_slot_bytes];
+    alignas(dma_alignment) uint8_t sync_pkt[2][db_slot_bytes];
 };
 static_assert(sizeof(DeblockScratch) <= 69632);
 
 template<class Access>
 void load_meta_row_async(const Access &dmeta, const Picture &p, unsigned mb_y, DeblockMeta *dst) {
     const unsigned stride = p.dmeta_row_stride();
-    const unsigned base = mb_y * stride;
-    uint8_t *out = reinterpret_cast<uint8_t *>(dst);
-    for (unsigned off = 0; off < stride; off += dma_alignment)
-        read_bytes(dmeta, base + off, out + off, dma_alignment);
+    read_range(dmeta, mb_y * stride, dst, stride);
 }
 
 template<class Access>
 void read_plane_rows_async(const Access &src, const Picture &p, unsigned plane,
                            unsigned first_row, unsigned count, uint8_t *dst) {
     const unsigned stride = p.mb_stride(plane), base_off = p.mb_offset(plane);
-    for (unsigned r = 0; r < count; ++r) {
-        for (unsigned col = 0; col < stride; col += dma_alignment)
-            read_bytes(src, base_off + (first_row + r) * stride + col,
-                       dst + r * stride + col, dma_alignment);
-    }
+    read_range(src, base_off + first_row * stride, dst, count * stride);
 }
 
 template<class Access>
 void write_plane_rows_async(const Access &dst, const Picture &p, unsigned plane,
                             unsigned first_row, unsigned count, const uint8_t *src) {
     const unsigned stride = p.mb_stride(plane), base_off = p.mb_offset(plane);
-    for (unsigned r = 0; r < count; ++r) {
-        for (unsigned col = 0; col < stride; col += dma_alignment)
-            write_bytes(dst, base_off + (first_row + r) * stride + col,
-                        src + r * stride + col, dma_alignment);
-    }
+    write_range(dst, base_off + first_row * stride, src, count * stride);
 }
 
+// Slot layout (256 B): [0..63]=tag, [64..191]=bottom 4 rows Y/U/V pixels.
+// Producer writes pixels (+64), drains write barrier, then writes tag (+0).
+// Consumer reads 192 B (+0..+191) in ONE single read: beat 0 observes tag before beats 2..5 read pixels.
 template<class Access>
 bool wait_and_load_top_mb(const Access &sync, unsigned slot_idx, unsigned tag,
                           DeblockScratch &ds, unsigned mb_x,
                           unsigned sy, unsigned su, unsigned sv,
                           uint32_t start_wall, uint32_t budget_units) {
-    uint8_t *pkt = ds.sync_pkt;
-    const auto *ready = reinterpret_cast<const volatile tt_l1_ptr uint32_t *>(pkt + 2 * dma_alignment);
+    uint8_t *pkt = ds.sync_pkt[0];
+    const auto *ready = reinterpret_cast<const volatile tt_l1_ptr uint32_t *>(pkt);
     const unsigned base_off = slot_idx * db_slot_bytes;
-    // The producer drains the pixel writes before publishing the tag.
     for (;;) {
-        read_bytes(sync, base_off + 2 * dma_alignment, pkt + 2 * dma_alignment, dma_alignment);
+        read_bytes(sync, base_off, pkt, 3 * dma_alignment);
         noc_async_read_barrier();
         invalidate_l1_cache();
         if (*ready == tag)
@@ -72,17 +63,15 @@ bool wait_and_load_top_mb(const Access &sync, unsigned slot_idx, unsigned tag,
         if (wall_units() - start_wall >= budget_units)
             return false;
     }
-    read_bytes(sync, base_off, pkt, 2 * dma_alignment);
-    noc_async_read_barrier();
-    invalidate_l1_cache();
+    const uint8_t *pix = pkt + dma_alignment;
     for (unsigned r = 0; r < 4; ++r) {
         auto *dy = reinterpret_cast<uint32_t *>(ds.band_y + r * sy + mb_x * 16);
-        const auto *py = reinterpret_cast<const uint32_t *>(pkt + r * 16);
+        const auto *py = reinterpret_cast<const uint32_t *>(pix + r * 16);
         dy[0] = py[0]; dy[1] = py[1]; dy[2] = py[2]; dy[3] = py[3];
         auto *du = reinterpret_cast<uint32_t *>(ds.band_u + r * su + mb_x * 8);
         auto *dv = reinterpret_cast<uint32_t *>(ds.band_v + r * sv + mb_x * 8);
-        const auto *pu = reinterpret_cast<const uint32_t *>(pkt + 64 + r * 8);
-        const auto *pv = reinterpret_cast<const uint32_t *>(pkt + 96 + r * 8);
+        const auto *pu = reinterpret_cast<const uint32_t *>(pix + 64 + r * 8);
+        const auto *pv = reinterpret_cast<const uint32_t *>(pix + 96 + r * 8);
         du[0] = pu[0]; du[1] = pu[1];
         dv[0] = pv[0]; dv[1] = pv[1];
     }
@@ -93,24 +82,27 @@ template<class Access>
 void publish_bottom_mb(const Access &sync, unsigned slot_idx, unsigned tag,
                        DeblockScratch &ds, unsigned mb_x,
                        unsigned sy, unsigned su, unsigned sv) {
-    uint8_t *pkt = ds.sync_pkt;
+    // Use sync_pkt[1] (disjoint from wait_and_load_top_mb's sync_pkt[0]).
+    // Drain any prior async tag write before reusing sync_pkt[1] for this MB.
+    noc_async_write_barrier();
+    uint8_t *pkt = ds.sync_pkt[1];
+    uint8_t *pix = pkt + dma_alignment;
     for (unsigned r = 0; r < 4; ++r) {
         const auto *py = reinterpret_cast<const uint32_t *>(ds.band_y + (16 + r) * sy + mb_x * 16);
-        auto *dy = reinterpret_cast<uint32_t *>(pkt + r * 16);
+        auto *dy = reinterpret_cast<uint32_t *>(pix + r * 16);
         dy[0] = py[0]; dy[1] = py[1]; dy[2] = py[2]; dy[3] = py[3];
         const auto *pu = reinterpret_cast<const uint32_t *>(ds.band_u + (8 + r) * su + mb_x * 8);
         const auto *pv = reinterpret_cast<const uint32_t *>(ds.band_v + (8 + r) * sv + mb_x * 8);
-        auto *du = reinterpret_cast<uint32_t *>(pkt + 64 + r * 8);
-        auto *dv = reinterpret_cast<uint32_t *>(pkt + 96 + r * 8);
+        auto *du = reinterpret_cast<uint32_t *>(pix + 64 + r * 8);
+        auto *dv = reinterpret_cast<uint32_t *>(pix + 96 + r * 8);
         du[0] = pu[0]; du[1] = pu[1];
         dv[0] = pv[0]; dv[1] = pv[1];
     }
     const unsigned base_off = slot_idx * db_slot_bytes;
-    write_bytes(sync, base_off, pkt, 2 * dma_alignment);
+    write_bytes(sync, base_off + dma_alignment, pix, 2 * dma_alignment);
     noc_async_write_barrier();
-    *reinterpret_cast<volatile uint32_t *>(pkt + 2 * dma_alignment) = tag;
-    write_bytes(sync, base_off + 2 * dma_alignment, pkt + 2 * dma_alignment, dma_alignment);
-    noc_async_write_barrier();
+    *reinterpret_cast<volatile uint32_t *>(pkt) = tag;
+    write_bytes(sync, base_off, pkt, dma_alignment);
 }
 
 inline void filter_mb_in_band(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,

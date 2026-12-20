@@ -212,7 +212,15 @@ static inline void load_sfpu_code_and_quant(uint32_t base_q_idx) {
 
 static inline uint32_t sse_u8(const uint8_t *a, const uint8_t *b, unsigned n) {
     uint32_t s = 0u;
-    for (unsigned i = 0u; i < n; ++i) {
+    unsigned i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        int32_t d0 = static_cast<int32_t>(a[i + 0u]) - static_cast<int32_t>(b[i + 0u]);
+        int32_t d1 = static_cast<int32_t>(a[i + 1u]) - static_cast<int32_t>(b[i + 1u]);
+        int32_t d2 = static_cast<int32_t>(a[i + 2u]) - static_cast<int32_t>(b[i + 2u]);
+        int32_t d3 = static_cast<int32_t>(a[i + 3u]) - static_cast<int32_t>(b[i + 3u]);
+        s += static_cast<uint32_t>(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
+    }
+    for (; i < n; ++i) {
         int32_t d = static_cast<int32_t>(a[i]) - static_cast<int32_t>(b[i]);
         s += static_cast<uint32_t>(d * d);
     }
@@ -655,12 +663,16 @@ static __attribute__((noinline, optimize("Os"))) void eval_skip_large_v3(
 
     *out_cost = ~0ULL;
     for (int i = 0; i < nc; ++i) {
+        uint32_t mb = (c_mode[i] == VP9V3_MODE_ZERO || c_mode[i] == VP9V3_MODE_NEAREST) ? 2u : 3u;
+        uint64_t pen = static_cast<uint64_t>(lambda) * static_cast<uint64_t>(mb + 2u);
+        if (pen >= *out_cost) continue;
         vp9v3_mc_luma_win(ws->u.enc.py, N, N, ws->rw.y, lx0, ly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
+        uint32_t sse_y = sse_u8(sy, ws->u.enc.py, N * N);
+        if (static_cast<uint64_t>(sse_y) + pen >= *out_cost) continue;
         vp9v3_mc_chroma_win(ws->u.enc.pu, cN, cN, ws->rw.u, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
         vp9v3_mc_chroma_win(ws->u.enc.pv, cN, cN, ws->rw.v, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
-        uint32_t sse = sse_u8(sy, ws->u.enc.py, N * N) + sse_u8(su, ws->u.enc.pu, cN * cN) + sse_u8(sv, ws->u.enc.pv, cN * cN);
-        uint32_t mb = (c_mode[i] == VP9V3_MODE_ZERO || c_mode[i] == VP9V3_MODE_NEAREST) ? 2u : 3u;
-        uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(mb + 2u);
+        uint32_t sse = sse_y + sse_u8(su, ws->u.enc.pu, cN * cN) + sse_u8(sv, ws->u.enc.pv, cN * cN);
+        uint64_t cost = static_cast<uint64_t>(sse) + pen;
         if (cost < *out_cost) {
             *out_cost = cost; *out_mv = c_mv[i]; *out_mode = c_mode[i];
             memcpy(out_ry, ws->u.enc.py, N * N);
@@ -713,13 +725,17 @@ static __attribute__((noinline, optimize("Os"))) void eval_b16_v3(
                 c_mode[nc] = VP9V3_MODE_NEW; c_mv[nc] = me; i0 = nc; i1 = nc + 1; nc++;
             }
             for (int i = i0; i < i1; ++i) {
-                vp9v3_mc_luma_win(ws->u.enc.py, 16u, 16u, ws->rw.y, lx0, ly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
-                vp9v3_mc_chroma_win(ws->u.enc.pu, 8u, 8u, ws->rw.u, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
-                vp9v3_mc_chroma_win(ws->u.enc.pv, 8u, 8u, ws->rw.v, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
-                uint32_t sse = sse_u8(sy, ws->u.enc.py, 256u) + sse_u8(su, ws->u.enc.pu, 64u) + sse_u8(sv, ws->u.enc.pv, 64u);
                 uint32_t mb = (c_mode[i] == VP9V3_MODE_ZERO || c_mode[i] == VP9V3_MODE_NEAREST) ? 2u :
                               (c_mode[i] == VP9V3_MODE_NEAR) ? 3u : (3u + vp9v3_est_mv_diff_bits(c_mv[i], base[0], allow_hp));
-                uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(mb + 2u);
+                uint64_t pen = static_cast<uint64_t>(lambda) * static_cast<uint64_t>(mb + 2u);
+                if (pen >= best->cost) continue;
+                vp9v3_mc_luma_win(ws->u.enc.py, 16u, 16u, ws->rw.y, lx0, ly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
+                uint32_t sse_y = sse_u8(sy, ws->u.enc.py, 256u);
+                if (static_cast<uint64_t>(sse_y) + pen >= best->cost) continue;
+                vp9v3_mc_chroma_win(ws->u.enc.pu, 8u, 8u, ws->rw.u, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
+                vp9v3_mc_chroma_win(ws->u.enc.pv, 8u, 8u, ws->rw.v, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
+                uint32_t sse = sse_y + sse_u8(su, ws->u.enc.pu, 64u) + sse_u8(sv, ws->u.enc.pv, 64u);
+                uint64_t cost = static_cast<uint64_t>(sse) + pen;
                 if (cost < best->cost) {
                     best->cost = cost; win_mbits = mb; win_mode = c_mode[i]; win_mv = c_mv[i];
                     best->ref = VP9V3_REF_LAST; best->mode = win_mode; best->skip = 1u; best->tx_size = VP9V3_TX8; best->mv = win_mv;
@@ -898,12 +914,16 @@ static __attribute__((noinline, optimize("Os"))) void eval_b8_v3(
         uint32_t win_mbits = 2u; uint8_t win_mode = VP9V3_MODE_ZERO; Vp9V3Mv win_mv = {0, 0};
         uint8_t py[64], pu[16], pv[16];
         for (int i = 0; i < nc; ++i) {
+            uint32_t mb = (c_mode[i] == VP9V3_MODE_ZERO || c_mode[i] == VP9V3_MODE_NEAREST) ? 2u : 3u;
+            uint64_t pen = static_cast<uint64_t>(lambda) * static_cast<uint64_t>(mb + 2u);
+            if (pen >= best->cost) continue;
             vp9v3_mc_luma_win(py, 8u, 8u, ws->rw.y, lx0, ly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
+            uint32_t sse_y = sse_u8(sy, py, 64u);
+            if (static_cast<uint64_t>(sse_y) + pen >= best->cost) continue;
             vp9v3_mc_chroma_win(pu, 4u, 4u, ws->rw.u, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
             vp9v3_mc_chroma_win(pv, 4u, 4u, ws->rw.v, clx0, cly0, c_mv[i].row, c_mv[i].col, ws->u.enc.im_scratch);
-            uint32_t sse = sse_u8(sy, py, 64u) + sse_u8(su, pu, 16u) + sse_u8(sv, pv, 16u);
-            uint32_t mb = (c_mode[i] == VP9V3_MODE_ZERO || c_mode[i] == VP9V3_MODE_NEAREST) ? 2u : 3u;
-            uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(mb + 2u);
+            uint32_t sse = sse_y + sse_u8(su, pu, 16u) + sse_u8(sv, pv, 16u);
+            uint64_t cost = static_cast<uint64_t>(sse) + pen;
             if (cost < best->cost) {
                 best->cost = cost; win_mbits = mb; win_mode = c_mode[i]; win_mv = c_mv[i];
                 best->ref = VP9V3_REF_LAST; best->mode = win_mode; best->skip = 1u; best->tx_size = VP9V3_TX4; best->mv = win_mv;
@@ -1620,47 +1640,51 @@ static void run_worker_reader() {
                 continue;
             }
 
-            /* 2. Read neighbor Page 0s (borders + MI) */
+            /* 2. Batch neighbor Page 0s + prev_mi behind ONE barrier (ws->u.dma_strip is 6144 B, unused before read_sb_source). */
             const Vp9V3SbMiMeta *abv_mi_p = nullptr;
             const Vp9V3SbMiMeta *lft_mi_p = nullptr;
             const Vp9V3SbMiMeta *al_mi_p = nullptr;
             const Vp9V3SbMiMeta *prev_mi_p = nullptr;
             ws->al_y = ws->al_u = ws->al_v = 128u;
-            if (sby > 0u) {
-                noc_async_read_page((sb_idx - sb_cols) * SB_SLOT_PAGES, rec_acc, l1_addr(ws->dma_page));
+            uint8_t *nb_pages = reinterpret_cast<uint8_t *>(ws->u.dma_strip);
+            const bool want_abv = (sby > 0u);
+            const bool want_lft = (sbx > t_sbx0);
+            const bool want_al  = (sby > 0u && sbx > t_sbx0);
+            if (want_abv)
+                noc_async_read_page((sb_idx - sb_cols) * SB_SLOT_PAGES, rec_acc, l1_addr(nb_pages + 0u * PAGE_BYTES));
+            if (want_lft)
+                noc_async_read_page((sb_idx - 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(nb_pages + 1u * PAGE_BYTES));
+            if (want_al)
+                noc_async_read_page((sb_idx - sb_cols - 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(nb_pages + 2u * PAGE_BYTES));
+            if (use_prev_mvs)
+                read_dram_bytes(prev_mi_acc, sb_idx * MI_SLOT_BYTES, &ws->prev_mi, sizeof(Vp9V3SbMiMeta));
+            if (want_abv || want_lft || want_al || use_prev_mvs) {
                 noc_async_read_barrier();
                 invalidate_l1_cache();
-                const auto *nr = reinterpret_cast<const Vp9V3SbRecord *>(ws->dma_page);
+            }
+            if (want_abv) {
+                const auto *nr = reinterpret_cast<const Vp9V3SbRecord *>(nb_pages + 0u * PAGE_BYTES);
                 memcpy(ws->abv_y, nr->bottom_y, 64u);
                 memcpy(ws->abv_u, nr->bottom_u, 32u);
                 memcpy(ws->abv_v, nr->bottom_v, 32u);
                 ws->abv_mi = nr->mi;
                 abv_mi_p = &ws->abv_mi;
             }
-            if (sbx > t_sbx0) {
-                noc_async_read_page((sb_idx - 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(ws->dma_page));
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                const auto *nr = reinterpret_cast<const Vp9V3SbRecord *>(ws->dma_page);
+            if (want_lft) {
+                const auto *nr = reinterpret_cast<const Vp9V3SbRecord *>(nb_pages + 1u * PAGE_BYTES);
                 memcpy(ws->lft_y, nr->right_y, 64u);
                 memcpy(ws->lft_u, nr->right_u, 32u);
                 memcpy(ws->lft_v, nr->right_v, 32u);
                 ws->lft_mi = nr->mi;
                 lft_mi_p = &ws->lft_mi;
             }
-            if (sby > 0u && sbx > t_sbx0) {
-                noc_async_read_page((sb_idx - sb_cols - 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(ws->dma_page));
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                const auto *nr = reinterpret_cast<const Vp9V3SbRecord *>(ws->dma_page);
+            if (want_al) {
+                const auto *nr = reinterpret_cast<const Vp9V3SbRecord *>(nb_pages + 2u * PAGE_BYTES);
                 ws->al_y = nr->bottom_y[63]; ws->al_u = nr->bottom_u[31]; ws->al_v = nr->bottom_v[31];
                 ws->al_mi = nr->mi;
                 al_mi_p = &ws->al_mi;
             }
             if (use_prev_mvs) {
-                read_dram_bytes(prev_mi_acc, sb_idx * MI_SLOT_BYTES, &ws->prev_mi, sizeof(Vp9V3SbMiMeta));
-                noc_async_read_barrier();
-                invalidate_l1_cache();
                 prev_mi_p = &ws->prev_mi;
             }
 

@@ -287,36 +287,57 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_luma_win(
     }
     const int16_t *tx = vp9enc_v5_subpel_taps[fx];
     const int16_t *ty = vp9enc_v5_subpel_taps[fy];
-    int r0 = fy ? -3 : 0, r1 = fy ? (int)H + 4 : (int)H;
-    if (fx == 0) {
-        for (int r = r0; r < r1; ++r) {
-            memcpy(im + (r - r0) * (int)W, ref_y + (by + r) * 104 + bx, W);
-        }
-    } else {
+    if (fy == 0) {
         int t0 = tx[0], t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6], t7 = tx[7];
-        for (int r = r0; r < r1; ++r) {
-            const uint8_t *sr = ref_y + (by + r) * 104 + bx - 3;
-            uint8_t *ir = im + (r - r0) * (int)W;
+        for (unsigned r = 0u; r < H; ++r) {
+            const uint8_t *sr = ref_y + (by + (int)r) * 104 + bx - 3;
+            uint8_t *dr = dst + r * W;
             for (unsigned c = 0u; c < W; ++c) {
                 int s = sr[c] * t0 + sr[c + 1u] * t1 + sr[c + 2u] * t2 + sr[c + 3u] * t3
                       + sr[c + 4u] * t4 + sr[c + 5u] * t5 + sr[c + 6u] * t6 + sr[c + 7u] * t7;
                 int v = (s + 64) >> 7;
-                ir[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+                dr[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
             }
         }
+        return;
     }
-    if (fy == 0) {
-        memcpy(dst, im, W * H);
-    } else {
+    if (fx == 0) {
         int t0 = ty[0], t1 = ty[1], t2 = ty[2], t3 = ty[3], t4 = ty[4], t5 = ty[5], t6 = ty[6], t7 = ty[7];
+        for (unsigned r = 0u; r < H; ++r) {
+            const uint8_t *i0 = ref_y + (by + (int)r - 3) * 104 + bx;
+            const uint8_t *i1 = i0 + 104, *i2 = i1 + 104, *i3 = i2 + 104;
+            const uint8_t *i4 = i3 + 104, *i5 = i4 + 104, *i6 = i5 + 104, *i7 = i6 + 104;
+            uint8_t *dr = dst + r * W;
+            for (unsigned c = 0u; c < W; ++c) {
+                int s = i0[c] * t0 + i1[c] * t1 + i2[c] * t2 + i3[c] * t3
+                      + i4[c] * t4 + i5[c] * t5 + i6[c] * t6 + i7[c] * t7;
+                int v = (s + 64) >> 7;
+                dr[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+        return;
+    }
+    int t0 = tx[0], t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6], t7 = tx[7];
+    for (int r = -3; r < (int)H + 4; ++r) {
+        const uint8_t *sr = ref_y + (by + r) * 104 + bx - 3;
+        uint8_t *ir = im + (r + 3) * (int)W;
+        for (unsigned c = 0u; c < W; ++c) {
+            int s = sr[c] * t0 + sr[c + 1u] * t1 + sr[c + 2u] * t2 + sr[c + 3u] * t3
+                  + sr[c + 4u] * t4 + sr[c + 5u] * t5 + sr[c + 6u] * t6 + sr[c + 7u] * t7;
+            int v = (s + 64) >> 7;
+            ir[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+    }
+    {
+        int u0 = ty[0], u1 = ty[1], u2 = ty[2], u3 = ty[3], u4 = ty[4], u5 = ty[5], u6 = ty[6], u7 = ty[7];
         for (unsigned r = 0u; r < H; ++r) {
             const uint8_t *i0 = im + r * W;
             const uint8_t *i1 = i0 + W, *i2 = i1 + W, *i3 = i2 + W;
             const uint8_t *i4 = i3 + W, *i5 = i4 + W, *i6 = i5 + W, *i7 = i6 + W;
             uint8_t *dr = dst + r * W;
             for (unsigned c = 0u; c < W; ++c) {
-                int s = i0[c] * t0 + i1[c] * t1 + i2[c] * t2 + i3[c] * t3
-                      + i4[c] * t4 + i5[c] * t5 + i6[c] * t6 + i7[c] * t7;
+                int s = i0[c] * u0 + i1[c] * u1 + i2[c] * u2 + i3[c] * u3
+                      + i4[c] * u4 + i5[c] * u5 + i6[c] * u6 + i7[c] * u7;
                 int v = (s + 64) >> 7;
                 dr[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
             }
@@ -339,32 +360,26 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_chroma_win(
     }
     const int16_t *tx = vp9enc_v5_subpel_taps[fx];
     const int16_t *ty = vp9enc_v5_subpel_taps[fy];
-    int r0 = fy ? -3 : 0, r1 = fy ? (int)H + 4 : (int)H;
-    if (fx == 0) {
-        for (int r = r0; r < r1; ++r) {
-            memcpy(im + (r - r0) * (int)W, ref_c + (by + r) * 56 + bx, W);
-        }
-    } else {
+    if (fy == 0) {
         int t0 = tx[0], t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6], t7 = tx[7];
-        for (int r = r0; r < r1; ++r) {
-            const uint8_t *sr = ref_c + (by + r) * 56 + bx - 3;
-            uint8_t *ir = im + (r - r0) * (int)W;
+        for (unsigned r = 0u; r < H; ++r) {
+            const uint8_t *sr = ref_c + (by + (int)r) * 56 + bx - 3;
+            uint8_t *dr = dst + r * W;
             for (unsigned c = 0u; c < W; ++c) {
                 int s = sr[c] * t0 + sr[c + 1u] * t1 + sr[c + 2u] * t2 + sr[c + 3u] * t3
                       + sr[c + 4u] * t4 + sr[c + 5u] * t5 + sr[c + 6u] * t6 + sr[c + 7u] * t7;
                 int v = (s + 64) >> 7;
-                ir[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+                dr[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
             }
         }
+        return;
     }
-    if (fy == 0) {
-        memcpy(dst, im, W * H);
-    } else {
+    if (fx == 0) {
         int t0 = ty[0], t1 = ty[1], t2 = ty[2], t3 = ty[3], t4 = ty[4], t5 = ty[5], t6 = ty[6], t7 = ty[7];
         for (unsigned r = 0u; r < H; ++r) {
-            const uint8_t *i0 = im + r * W;
-            const uint8_t *i1 = i0 + W, *i2 = i1 + W, *i3 = i2 + W;
-            const uint8_t *i4 = i3 + W, *i5 = i4 + W, *i6 = i5 + W, *i7 = i6 + W;
+            const uint8_t *i0 = ref_c + (by + (int)r - 3) * 56 + bx;
+            const uint8_t *i1 = i0 + 56, *i2 = i1 + 56, *i3 = i2 + 56;
+            const uint8_t *i4 = i3 + 56, *i5 = i4 + 56, *i6 = i5 + 56, *i7 = i6 + 56;
             uint8_t *dr = dst + r * W;
             for (unsigned c = 0u; c < W; ++c) {
                 int s = i0[c] * t0 + i1[c] * t1 + i2[c] * t2 + i3[c] * t3
@@ -373,50 +388,145 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_chroma_win(
                 dr[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
             }
         }
+        return;
     }
+    int t0 = tx[0], t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6], t7 = tx[7];
+    for (int r = -3; r < (int)H + 4; ++r) {
+        const uint8_t *sr = ref_c + (by + r) * 56 + bx - 3;
+        uint8_t *ir = im + (r + 3) * (int)W;
+        for (unsigned c = 0u; c < W; ++c) {
+            int s = sr[c] * t0 + sr[c + 1u] * t1 + sr[c + 2u] * t2 + sr[c + 3u] * t3
+                  + sr[c + 4u] * t4 + sr[c + 5u] * t5 + sr[c + 6u] * t6 + sr[c + 7u] * t7;
+            int v = (s + 64) >> 7;
+            ir[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+    }
+    {
+        int u0 = ty[0], u1 = ty[1], u2 = ty[2], u3 = ty[3], u4 = ty[4], u5 = ty[5], u6 = ty[6], u7 = ty[7];
+        for (unsigned r = 0u; r < H; ++r) {
+            const uint8_t *i0 = im + r * W;
+            const uint8_t *i1 = i0 + W, *i2 = i1 + W, *i3 = i2 + W;
+            const uint8_t *i4 = i3 + W, *i5 = i4 + W, *i6 = i5 + W, *i7 = i6 + W;
+            uint8_t *dr = dst + r * W;
+            for (unsigned c = 0u; c < W; ++c) {
+                int s = i0[c] * u0 + i1[c] * u1 + i2[c] * u2 + i3[c] * u3
+                      + i4[c] * u4 + i5[c] * u5 + i6[c] * u6 + i7[c] * u7;
+                int v = (s + 64) >> 7;
+                dr[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+    }
+}
+
+static inline uint32_t vp9v3_iabs(int d) {
+    int m = d >> 31;
+    return (uint32_t)((d ^ m) - m);
 }
 
 static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_int_win(
     const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
-    unsigned lx0, unsigned ly0, unsigned lw, unsigned lh, int dy, int dx)
+    unsigned lx0, unsigned ly0, unsigned lw, unsigned lh, int dy, int dx, uint32_t limit = ~0u)
 {
     uint32_t sad = 0u;
     int by = (int)ly0 + 19 + dy, bx = (int)lx0 + 19 + dx;
     for (unsigned r = 0u; r < lh; ++r) {
         const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
         const uint8_t *p = ref_y + (by + (int)r) * 104 + bx;
-        for (unsigned c = 0u; c < lw; ++c) {
-            int d = (int)s[c] - (int)p[c];
-            sad += (uint32_t)(d < 0 ? -d : d);
+        for (unsigned c = 0u; c < lw; c += 4u) {
+            sad += vp9v3_iabs((int)s[c + 0u] - (int)p[c + 0u])
+                 + vp9v3_iabs((int)s[c + 1u] - (int)p[c + 1u])
+                 + vp9v3_iabs((int)s[c + 2u] - (int)p[c + 2u])
+                 + vp9v3_iabs((int)s[c + 3u] - (int)p[c + 3u]);
         }
+        if (sad >= limit) return sad;
     }
     return sad;
 }
 
 static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
     const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
-    unsigned lx0, unsigned ly0, unsigned lw, unsigned lh, int mv_r, int mv_c)
+    unsigned lx0, unsigned ly0, unsigned lw, unsigned lh, int mv_r, int mv_c, uint32_t limit = ~0u)
 {
     int dy = mv_r >> 3, fy = mv_r & 7;
     int dx = mv_c >> 3, fx = mv_c & 7;
-    if (!fx && !fy) return vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, dy, dx);
-    int w00 = (8 - fx) * (8 - fy), w01 = fx * (8 - fy), w10 = (8 - fx) * fy, w11 = fx * fy;
+    if (!fx && !fy) return vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, dy, dx, limit);
     int by = (int)ly0 + 19 + dy, bx = (int)lx0 + 19 + dx;
     uint32_t sad = 0u;
+    if (fy == 0) {
+        if (fx == 4) {
+            for (unsigned r = 0u; r < lh; ++r) {
+                const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+                for (unsigned c = 0u; c < lw; c += 4u) {
+                    sad += vp9v3_iabs((int)s[c + 0u] - (((int)r0[c + 0u] + (int)r0[c + 1u] + 1) >> 1))
+                         + vp9v3_iabs((int)s[c + 1u] - (((int)r0[c + 1u] + (int)r0[c + 2u] + 1) >> 1))
+                         + vp9v3_iabs((int)s[c + 2u] - (((int)r0[c + 2u] + (int)r0[c + 3u] + 1) >> 1))
+                         + vp9v3_iabs((int)s[c + 3u] - (((int)r0[c + 3u] + (int)r0[c + 4u] + 1) >> 1));
+                }
+                if (sad >= limit) return sad;
+            }
+            return sad;
+        }
+        int w0 = 8 - fx, w1 = fx;
+        for (unsigned r = 0u; r < lh; ++r) {
+            const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+            const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+            for (unsigned c = 0u; c < lw; c += 4u) {
+                sad += vp9v3_iabs((int)s[c + 0u] - ((w0 * r0[c + 0u] + w1 * r0[c + 1u] + 4) >> 3))
+                     + vp9v3_iabs((int)s[c + 1u] - ((w0 * r0[c + 1u] + w1 * r0[c + 2u] + 4) >> 3))
+                     + vp9v3_iabs((int)s[c + 2u] - ((w0 * r0[c + 2u] + w1 * r0[c + 3u] + 4) >> 3))
+                     + vp9v3_iabs((int)s[c + 3u] - ((w0 * r0[c + 3u] + w1 * r0[c + 4u] + 4) >> 3));
+            }
+            if (sad >= limit) return sad;
+        }
+        return sad;
+    }
+    if (fx == 0) {
+        if (fy == 4) {
+            for (unsigned r = 0u; r < lh; ++r) {
+                const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+                const uint8_t *r1 = r0 + 104;
+                for (unsigned c = 0u; c < lw; c += 4u) {
+                    sad += vp9v3_iabs((int)s[c + 0u] - (((int)r0[c + 0u] + (int)r1[c + 0u] + 1) >> 1))
+                         + vp9v3_iabs((int)s[c + 1u] - (((int)r0[c + 1u] + (int)r1[c + 1u] + 1) >> 1))
+                         + vp9v3_iabs((int)s[c + 2u] - (((int)r0[c + 2u] + (int)r1[c + 2u] + 1) >> 1))
+                         + vp9v3_iabs((int)s[c + 3u] - (((int)r0[c + 3u] + (int)r1[c + 3u] + 1) >> 1));
+                }
+                if (sad >= limit) return sad;
+            }
+            return sad;
+        }
+        int w0 = 8 - fy, w1 = fy;
+        for (unsigned r = 0u; r < lh; ++r) {
+            const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+            const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+            const uint8_t *r1 = r0 + 104;
+            for (unsigned c = 0u; c < lw; c += 4u) {
+                sad += vp9v3_iabs((int)s[c + 0u] - ((w0 * r0[c + 0u] + w1 * r1[c + 0u] + 4) >> 3))
+                     + vp9v3_iabs((int)s[c + 1u] - ((w0 * r0[c + 1u] + w1 * r1[c + 1u] + 4) >> 3))
+                     + vp9v3_iabs((int)s[c + 2u] - ((w0 * r0[c + 2u] + w1 * r1[c + 2u] + 4) >> 3))
+                     + vp9v3_iabs((int)s[c + 3u] - ((w0 * r0[c + 3u] + w1 * r1[c + 3u] + 4) >> 3));
+            }
+            if (sad >= limit) return sad;
+        }
+        return sad;
+    }
+    int w00 = (8 - fx) * (8 - fy), w01 = fx * (8 - fy), w10 = (8 - fx) * fy, w11 = fx * fy;
     for (unsigned r = 0u; r < lh; ++r) {
         const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
         const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
         const uint8_t *r1 = r0 + 104;
         for (unsigned c = 0u; c < lw; ++c) {
             int p = (w00 * r0[c] + w01 * r0[c + 1u] + w10 * r1[c] + w11 * r1[c + 1u] + 32) >> 6;
-            int d = (int)s[c] - p;
-            sad += (uint32_t)(d < 0 ? -d : d);
+            sad += vp9v3_iabs((int)s[c] - p);
         }
+        if (sad >= limit) return sad;
     }
     return sad;
 }
 
-/* Fast hierarchical diamond + 4-dir subpel ME (hierarchical diamond and bilinear subpel). */
+/* Fast hierarchical diamond + 4-dir subpel ME (bounded early-exit + opposite-dir skip). */
 static __attribute__((noinline, optimize("Os"))) Vp9V3Mv vp9v3_search_mv_win(
     const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
     unsigned lx0, unsigned ly0, unsigned lw, unsigned lh,
@@ -429,26 +539,35 @@ static __attribute__((noinline, optimize("Os"))) Vp9V3Mv vp9v3_search_mv_win(
     Vp9V3Mv cand = { (int16_t)(by * 8), (int16_t)(bx * 8) };
     uint32_t best_c = vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, by, bx)
                     + mv_lam * vp9v3_est_mv_diff_bits(cand, pred, allow_hp);
-    Vp9V3Mv z = {0, 0};
-    uint32_t zc = vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, 0, 0)
-                + mv_lam * vp9v3_est_mv_diff_bits(z, pred, allow_hp);
-    if (zc < best_c) { best_c = zc; bx = 0; by = 0; }
+    if (bx != 0 || by != 0) {
+        Vp9V3Mv z = {0, 0};
+        uint32_t pen = mv_lam * vp9v3_est_mv_diff_bits(z, pred, allow_hp);
+        if (pen < best_c) {
+            uint32_t zc = pen + vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, 0, 0, best_c - pen);
+            if (zc < best_c) { best_c = zc; bx = 0; by = 0; }
+        }
+    }
 
     static const int8_t d4[4][2] = {{-1,0},{1,0},{0,-1},{0,1}};
+    static const int8_t opp4[4] = {1, 0, 3, 2};
     int s0 = (lw >= 16u) ? 4 : 2;
     for (int step = s0; step >= 1; step >>= 1) {
         int max_it = (step == 1) ? 3 : 2;
+        int skip_d = -1;
         for (int it = 0; it < max_it; ++it) {
-            int imp = 0, cx = bx, cy = by;
+            int win_d = -1, cx = bx, cy = by;
             for (int d = 0; d < 4; ++d) {
+                if (d == skip_d) continue;
                 int nx = cx + d4[d][0] * step, ny = cy + d4[d][1] * step;
                 if (nx < -16 || nx > 16 || ny < -16 || ny > 16) continue;
                 Vp9V3Mv m = { (int16_t)(ny * 8), (int16_t)(nx * 8) };
-                uint32_t c = vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, ny, nx)
-                           + mv_lam * vp9v3_est_mv_diff_bits(m, pred, allow_hp);
-                if (c < best_c) { best_c = c; bx = nx; by = ny; imp = 1; }
+                uint32_t pen = mv_lam * vp9v3_est_mv_diff_bits(m, pred, allow_hp);
+                if (pen >= best_c) continue;
+                uint32_t c = pen + vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, ny, nx, best_c - pen);
+                if (c < best_c) { best_c = c; bx = nx; by = ny; win_d = d; }
             }
-            if (!imp) break;
+            if (win_d < 0) break;
+            skip_d = opp4[win_d];
         }
     }
     int best_r = by * 8, best_c_q3 = bx * 8;
@@ -461,8 +580,9 @@ static __attribute__((noinline, optimize("Os"))) Vp9V3Mv vp9v3_search_mv_win(
                 int nr = cr + d4[d][1] * st, nc = cc + d4[d][0] * st;
                 if (nr < -128 || nr > 128 || nc < -128 || nc > 128) continue;
                 Vp9V3Mv m = { (int16_t)nr, (int16_t)nc };
-                uint32_t c = vp9v3_sad_bilin_win(src_y, ref_y, lx0, ly0, lw, lh, nr, nc)
-                           + mv_lam * vp9v3_est_mv_diff_bits(m, pred, allow_hp);
+                uint32_t pen = mv_lam * vp9v3_est_mv_diff_bits(m, pred, allow_hp);
+                if (pen >= best_c) continue;
+                uint32_t c = pen + vp9v3_sad_bilin_win(src_y, ref_y, lx0, ly0, lw, lh, nr, nc, best_c - pen);
                 if (c < best_c) { best_c = c; best_r = nr; best_c_q3 = nc; }
             }
         }

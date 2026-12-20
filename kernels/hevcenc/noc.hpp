@@ -73,6 +73,33 @@ void write_bytes(const Access &dst, unsigned offset, const void *src, unsigned b
     noc_async_write(local(src), dst.get_noc_addr(offset / page_size, offset % page_size), bytes);
 }
 
+template<class Access>
+inline void read_range(const Access &src, unsigned offset, void *dst, unsigned bytes) {
+    auto *p = reinterpret_cast<uint8_t *>(dst);
+    while (bytes > 0) {
+        const unsigned off = offset & (page_size - 1u);
+        const unsigned chunk = (page_size - off) < bytes ? (page_size - off) : bytes;
+        noc_async_read(src.get_noc_addr(offset >> 10, off), local(p), chunk);
+        offset += chunk;
+        p += chunk;
+        bytes -= chunk;
+    }
+}
+
+template<class Access>
+inline void write_range(const Access &dst, unsigned offset, const void *src, unsigned bytes) {
+    const auto *p = reinterpret_cast<const uint8_t *>(src);
+    asm volatile("fence" ::: "memory");
+    while (bytes > 0) {
+        const unsigned off = offset & (page_size - 1u);
+        const unsigned chunk = (page_size - off) < bytes ? (page_size - off) : bytes;
+        noc_async_write(local(p), dst.get_noc_addr(offset >> 10, off), chunk);
+        offset += chunk;
+        p += chunk;
+        bytes -= chunk;
+    }
+}
+
 // Coherent 64-bit wrap-safe wall-clock read scaled to units of 256 ticks.
 inline uint32_t wall_units() {
     const auto *high = reinterpret_cast<const volatile uint32_t *>(RISCV_DEBUG_REG_WALL_CLOCK_H);

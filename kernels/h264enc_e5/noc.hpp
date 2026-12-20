@@ -69,6 +69,33 @@ inline void write_bytes(const Access &a, unsigned offset, const void *src, unsig
 }
 
 template<class Access>
+inline void read_range(const Access &a, unsigned offset, void *dst, unsigned count) {
+    auto *p = reinterpret_cast<uint8_t *>(dst);
+    while (count > 0) {
+        const unsigned off = offset & (page_size - 1u);
+        const unsigned chunk = (page_size - off) < count ? (page_size - off) : count;
+        noc_async_read(a.get_noc_addr(offset >> 10, off), local(p), chunk);
+        offset += chunk;
+        p += chunk;
+        count -= chunk;
+    }
+}
+
+template<class Access>
+inline void write_range(const Access &a, unsigned offset, const void *src, unsigned count) {
+    const auto *p = reinterpret_cast<const uint8_t *>(src);
+    asm volatile("fence" ::: "memory");
+    while (count > 0) {
+        const unsigned off = offset & (page_size - 1u);
+        const unsigned chunk = (page_size - off) < count ? (page_size - off) : count;
+        noc_async_write(local(p), a.get_noc_addr(offset >> 10, off), chunk);
+        offset += chunk;
+        p += chunk;
+        count -= chunk;
+    }
+}
+
+template<class Access>
 inline bool wait_record(const Access &a, unsigned index, unsigned tag, void *scratch,
                         uint32_t start_wall, uint32_t budget_units) {
     const auto *ready = reinterpret_cast<const volatile tt_l1_ptr uint32_t *>(scratch);

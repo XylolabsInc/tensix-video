@@ -25,7 +25,7 @@ SLOT = 2048
 DMA_ALIGNMENT = 64
 STACK = 12288
 WORKER_SCRATCH = 229376
-DEBLOCK_SCRATCH = 69632
+DEBLOCK_SCRATCH = 102400
 MAX_SLICES = 15
 RUNTIME_SLOTS = 28
 INCLUDE_RE = re.compile(r'^\s*#include\s+"([^"]+)"\s*$')
@@ -208,6 +208,18 @@ class H264Encoder:
         self._db_coords = all_coords[:min(len(all_coords), self._rows)]
         self.active_pass1_cores = len(self._worker_coords) + self._num_slices
         self.active_pass2_cores = len(self._db_coords)
+        self._db_l1_sync = (
+            len(self._db_coords) >= self._rows
+            and hasattr(self._device, "worker_core_from_logical_core")
+        )
+        self._db_next_noc: list[tuple[int, int]] = []
+        for rank in range(len(self._db_coords)):
+            if self._db_l1_sync and rank + 1 < self._rows:
+                nx, ny = self._db_coords[rank + 1]
+                nc = self._device.worker_core_from_logical_core(ttnn.CoreCoord(nx, ny))
+                self._db_next_noc.append((int(nc.x), int(nc.y)))
+            else:
+                self._db_next_noc.append((0xFFFFFFFF, 0xFFFFFFFF))
 
         if os.environ.get("TT_METAL_SIMULATOR"):
             self._wait_unit = max(1 << 26, self._cols * self._rows * 1048576) // 256
@@ -268,7 +280,7 @@ class H264Encoder:
                 self._cb(self._worker_grid, 3, ttnn.bfloat16, 2048, 2048),
                 self._cb(self._worker_grid, 4, ttnn.int32, 64, 64),
                 self._cb(self._worker_grid, 6, ttnn.int32, TILE, self._code_pages * TILE),
-                self._cb(self._worker_grid, 8, ttnn.int32, SLOT + DMA_ALIGNMENT, 2 * (SLOT + DMA_ALIGNMENT)),
+                self._cb(self._worker_grid, 8, ttnn.int32, SLOT + DMA_ALIGNMENT, 8 * (SLOT + DMA_ALIGNMENT)),
                 self._cb(self._worker_grid, 9, ttnn.int32, STACK, STACK),
                 self._cb(self._worker_grid, 10, ttnn.int32, STACK, STACK),
                 self._cb(self._worker_grid, 11, ttnn.int32, WORKER_SCRATCH + DMA_ALIGNMENT,
@@ -422,8 +434,10 @@ class H264Encoder:
         ]
         db_count = len(self._db_coords)
         db_args = tt.RuntimeArgs()
+        use_l1 = 1 if self._db_l1_sync else 0
         for rank, (x, y) in enumerate(self._db_coords):
-            db_args[x][y] = self._pad_rt([*common, rank, db_count, 0, self._wait_unit, 0, 1])
+            nx, ny = self._db_next_noc[rank]
+            db_args[x][y] = self._pad_rt([*common, rank, db_count, use_l1, self._wait_unit, nx, ny])
         r_desc = self._kernel(self._deblock_reader_src, self._deblock_grid, self._db_ct, db_args, tt.ReaderConfigDescriptor())
         return buffers, tt.ProgramDescriptor(kernels=[r_desc], semaphores=[], cbs=self._deblock_cbs)
 

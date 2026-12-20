@@ -65,6 +65,9 @@ struct TileMath {
         const int qoff = (is_inter ? 145 : 171) << (qbits - 9);
         const int qs = fwd_scale[q_rem];
         const int ds = 16 * inv_scale[q_rem];
+        const uint32_t ac_min = ((1u << qbits) - uint32_t(qoff) + uint32_t(qs) - 1u) / uint32_t(qs);
+        const int ac_bias = int(ac_min) - 1;
+        const uint32_t ac_span = uint32_t(ac_bias) << 1;
         int32_t deq[8][16];
         unsigned any_nz = 0, any_ac = 0;
         for (unsigned k = 0; k < 8; ++k) {
@@ -73,15 +76,17 @@ struct TileMath {
             int32_t *__restrict__ dk = deq[k];
             unsigned cnz = 0;
             for (unsigned i = 0; i < 16; ++i) {
-                const int l = hevc_quant_32(int(out[voff16[i] + lb]), qs, qoff, qbits);
-                lk[i] = int16_t(l);
-                if (l != 0) {
-                    ++cnz;
-                    if (i != 0) any_ac = 1;
-                    dk[i] = hevc_dequant_4x4(l, ds, q_div);
-                } else {
+                const int cv = int(out[voff16[i] + lb]);
+                if (uint32_t(cv + ac_bias) <= ac_span) {
+                    lk[i] = 0;
                     dk[i] = 0;
+                    continue;
                 }
+                const int l = hevc_quant_32(cv, qs, qoff, qbits);
+                lk[i] = int16_t(l);
+                ++cnz;
+                if (i != 0) any_ac = 1;
+                dk[i] = hevc_dequant_4x4(l, ds, q_div);
             }
             nz[k] = cnz;
             any_nz |= cnz;
@@ -119,7 +124,12 @@ struct TileMath {
     // 32-wide SFPU batch for 4x 8x8 luma blocks using in-DST hardware transpose_dest (2 handshakes, 0 RV32 transposes).
     __attribute__((noinline))
     void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
-                               unsigned nz[4], int qp, bool is_inter = false) const {
+                               unsigned nz[4], int qp, bool is_inter = false,
+                               unsigned active_mask = 0xfu) const {
+        if (!active_mask) {
+            nz[0] = nz[1] = nz[2] = nz[3] = 0;
+            return;
+        }
         static constexpr uint16_t coff8[8] = {0, 1, 64, 65, 128, 129, 192, 193};
         // Four 8-row lane groups invariant under 16x16 face transpose (G0->G0, G1<->G2, G3->G3).
         static constexpr uint16_t g0_lb[8] = {0, 16, 4, 20, 8, 24, 12, 28};
@@ -128,6 +138,7 @@ struct TileMath {
 
         int32_t *__restrict__ t0 = reserve_input();
         for (unsigned q = 0; q < 4; ++q) {
+            if (!(active_mask & (1u << q))) continue;
             const unsigned qb = gb_in[q];
             const int16_t *__restrict__ rq = res[q];
             for (unsigned r = 0; r < 8; ++r) {
@@ -145,6 +156,10 @@ struct TileMath {
         int coeff_q[64];
         unsigned any_nz = 0, any_ac = 0;
         for (unsigned q = 0; q < 4; ++q) {
+            if (!(active_mask & (1u << q))) {
+                nz[q] = 0;
+                continue;
+            }
             const unsigned qb = gb_out[q];
             int16_t *__restrict__ lq = lv[q];
             int32_t *__restrict__ dq = deq[q];
@@ -178,6 +193,7 @@ struct TileMath {
 
         int32_t *__restrict__ t2 = reserve_input();
         for (unsigned q = 0; q < 4; ++q) {
+            if (!nz[q]) continue;
             const unsigned qb = gb_in[q];
             const int32_t *__restrict__ dq = deq[q];
             for (unsigned r = 0; r < 8; ++r) {

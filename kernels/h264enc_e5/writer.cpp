@@ -142,6 +142,27 @@ extern "C" void h264enc_thread() {
                     h.seed_x = int16_t(prev_qx);
                     h.seed_y = int16_t(prev_qy);
                     h.sad = sad;
+                    if (sad > 768u && !poll_cb()) {
+                        search_part_mv_lookahead(src16, rv, 0, 0, 16, 8, qx, qy, prev_qx, prev_qy, me_qp, h.ph0x, h.ph0y);
+                        if (!poll_cb()) {
+                            search_part_mv_lookahead(src16, rv, 0, 8, 16, 8, qx, qy, prev_qx, prev_qy, me_qp, h.ph1x, h.ph1y);
+                            if (!poll_cb()) {
+                                search_part_mv_lookahead(src16, rv, 0, 0, 8, 16, qx, qy, prev_qx, prev_qy, me_qp, h.pv0x, h.pv0y);
+                                if (!poll_cb()) {
+                                    search_part_mv_lookahead(src16, rv, 8, 0, 8, 16, qx, qy, prev_qx, prev_qy, me_qp, h.pv1x, h.pv1y);
+                                    h.has_part = 1u;
+                                } else {
+                                    h.has_part = 0u;
+                                }
+                            } else {
+                                h.has_part = 0u;
+                            }
+                        } else {
+                            h.has_part = 0u;
+                        }
+                    } else {
+                        h.has_part = 0u;
+                    }
                     asm volatile("fence" ::: "memory");
                     h.token = row_token;
                     asm volatile("fence" ::: "memory");

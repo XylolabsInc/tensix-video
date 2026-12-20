@@ -144,6 +144,31 @@ extern "C" void hevcenc_thread() {
                     h.seed_x = int16_t(prev_qx);
                     h.seed_y = int16_t(prev_qy);
                     h.sad = sad;
+                    if (sad > 640u && !poll_cb()) {
+                        const Mv h0 = search_pu_lookahead(src16, rv, 0, 0, 16, 8, qx, qy, prev_qx, prev_qy, me_qp);
+                        if (!poll_cb()) {
+                            const Mv h1 = search_pu_lookahead(src16, rv, 0, 8, 16, 8, qx, qy, prev_qx, prev_qy, me_qp);
+                            if (!poll_cb()) {
+                                const Mv v0 = search_pu_lookahead(src16, rv, 0, 0, 8, 16, qx, qy, prev_qx, prev_qy, me_qp);
+                                if (!poll_cb()) {
+                                    const Mv v1 = search_pu_lookahead(src16, rv, 8, 0, 8, 16, qx, qy, prev_qx, prev_qy, me_qp);
+                                    h.ph0x = h0.x; h.ph0y = h0.y;
+                                    h.ph1x = h1.x; h.ph1y = h1.y;
+                                    h.pv0x = v0.x; h.pv0y = v0.y;
+                                    h.pv1x = v1.x; h.pv1y = v1.y;
+                                    h.has_part = 1u;
+                                } else {
+                                    h.has_part = 0u;
+                                }
+                            } else {
+                                h.has_part = 0u;
+                            }
+                        } else {
+                            h.has_part = 0u;
+                        }
+                    } else {
+                        h.has_part = 0u;
+                    }
                     asm volatile("fence" ::: "memory");
                     h.token = row_token;
                     asm volatile("fence" ::: "memory");

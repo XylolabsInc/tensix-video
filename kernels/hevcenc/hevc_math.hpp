@@ -103,6 +103,9 @@ inline unsigned hevc_rdoq_quant_dequant(const int *coeff, int16_t *level, int32_
     const int ds = 16 * inv_scale[q_rem];
     const int dz = do_rdoq ? (is_inter ? 140 : 210) : (is_inter ? 85 : 171);
     const uint32_t qoff = uint32_t(dz) << (qbits - 9);
+    const uint32_t ac_min = ((1u << qbits) - qoff + uint32_t(qs) - 1u) / uint32_t(qs);
+    const int ac_bias = int(ac_min) - 1;
+    const uint32_t ac_span = uint32_t(ac_bias) << 1;
     const uint32_t is2 = uint32_t(inv_scale[q_rem]) * uint32_t(inv_scale[q_rem]);
     const uint32_t qstep2 = (2 * q_div >= 12) ? (is2 << (2 * q_div - 12)) : (is2 >> (12 - 2 * q_div));
     const uint32_t lam = rdo_lambda[clamp_int(qp, 0, 51)];
@@ -118,6 +121,11 @@ inline unsigned hevc_rdoq_quant_dequant(const int *coeff, int16_t *level, int32_
             const unsigned sx = gx + (d & 3u), sy = gy + (d >> 2u);
             const unsigned idx = sy * side + sx;
             const int c = coeff[idx];
+            if (uint32_t(c + ac_bias) <= ac_span) {
+                level[idx] = 0;
+                deq[idx] = 0;
+                continue;
+            }
             const uint32_t ac = uint32_t(c < 0 ? -c : c);
             const uint32_t prod = ac * uint32_t(qs);
             int lv = int((prod + qoff) >> qbits);
@@ -296,9 +304,10 @@ struct ScalarMath {
     }
 
     void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
-                               unsigned nz[4], int qp, bool is_inter = false) const {
+                               unsigned nz[4], int qp, bool is_inter = false,
+                               unsigned active_mask = 0xfu) const {
         for (unsigned q = 0; q < 4; ++q)
-            nz[q] = tx_quant_inv_8x8(res[q], lv[q], rec[q], qp, is_inter);
+            nz[q] = (active_mask & (1u << q)) ? tx_quant_inv_8x8(res[q], lv[q], rec[q], qp, is_inter) : 0u;
     }
 
     __attribute__((noinline))

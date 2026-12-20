@@ -256,7 +256,7 @@ class HEVCEncoder:
                 self._cb(self._worker_grid, 3, ttnn.bfloat16, TILE // 2, TILE // 2),
                 self._cb(self._worker_grid, 4, ttnn.int32, 64, 64),
                 self._cb(self._worker_grid, 6, ttnn.int32, TILE, self._code_pages * TILE),
-                self._cb(self._worker_grid, 8, ttnn.int32, SLOT + DMA_ALIGNMENT, 2 * (SLOT + DMA_ALIGNMENT)),
+                self._cb(self._worker_grid, 8, ttnn.int32, SLOT + DMA_ALIGNMENT, 8 * (SLOT + DMA_ALIGNMENT)),
                 self._cb(self._worker_grid, 9, ttnn.int32, STACK, STACK),
                 self._cb(self._worker_grid, 10, ttnn.int32, STACK, STACK),
                 self._cb(self._worker_grid, 11, ttnn.int32, WORKER_SCRATCH + DMA_ALIGNMENT, WORKER_SCRATCH + DMA_ALIGNMENT),

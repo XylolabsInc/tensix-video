@@ -118,8 +118,9 @@ def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
     )
     common = (KERNELS / "common.hpp").read_text().replace("#pragma once", "")
 
-    def expand(path: Path, role_define: str) -> str:
-        text = f"#define {role_define}\n" + path.read_text()
+    def expand(path: Path, role_define: str, extra_define: str = "") -> str:
+        prefix = f"#define {role_define}\n" + (f"#define {extra_define}\n" if extra_define else "")
+        text = prefix + path.read_text()
         text = text.replace("// AV1ENC_INCLUDE_TABLES", tables)
         text = text.replace("// AV1ENC_INCLUDE_V3_TABLES", v3_tables)
         text = text.replace("// AV1ENC_INCLUDE_EC", ec_h)
@@ -137,6 +138,8 @@ def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
         expand(KERNELS / "writer.cpp", "AV1ENC_ROLE_WORKER"),
         expand(KERNELS / "reader.cpp", "AV1ENC_ROLE_EC"),
         expand(KERNELS / "writer.cpp", "AV1ENC_ROLE_EC"),
+        expand(KERNELS / "writer.cpp", "AV1ENC_ROLE_PHASEB"),
+        expand(KERNELS / "writer.cpp", "AV1ENC_ROLE_PHASEB", "AV1ENC_PHASEB_CB10"),
         compute_src,
         program_image(),
     )
@@ -193,6 +196,8 @@ class AV1Encoder:
             self.w_writer_src,
             self.ec_reader_src,
             self.ec_writer_src,
+            self.pb_reader_src,
+            self.pb_writer_src,
             self.compute_src,
             code_words,
         ) = _load_sources()
@@ -273,9 +278,11 @@ class AV1Encoder:
         self.worker_coords = avail_workers[:worker_cap]
         self.num_workers = len(self.worker_coords)
         self.num_ec = len(self.ec_coords)
+        self.all_coords = [*self.worker_coords, *self.ec_coords]
+        self.num_pb = 2 * len(self.all_coords)
         self.worker_cores = _coords_to_range_set(self.worker_coords)
         self.ec_core = _coords_to_range_set(self.ec_coords)
-        self.all_cores = _coords_to_range_set([*self.worker_coords, *self.ec_coords])
+        self.all_cores = _coords_to_range_set(self.all_coords)
 
         self.wait_unit = (1 << 28) // 256
         self.code_pages = _ceil_pages(len(code_words) * 4, CODE_PAGE_BYTES)
@@ -306,6 +313,10 @@ class AV1Encoder:
             _cb(self.all_cores, 10, ttnn.int32, EC_SCRATCH_BYTES, EC_SCRATCH_BYTES),
             _cb(self.ec_core, 11, ttnn.int32, EC_BODY_BYTES, EC_BODY_BYTES),
         ]
+        self.pb_cbs = [
+            _cb(self.all_cores, 9, ttnn.int32, WORKER_SCRATCH_BYTES, WORKER_SCRATCH_BYTES),
+            _cb(self.all_cores, 10, ttnn.int32, WORKER_SCRATCH_BYTES, WORKER_SCRATCH_BYTES),
+        ]
         worker_cb_bytes = (
             4096 + 4096 + self.code_pages * 4096 + 2048 + 64 + 4096
             + 2 * SB_SLOT_BYTES + WORKER_SCRATCH_BYTES + EC_SCRATCH_BYTES
@@ -316,7 +327,7 @@ class AV1Encoder:
             raise ValueError(f"CBs {max(worker_cb_bytes, ec_cb_bytes)} exceed device L1 limit {l1_limit}")
 
         self.output_pages = _ceil_pages(output_capacity or max(self.visible_bytes, 262144))
-        self.record_pages = (self.total_sbs + 8 + self.num_workers) * (SB_SLOT_BYTES // PAGE_BYTES)
+        self.record_pages = (self.total_sbs + 8 + max(self.num_workers, self.num_pb)) * (SB_SLOT_BYTES // PAGE_BYTES)
         self.recon_pages = _ceil_pages(self.picture_bytes)
 
         code_buf = torch.zeros(self.code_pages * (CODE_PAGE_BYTES // 4), dtype=torch.uint32)
@@ -410,7 +421,7 @@ class AV1Encoder:
             dst += h * w
         return out.tobytes()
 
-    def _fill_program_rt(self, raw_i420: bytes, *, force_key: bool, w_rt, ec_rt):
+    def _fill_program_rt(self, raw_i420: bytes, *, force_key: bool, w_rt, ec_rt, pb_r_rt=None, pb_w_rt=None):
         self.tag += 1
         frame_tag = self.frame_idx + 1
         is_inter = 0 if (force_key or self.gop <= 0 or (self.frame_idx % self.gop) == 0) else 1
@@ -453,15 +464,24 @@ class AV1Encoder:
             w_rt[x][y] = [*common_rt, rank, *tail_rt, *pad]
         for idx, (ex, ey) in enumerate(self.ec_coords):
             ec_rt[ex][ey] = [*common_rt, self.num_workers + idx, *tail_rt, *pad]
+        if pb_r_rt is not None and pb_w_rt is not None:
+            pb_tail = [self.num_pb, *tail_rt[1:]]
+            for idx, (x, y) in enumerate(self.all_coords):
+                pb_r_rt[x][y] = [*common_rt, 2 * idx, *pb_tail, *pad]
+                pb_w_rt[x][y] = [*common_rt, 2 * idx + 1, *pb_tail, *pad]
         return is_inter, tensors
 
-    def _prepare_program(self, raw_i420: bytes, *, force_key: bool = False):
+    def _prepare_programs(self, raw_i420: bytes, *, force_key: bool = False):
         w_rt, ec_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        is_inter, tensors = self._fill_program_rt(raw_i420, force_key=force_key, w_rt=w_rt, ec_rt=ec_rt)
+        pb_r_rt, pb_w_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        is_inter, tensors = self._fill_program_rt(
+            raw_i420, force_key=force_key, w_rt=w_rt, ec_rt=ec_rt, pb_r_rt=pb_r_rt, pb_w_rt=pb_w_rt
+        )
         ct = self._ct
+        src_t = ttnn.KernelDescriptor.SourceType.SOURCE_CODE
         w_reader = ttnn.KernelDescriptor(
             kernel_source=self.w_reader_src,
-            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            source_type=src_t,
             core_ranges=self.worker_cores,
             compile_time_args=ct,
             runtime_args=w_rt,
@@ -469,7 +489,7 @@ class AV1Encoder:
         )
         w_writer = ttnn.KernelDescriptor(
             kernel_source=self.w_writer_src,
-            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            source_type=src_t,
             core_ranges=self.worker_cores,
             compile_time_args=ct,
             runtime_args=w_rt,
@@ -477,7 +497,7 @@ class AV1Encoder:
         )
         ec_reader = ttnn.KernelDescriptor(
             kernel_source=self.ec_reader_src,
-            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            source_type=src_t,
             core_ranges=self.ec_core,
             compile_time_args=ct,
             runtime_args=ec_rt,
@@ -485,17 +505,37 @@ class AV1Encoder:
         )
         ec_writer = ttnn.KernelDescriptor(
             kernel_source=self.ec_writer_src,
-            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            source_type=src_t,
             core_ranges=self.ec_core,
             compile_time_args=ct,
             runtime_args=ec_rt,
             config=ttnn.WriterConfigDescriptor(),
         )
-        desc = ttnn.ProgramDescriptor(
+        p1_desc = ttnn.ProgramDescriptor(
             kernels=[w_writer, w_reader, ec_writer, ec_reader, self.compute_desc],
             cbs=self.cbs,
         )
-        return is_inter, tensors, desc
+        pb_reader = ttnn.KernelDescriptor(
+            kernel_source=self.pb_reader_src,
+            source_type=src_t,
+            core_ranges=self.all_cores,
+            compile_time_args=ct,
+            runtime_args=pb_r_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        pb_writer = ttnn.KernelDescriptor(
+            kernel_source=self.pb_writer_src,
+            source_type=src_t,
+            core_ranges=self.all_cores,
+            compile_time_args=ct,
+            runtime_args=pb_w_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        p2_desc = ttnn.ProgramDescriptor(
+            kernels=[pb_writer, pb_reader],
+            cbs=self.pb_cbs,
+        )
+        return is_inter, tensors, p1_desc, p2_desc
 
     def _finish_program(self, is_inter: int, elapsed_ns: int) -> AV1EncodedFrame:
         comp = _read_u32(self.completion).tobytes()
@@ -522,15 +562,17 @@ class AV1Encoder:
         )
 
     def encode(self, raw_i420: bytes, *, force_key: bool = False, timed: bool = False) -> AV1EncodedFrame:
-        is_inter, tensors, desc = self._prepare_program(raw_i420, force_key=force_key)
+        is_inter, tensors, p1_desc, p2_desc = self._prepare_programs(raw_i420, force_key=force_key)
         if timed:
             ttnn.synchronize_device(self.device)
             t0 = perf_counter_ns()
-            ttnn.generic_op(tensors, desc)
+            ttnn.generic_op(tensors, p1_desc)
+            ttnn.generic_op(tensors, p2_desc)
             ttnn.synchronize_device(self.device)
             elapsed_ns = perf_counter_ns() - t0
         else:
-            ttnn.generic_op(tensors, desc)
+            ttnn.generic_op(tensors, p1_desc)
+            ttnn.generic_op(tensors, p2_desc)
             elapsed_ns = 0
         return self._finish_program(is_inter, elapsed_ns)
 

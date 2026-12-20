@@ -177,7 +177,7 @@ static inline void av1v3_spatial_cand(Av1V3MvStack *st, const Av1V3Mi8 *m, uint3
     st->nnew += (m->mode == AV1ENC_INTER_NEW);
     st->found = 1u;
 }
-static __attribute__((noinline, optimize("Os"))) void av1v3_scan(
+static __attribute__((noinline, optimize("O2"))) void av1v3_scan(
     const Av1V3NbWin *w, int r0, int c0, int r1, int c1,
     int row, int col, int bw, int bh, Av1V3MvStack *st, int horiz, int offset, int allow_hp)
 {
@@ -201,7 +201,7 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_scan(
 }
 
 /* Exact AV1 Section 7.10.2 find_mv_stack (identical on both worker and EC core!). */
-static __attribute__((noinline, optimize("Os"))) void av1v3_find_mv_stack(
+static __attribute__((noinline, optimize("O2"))) void av1v3_find_mv_stack(
     const Av1V3NbWin *w, int mi_rows, int mi_cols, int r0, int c0, int r1, int c1,
     int row, int col, int bsize, int allow_hp, Av1V3MvStack *st)
 {
@@ -376,7 +376,7 @@ static __attribute__((noinline, optimize("Os"))) uint32_t av1v3_tx4_rv32(
     return nz;
 }
 
-static __attribute__((noinline, optimize("Os"))) void av1v3_predict_nxn(
+static __attribute__((noinline, optimize("O2"))) void av1v3_predict_nxn(
     uint8_t *dst, int N, const uint8_t *above_in, const uint8_t *left_in,
     uint8_t top_left_in, int has_above, int has_left, unsigned mode)
 {
@@ -438,8 +438,11 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_predict_nxn(
     }
 }
 
+#define AV1_MC_OPT optimize("O2")
+#define AV1_ME_OPT optimize("O2")
+
 /* Exact AV1 8-tap (W/H > 4) and 4-tap regular (W/H <= 4) subpel MC on ref window (zero large stack!). */
-static __attribute__((noinline, optimize("Os"))) void av1v3_mc_win(
+static __attribute__((noinline, AV1_MC_OPT)) void av1v3_mc_win(
     uint8_t *dst, int W, int H, const uint8_t *win, int win_stride, int win_h,
     int x0, int y0, int mv_x_q4, int mv_y_q4, int16_t *im_scratch)
 {
@@ -473,27 +476,18 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_mc_win(
     int fast_x = (bx >= 3 && bx + W + 4 <= win_stride);
     int fast_y = (by >= 3 && by + H + 4 <= win_h);
     /* Direct 1D fast paths (all AV1 regular/4-tap filters have t0 == 0 and t7 == 0). */
-    if (fy == 0) {
+    if (fy == 0 && fast_x) {
         int32_t t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6];
         for (int r = 0; r < H; ++r) {
             int sy = av1enc_clamp_i32(by + r, 0, win_h - 1);
-            const uint8_t *sr = win + sy * win_stride;
+            const uint8_t *p = win + sy * win_stride + bx - 2;
             uint8_t *dr = dst + r * W;
-            if (fast_x) {
-                const uint8_t *p = sr + bx - 2;
-                int32_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4];
-                for (int c = 0; c < W; ++c) {
-                    int32_t a5 = p[c + 5];
-                    int32_t s = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
-                    dr[c] = av1enc_clip8((((s + 4) >> 3) + 8) >> 4);
-                    a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
-                }
-            } else {
-                for (int c = 0; c < W; ++c) {
-                    int32_t s = 0;
-                    for (int k = 1; k <= 6; ++k) s += (int32_t)sr[av1enc_clamp_i32(bx + c + k - 3, 0, win_stride - 1)] * tx[k];
-                    dr[c] = av1enc_clip8((((s + 4) >> 3) + 8) >> 4);
-                }
+            int32_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4];
+            for (int c = 0; c < W; ++c) {
+                int32_t a5 = p[c + 5];
+                int32_t s = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
+                dr[c] = av1enc_clip8((((s + 4) >> 3) + 8) >> 4);
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -591,7 +585,7 @@ static inline uint32_t av1v3_iabs(int d) {
     return (uint32_t)((d ^ m) - m);
 }
 
-static __attribute__((noinline, optimize("Os"))) uint32_t av1v3_sad_int_bounded(
+static __attribute__((noinline, AV1_ME_OPT)) uint32_t av1v3_sad_int_bounded(
     const uint8_t *sy, int N, const uint8_t *rw_y, int lx0, int ly0,
     int dx, int dy, uint32_t limit = ~0u)
 {
@@ -610,7 +604,7 @@ static __attribute__((noinline, optimize("Os"))) uint32_t av1v3_sad_int_bounded(
     return sad;
 }
 
-static __attribute__((noinline, optimize("Os"))) uint32_t av1v3_sad_bilin_bounded(
+static __attribute__((noinline, AV1_ME_OPT)) uint32_t av1v3_sad_bilin_bounded(
     const uint8_t *sy, int N, const uint8_t *rw_y, int lx0, int ly0,
     int mv_x, int mv_y, uint32_t limit = ~0u)
 {
@@ -619,6 +613,7 @@ static __attribute__((noinline, optimize("Os"))) uint32_t av1v3_sad_bilin_bounde
     if (!fx && !fy) return av1v3_sad_int_bounded(sy, N, rw_y, lx0, ly0, dx, dy, limit);
     int bx = lx0 + 19 + dx, by = ly0 + 19 + dy;
     uint32_t sad = 0u;
+#ifdef AV1ENC_BRISC_WRITER
     if (fy == 0) {
         if (fx == 4) {
             for (int r = 0; r < N; ++r) {
@@ -673,6 +668,22 @@ static __attribute__((noinline, optimize("Os"))) uint32_t av1v3_sad_bilin_bounde
         }
         return sad;
     }
+    if (fx == 4 && fy == 4) {
+        for (int r = 0; r < N; ++r) {
+            const uint8_t *sr = sy + r * N;
+            const uint8_t *r0 = rw_y + (by + r) * 104 + bx;
+            const uint8_t *r1 = r0 + 104;
+            for (int c = 0; c < N; c += 4) {
+                sad += av1v3_iabs((int)sr[c + 0] - (((int)r0[c + 0] + (int)r0[c + 1] + (int)r1[c + 0] + (int)r1[c + 1] + 2) >> 2))
+                     + av1v3_iabs((int)sr[c + 1] - (((int)r0[c + 1] + (int)r0[c + 2] + (int)r1[c + 1] + (int)r1[c + 2] + 2) >> 2))
+                     + av1v3_iabs((int)sr[c + 2] - (((int)r0[c + 2] + (int)r0[c + 3] + (int)r1[c + 2] + (int)r1[c + 3] + 2) >> 2))
+                     + av1v3_iabs((int)sr[c + 3] - (((int)r0[c + 3] + (int)r0[c + 4] + (int)r1[c + 3] + (int)r1[c + 4] + 2) >> 2));
+            }
+            if (sad >= limit) return sad;
+        }
+        return sad;
+    }
+#endif
     int w00 = (8 - fx) * (8 - fy), w01 = fx * (8 - fy), w10 = (8 - fx) * fy, w11 = fx * fy;
     for (int r = 0; r < N; ++r) {
         const uint8_t *sr = sy + r * N;
@@ -688,7 +699,7 @@ static __attribute__((noinline, optimize("Os"))) uint32_t av1v3_sad_bilin_bounde
 }
 
 /* Fast integer diamond + 4-dir bilinear quarter-pel ME (bounded early-exit + opposite-dir skip). */
-static __attribute__((noinline, optimize("Os"))) Av1V3Mv av1v3_search_mv_win(
+static __attribute__((noinline, AV1_ME_OPT)) Av1V3Mv av1v3_search_mv_win(
     const uint8_t *sy, int N, const uint8_t *rw_y, int lx0, int ly0,
     Av1V3Mv pred, uint32_t ac_q, int allow_hp, int enable_subpel, int16_t *im_scratch)
 {
@@ -749,7 +760,9 @@ static __attribute__((noinline, optimize("Os"))) Av1V3Mv av1v3_search_mv_win(
     Av1V3Mv r = { (int16_t)mv_y, (int16_t)mv_x };
     return r;
 }
+#endif /* AV1ENC_NO_MC_ME */
 
+#ifndef AV1ENC_NO_LF_FILTERS
 static inline void av1v3_lf_filter4_1d(uint8_t *q, int step, int limit, int blimit, int thresh) {
     int p0 = q[-step], q0 = q[0];
     int d0 = av1enc_lf_abs(p0 - q0);
@@ -769,7 +782,7 @@ static inline int av1v3_cdef_constrain(int diff, unsigned str, unsigned sh) {
     return diff < 0 ? -m : m;
 }
 
-static __attribute__((noinline, optimize("Os"))) void av1v3_cdef_filter_edge(
+static __attribute__((noinline, AV1_LF_OPT)) void av1v3_cdef_filter_edge(
     const uint8_t *sp, int ss, uint8_t *dp, int ds,
     int gx0, int gy0, int pw, int ph, int side,
     unsigned dir, unsigned pri, unsigned sec, unsigned psh, unsigned ssh, int pw0, int pw1)
@@ -807,7 +820,7 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_cdef_filter_edge(
 }
 
 /* Filter one 8x8 luma + 4x4 U/V block with CDEF (sp_* point to top-left pixel with 2px halo!). */
-static __attribute__((noinline, optimize("Os"))) void av1v3_cdef_filter_8x8(
+static __attribute__((noinline, AV1_LF_OPT)) void av1v3_cdef_filter_8x8(
     const uint8_t *sy, int sy_stride, uint8_t *dy, int dy_stride,
     const uint8_t *su, int su_stride, uint8_t *du, int du_stride,
     const uint8_t *sv, int sv_stride, uint8_t *dv, int dv_stride,
@@ -913,10 +926,15 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_cdef_filter_8x8(
         }
     }
 }
-#endif /* AV1ENC_NO_MC_ME */
+#endif /* AV1ENC_NO_LF_FILTERS */
 
 /* ==================== EC CORE CDF PERSISTENCE + TILE WRITER ==================== */
 #ifndef AV1ENC_NO_EC
+#ifdef AV1ENC_ROLE_EC
+#define AV1_EC_OPT optimize("O2")
+#else
+#define AV1_EC_OPT optimize("Os")
+#endif
 
 typedef struct {
     uint16_t part_w64[4][11];
@@ -1124,7 +1142,7 @@ static inline unsigned av1v3_left_tx(const Av1V3TileCtx *t, int bc_mi, int r_mi,
     return t->left_tx[r_mi - t->tr0];
 }
 
-static __attribute__((noinline, optimize("Os"))) void av1v3_write_mv_comp(Av1V3TileCtx *t, int a, int32_t d) {
+static __attribute__((noinline, AV1_EC_OPT)) void av1v3_write_mv_comp(Av1V3TileCtx *t, int a, int32_t d) {
     unsigned sign = d < 0 ? 1u : 0u;
     uint32_t mag = (uint32_t)(sign ? -d : d) - 1u;
     uint32_t whole = mag >> 3, fr = (mag >> 1) & 3u, hp = mag & 1u;
@@ -1151,7 +1169,7 @@ static inline void av1v3_write_golomb(Av1RangeEnc *e, uint32_t v) {
     if (len) av1_ec_literal(e, x & ((1u << len) - 1u), len);
 }
 
-static __attribute__((noinline, optimize("Os"))) void av1v3_write_coeffs(
+static __attribute__((noinline, AV1_EC_OPT)) void av1v3_write_coeffs(
     Av1V3TileCtx *t, int is_inter, unsigned y_mode, int bsize,
     unsigned plane, int x4_g, int y4_g, int tx_size, const int16_t *levels)
 {
@@ -1188,7 +1206,9 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_write_coeffs(
         skip_ctx = (mx <= 3u) ? 4u : (mn <= 3u ? 5u : 6u);
     }
 
-    int tx_n = (tx_size == AV1V3_TX4) ? 4 : 8;
+    int tx_sh = (tx_size == AV1V3_TX4) ? 2 : 3;
+    int tx_n = 1 << tx_sh;
+    int tx_mask = tx_n - 1;
     int nn = tx_n * tx_n;
     const uint16_t *scan = (tx_size == AV1V3_TX4) ? av1enc_v3_scan_4x4 : av1enc_scan_8x8;
     int eob = 0;
@@ -1219,7 +1239,7 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_write_coeffs(
     }
 
     uint16_t qabs[64];
-    memset(qabs, 0, (size_t)nn * sizeof(uint16_t));
+    __builtin_memset(qabs, 0, (size_t)nn * sizeof(uint16_t));
     for (int i = eob - 1; i >= 0; --i) {
         int pos = (int)scan[i];
         int32_t v = levels[pos];
@@ -1229,7 +1249,7 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_write_coeffs(
             unsigned ectx = (i == 0) ? 0u : (i <= (nn >> 3)) ? 1u : (i <= (nn >> 2)) ? 2u : 3u;
             av1_ec_symbol(&t->enc, t->cdf.coeff_base_eob[t_idx][uv][ectx], base - 1u, 3u);
         } else {
-            int r = pos / tx_n, c = pos % tx_n;
+            int r = pos >> tx_sh, c = pos & tx_mask;
             unsigned bctx;
             if (pos == 0) bctx = 0u;
             else {
@@ -1237,7 +1257,7 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_write_coeffs(
                 for (int k = 0; k < 5; ++k) {
                     int nr = r + av1enc_sig_ref_diff[k][0], nc = c + av1enc_sig_ref_diff[k][1];
                     if (nr < tx_n && nc < tx_n) {
-                        uint32_t qv = qabs[nr * tx_n + nc];
+                        uint32_t qv = qabs[(nr << tx_sh) + nc];
                         mag += qv < 3u ? qv : 3u;
                     }
                 }
@@ -1249,12 +1269,12 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_write_coeffs(
             av1_ec_symbol(&t->enc, t->cdf.coeff_base[t_idx][uv][bctx], base, 4u);
         }
         if (a > 2u) {
-            int r = pos / tx_n, c = pos % tx_n;
+            int r = pos >> tx_sh, c = pos & tx_mask;
             unsigned mag = 0u;
             for (int k = 0; k < 3; ++k) {
                 int nr = r + av1enc_mag_ref_off[k][0], nc = c + av1enc_mag_ref_off[k][1];
                 if (nr < tx_n && nc < tx_n) {
-                    uint32_t qv = qabs[nr * tx_n + nc];
+                    uint32_t qv = qabs[(nr << tx_sh) + nc];
                     mag += qv < 15u ? qv : 15u;
                 }
             }
@@ -1293,7 +1313,7 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_write_coeffs(
     for (int k = 0; k < ny; ++k) { t->left_lvl[plane][y4 + k] = (uint8_t)total; t->left_dc[plane][y4 + k] = (int8_t)dc; }
 }
 
-static __attribute__((noinline, optimize("Os"))) void av1v3_tile_write_block(
+static __attribute__((noinline, AV1_EC_OPT)) void av1v3_tile_write_block(
     Av1V3TileCtx *t, const Av1V3SbRecord *rec, int sby, int sbx, int r_mi, int c_mi, int bsize)
 {
     int bw = (int)av1v3_mi_dim((unsigned)bsize);
@@ -1421,7 +1441,7 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_tile_write_block(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void av1v3_write_part(
+static __attribute__((noinline, AV1_EC_OPT)) void av1v3_write_part(
     Av1V3TileCtx *t, int r_mi, int c_mi, int bsize, unsigned part_sym)
 {
     unsigned n = av1v3_mi_log2((unsigned)bsize);
@@ -1448,7 +1468,7 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_write_part(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void av1v3_tile_write_part(
+static __attribute__((noinline, AV1_EC_OPT)) void av1v3_tile_write_part(
     Av1V3TileCtx *t, const Av1V3SbRecord *rec, int sby, int sbx, int r_mi, int c_mi, int bsize)
 {
     if (r_mi >= t->tr1 || c_mi >= t->tc1) return;
@@ -1468,7 +1488,7 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_tile_write_part(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void av1v3_tile_write_sb(
+static __attribute__((noinline, AV1_EC_OPT)) void av1v3_tile_write_sb(
     Av1V3TileCtx *t, const Av1V3SbRecord *rec, int sby, int sbx)
 {
     int lx = sbx - t->sb_x0;

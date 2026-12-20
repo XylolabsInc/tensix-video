@@ -265,7 +265,9 @@ class MultiStreamEncoder:
             if self._homogeneous:
                 self._av1_w_grid = _merge_core_ranges([e.worker_cores for e in self.encoders])
                 self._av1_ec_grid = _merge_core_ranges([e.ec_core for e in self.encoders])
+                self._av1_all_grid = _merge_core_ranges([e.all_cores for e in self.encoders])
                 self._av1_cbs = _merge_cbs(ttnn, [e.cbs for e in self.encoders])
+                self._av1_pb_cbs = _merge_cbs(ttnn, [e.pb_cbs for e in self.encoders])
                 self._av1_compute = ttnn.KernelDescriptor(
                     kernel_source=e0.compute_src,
                     source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
@@ -320,6 +322,17 @@ class MultiStreamEncoder:
             self._tt.synchronize_device(self.device)
         t0 = perf_counter_ns()
         self._tt.generic_op(merged_tensors, merged_desc)
+        self._tt.synchronize_device(self.device)
+        elapsed_ns = perf_counter_ns() - t0
+        self.last_device_s = elapsed_ns * 1e-9
+        return elapsed_ns
+
+    def _run_two_pass(self, bufs1, desc1, bufs2, desc2, *, timed: bool) -> int:
+        if timed:
+            self._tt.synchronize_device(self.device)
+        t0 = perf_counter_ns()
+        self._tt.generic_op(bufs1, desc1)
+        self._tt.generic_op(bufs2, desc2)
         self._tt.synchronize_device(self.device)
         elapsed_ns = perf_counter_ns() - t0
         self.last_device_s = elapsed_ns * 1e-9
@@ -383,14 +396,17 @@ class MultiStreamEncoder:
 
             if self._mode == "av1" and self._homogeneous:
                 w_rt, ec_rt = tt.RuntimeArgs(), tt.RuntimeArgs()
+                pb_r_rt, pb_w_rt = tt.RuntimeArgs(), tt.RuntimeArgs()
                 states, buf_lists = [], []
                 for enc, frame, fk in zip(self.encoders, frames, fks):
-                    st, tensors = enc._fill_program_rt(frame, force_key=fk, w_rt=w_rt, ec_rt=ec_rt)
+                    st, tensors = enc._fill_program_rt(
+                        frame, force_key=fk, w_rt=w_rt, ec_rt=ec_rt, pb_r_rt=pb_r_rt, pb_w_rt=pb_w_rt
+                    )
                     states.append(st)
                     buf_lists.append(tensors)
                 ct = e0._ct
                 src_t = tt.KernelDescriptor.SourceType.SOURCE_CODE
-                desc = tt.ProgramDescriptor(
+                p1_desc = tt.ProgramDescriptor(
                     kernels=[
                         tt.KernelDescriptor(kernel_source=e0.w_writer_src, source_type=src_t, core_ranges=self._av1_w_grid, compile_time_args=ct, runtime_args=w_rt, config=tt.WriterConfigDescriptor()),
                         tt.KernelDescriptor(kernel_source=e0.w_reader_src, source_type=src_t, core_ranges=self._av1_w_grid, compile_time_args=ct, runtime_args=w_rt, config=tt.ReaderConfigDescriptor()),
@@ -400,16 +416,34 @@ class MultiStreamEncoder:
                     ],
                     cbs=self._av1_cbs,
                 )
-                elapsed_ns = self._run_single_pass(_dedup_buffers(buf_lists), desc, timed=timed)
+                p2_desc = tt.ProgramDescriptor(
+                    kernels=[
+                        tt.KernelDescriptor(kernel_source=e0.pb_writer_src, source_type=src_t, core_ranges=self._av1_all_grid, compile_time_args=ct, runtime_args=pb_w_rt, config=tt.WriterConfigDescriptor()),
+                        tt.KernelDescriptor(kernel_source=e0.pb_reader_src, source_type=src_t, core_ranges=self._av1_all_grid, compile_time_args=ct, runtime_args=pb_r_rt, config=tt.ReaderConfigDescriptor()),
+                    ],
+                    cbs=self._av1_pb_cbs,
+                )
+                merged_bufs = _dedup_buffers(buf_lists)
+                elapsed_ns = self._run_two_pass(merged_bufs, p1_desc, merged_bufs, p2_desc, timed=timed)
                 return [enc._finish_program(st, elapsed_ns if timed else 0) for enc, st in zip(self.encoders, states)]
 
-            states, items = [], []
+            states, p1_items, p2_items = [], [], []
             for enc, frame, fk in zip(self.encoders, frames, fks):
-                st, tensors, desc = enc._prepare_program(frame, force_key=fk)
-                states.append(st)
-                items.append((tensors, desc))
-            merged_tensors, merged_desc = merge_program_descriptors(tt, items)
-            elapsed_ns = self._run_single_pass(merged_tensors, merged_desc, timed=timed)
+                if isinstance(enc, AV1Encoder):
+                    st, tensors, p1_desc, p2_desc = enc._prepare_programs(frame, force_key=fk)
+                    states.append(st)
+                    p1_items.append((tensors, p1_desc))
+                    p2_items.append((tensors, p2_desc))
+                else:
+                    st, tensors, desc = enc._prepare_program(frame, force_key=fk)
+                    states.append(st)
+                    p1_items.append((tensors, desc))
+            p1_bufs, p1_desc = merge_program_descriptors(tt, p1_items)
+            if p2_items:
+                p2_bufs, p2_desc = merge_program_descriptors(tt, p2_items)
+                elapsed_ns = self._run_two_pass(p1_bufs, p1_desc, p2_bufs, p2_desc, timed=timed)
+            else:
+                elapsed_ns = self._run_single_pass(p1_bufs, p1_desc, timed=timed)
             return [enc._finish_program(st, elapsed_ns if timed else 0) for enc, st in zip(self.encoders, states)]
 
         if self._mode == "h264":

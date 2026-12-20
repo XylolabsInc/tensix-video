@@ -283,25 +283,35 @@ static inline void av1_ec_put(Av1RangeEnc *e, uint8_t b) {
     else e->overflow = 1;
 }
 
+static __attribute__((noinline, unused, optimize("O2"))) void av1_ec_renorm_emit(
+    Av1RangeEnc *e, uint32_t low, int32_t cnt, unsigned d)
+{
+    do {
+        unsigned step = (unsigned)(8 - cnt);
+        low <<= step;
+        d -= step;
+        uint32_t out = low >> 16;
+        if (out >> 8) av1_ec_carry(e);
+        av1_ec_put(e, (uint8_t)(out & 0xffu));
+        low &= 0xffffu;
+        cnt = 0;
+    } while (d >= 8u);
+    e->low = low << d;
+    e->cnt = (int16_t)d;
+}
+
 static inline void av1_ec_renorm(Av1RangeEnc *e) {
     uint32_t rng = e->rng;
-    uint32_t low = e->low;
+    unsigned d = (unsigned)__builtin_clz(rng) - 16u;
+    e->rng = (uint16_t)(rng << d);
     int32_t cnt = e->cnt;
-    while (rng < 32768u) {
-        rng <<= 1;
-        low <<= 1;
-        ++cnt;
-        if (cnt == 8) {
-            uint32_t out = low >> 16;
-            if (out >> 8) av1_ec_carry(e);
-            av1_ec_put(e, (uint8_t)(out & 0xffu));
-            low &= 0xffffu;
-            cnt = 0;
-        }
+    int32_t ncnt = cnt + (int32_t)d;
+    if (ncnt < 8) {
+        e->low <<= d;
+        e->cnt = (int16_t)ncnt;
+    } else {
+        av1_ec_renorm_emit(e, e->low, cnt, d);
     }
-    e->rng = (uint16_t)rng;
-    e->low = low;
-    e->cnt = (int16_t)cnt;
 }
 
 static inline unsigned av1enc_log2(unsigned v) {
@@ -329,6 +339,10 @@ static inline void av1_ec_bool(Av1RangeEnc *e, uint16_t *cdf, unsigned sym) {
 }
 
 static inline void av1_ec_symbol(Av1RangeEnc *e, uint16_t *cdf, unsigned sym, unsigned n) {
+    if (__builtin_constant_p(n) && n == 2u) {
+        av1_ec_bool(e, cdf, sym);
+        return;
+    }
     uint32_t rng = e->rng;
     uint32_t r8 = rng >> 8;
     uint32_t u = sym == 0u ? rng : (((r8 * ((32768u - cdf[sym - 1u]) >> 6)) >> 1) + 4u * (n - sym));

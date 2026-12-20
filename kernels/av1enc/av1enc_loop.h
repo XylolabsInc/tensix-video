@@ -21,7 +21,7 @@ static inline uint8_t av1enc_lf_clip_u8(int v) {
 }
 
 /* AV1 Section 7.14.6.3 narrow 4-tap filter (modifies p1..q1). */
-static __attribute__((noinline, unused)) void av1enc_lf_narrow4(
+static __attribute__((noinline, unused, optimize("Os"))) void av1enc_lf_narrow4(
     uint8_t *q, int step, int p1, int p0, int q0, int q1, int thresh)
 {
     int hev = (av1enc_lf_abs(p1 - p0) > thresh || av1enc_lf_abs(q1 - q0) > thresh);
@@ -38,7 +38,7 @@ static __attribute__((noinline, unused)) void av1enc_lf_narrow4(
 }
 
 /* AV1 Section 7.14 Luma TX_8X8 8-sample deblock filter (filterSize=8: flat8 or narrow4). */
-static __attribute__((noinline, unused)) void av1enc_lf_filter8_1d(
+static __attribute__((noinline, unused, optimize("Os"))) void av1enc_lf_filter8_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh)
 {
     int p0 = q[-step], q0 = q[0];
@@ -68,7 +68,7 @@ static __attribute__((noinline, unused)) void av1enc_lf_filter8_1d(
 }
 
 /* AV1 Section 7.14 Luma TX_16X16 14-sample deblock filter (filterSize=14: flat14, flat8, or narrow4). */
-static __attribute__((noinline, unused)) void av1enc_lf_filter14_1d(
+static __attribute__((noinline, unused, optimize("Os"))) void av1enc_lf_filter14_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh)
 {
     int p0 = q[-step], q0 = q[0];
@@ -114,7 +114,7 @@ static __attribute__((noinline, unused)) void av1enc_lf_filter14_1d(
 }
 
 /* AV1 Section 7.14 Chroma TX_8X8 6-sample deblock filter (filterSize=6: flat6 or narrow4). */
-static __attribute__((noinline, unused)) void av1enc_lf_filter6_1d(
+static __attribute__((noinline, unused, optimize("Os"))) void av1enc_lf_filter6_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh)
 {
     int p0 = q[-step], q0 = q[0];

@@ -70,7 +70,7 @@ static inline uint32_t av1_tile_log2(uint32_t blk, uint32_t target) {
 }
 
 #ifndef AV1_CIF_2X2
-#define AV1_CIF_2X2 0
+#define AV1_CIF_2X2 1
 #endif
 static inline uint32_t av1enc_tile_cols_log2(uint32_t sb_cols) {
     if (sb_cols >= 12u) return 2u;       /* 4 tile cols on 720p/1080p (5 SBs/tile on 720p) */
@@ -78,7 +78,7 @@ static inline uint32_t av1enc_tile_cols_log2(uint32_t sb_cols) {
     return 0u;
 }
 static inline uint32_t av1enc_tile_rows_log2(uint32_t sb_rows) {
-    return (sb_rows >= 4u) ? 1u : 0u;
+    return (sb_rows >= 12u) ? 2u : ((sb_rows >= 4u) ? 1u : 0u);
 }
 static inline uint32_t av1enc_tile_cols(uint32_t sb_cols) {
     uint32_t lg = av1enc_tile_cols_log2(sb_cols);

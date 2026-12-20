@@ -90,6 +90,37 @@ enum WaitStatus : uint32_t {
     WAIT_PEER_TIMEOUT = 2,
 };
 
+/* Disjoint cache-line NCRISC->BRISC per-SB parallel pre-ME handoff at offset 0 of CB 9. */
+struct alignas(64) Av1MeHandoff {
+    alignas(64) volatile uint32_t req_seq;
+    int32_t tr1, tc1, sby, sbx;
+    uint32_t ac_q, lambda;
+    int32_t allow_hp, enable_subpel;
+    uint32_t src_y_addr, ref_y_addr;
+    alignas(64) volatile uint32_t cancel_seq;
+    alignas(64) volatile uint32_t ack_seq;
+    alignas(64) volatile uint32_t blk_tok[16];
+    alignas(64) uint8_t blk_valid[16];
+    alignas(64) Av1V3Mv mv[16];
+};
+
+static inline uint32_t av1_sse_zero_rect(const uint8_t *src, const uint8_t *ref,
+                                         int lx0, int ly0, int N) {
+    uint32_t s = 0u;
+    for (int r = 0; r < N; ++r) {
+        const uint8_t *sr = src + (ly0 + r) * 64 + lx0;
+        const uint8_t *rr = ref + (ly0 + 19 + r) * 104 + (lx0 + 19);
+        for (int c = 0; c < N; c += 4) {
+            int32_t d0 = static_cast<int32_t>(sr[c + 0]) - static_cast<int32_t>(rr[c + 0]);
+            int32_t d1 = static_cast<int32_t>(sr[c + 1]) - static_cast<int32_t>(rr[c + 1]);
+            int32_t d2 = static_cast<int32_t>(sr[c + 2]) - static_cast<int32_t>(rr[c + 2]);
+            int32_t d3 = static_cast<int32_t>(sr[c + 3]) - static_cast<int32_t>(rr[c + 3]);
+            s += static_cast<uint32_t>(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
+        }
+    }
+    return s;
+}
+
 /* SFPU tile word index matching 4-face 16x16 tile layout. */
 static inline unsigned sfpu_word(unsigned vec, unsigned lane) {
     return 64u * (vec >> 1) + (vec & 1u) + 2u * lane;
@@ -158,6 +189,7 @@ static inline WaitStatus wait_dram_tag_status(const Access &records, uint32_t by
                                               uint32_t *scratch64, uint32_t frame_start, uint32_t wait_unit) {
     const uint32_t start = wall_units();
     const auto *ready_ptr = reinterpret_cast<const volatile uint32_t *>(scratch64);
+    uint32_t spins = 128u;
     for (;;) {
         read_dram_bytes(records, byte_offset, scratch64, DMA_ALIGN);
         noc_async_read_barrier();
@@ -169,7 +201,8 @@ static inline WaitStatus wait_dram_tag_status(const Access &records, uint32_t by
         if ((now - start) >= wait_unit || (now - frame_start) >= 4u * wait_unit) {
             return WAIT_LOCAL_TIMEOUT;
         }
-        for (uint32_t k = 0u; k < 128u; ++k) asm volatile("nop");
+        for (uint32_t k = 0u; k < spins; ++k) asm volatile("nop");
+        if (spins < 4096u) spins <<= 1;
     }
 }
 

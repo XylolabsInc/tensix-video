@@ -284,14 +284,26 @@ class VP9Encoder:
         if max_workers is not None:
             if not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers < 1:
                 raise ValueError("max_workers must be a positive integer")
-            worker_cap = min(len(avail_workers), max_workers)
+            self.num_lf_workers = 0
+            enc_cap = min(len(avail_workers), max_workers)
+        elif enable_lf and len(avail_workers) >= max(32, 4 * ntc) + self.sb_rows:
+            self.num_lf_workers = self.sb_rows
+            enc_cap = len(avail_workers) - self.num_lf_workers
+            if self.total_sbs < enc_cap:
+                enc_cap = max(ntc, self.total_sbs)
         elif self.total_sbs >= 400 and len(avail_workers) > 64:
-            worker_cap = 64
+            self.num_lf_workers = 0
+            enc_cap = 64
         else:
-            worker_cap = len(avail_workers)
-        self.worker_coords = avail_workers[:worker_cap]
+            self.num_lf_workers = 0
+            enc_cap = len(avail_workers)
+        self.enc_worker_coords = avail_workers[:enc_cap]
+        self.lf_worker_coords = avail_workers[enc_cap : enc_cap + self.num_lf_workers]
+        self.worker_coords = [*self.enc_worker_coords, *self.lf_worker_coords]
+        self.num_enc_workers = len(self.enc_worker_coords)
         self.num_workers = len(self.worker_coords)
         self.num_bool = len(self.bool_coords)
+        self.enc_worker_cores = _coords_to_range_set(self.enc_worker_coords)
         self.worker_cores = _coords_to_range_set(self.worker_coords)
         self.bool_cores = _coords_to_range_set(self.bool_coords)
         self.all_cores = _coords_to_range_set([*self.worker_coords, *self.bool_coords])
@@ -307,7 +319,7 @@ class VP9Encoder:
         self.compute_desc = ttnn.KernelDescriptor(
             kernel_source=self.compute_src,
             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=self.worker_cores,
+            core_ranges=self.enc_worker_cores,
             compile_time_args=[self.code_pages],
             runtime_args=ttnn.RuntimeArgs(),
             config=math_cfg,
@@ -469,7 +481,7 @@ class VP9Encoder:
             self.tag,
         ]
         tail_rt = [
-            self.num_workers,
+            (self.num_lf_workers << 16) | self.num_enc_workers,
             self.output_pages,
             self.wait_unit,
             int(is_key),

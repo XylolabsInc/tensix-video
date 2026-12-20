@@ -10,7 +10,7 @@
 #ifdef AV1ENC_ROLE_EC
 #define AV1ENC_NO_MC_ME
 #else
-#define AV1ENC_NO_MC_ME
+#pragma GCC optimize("Os")
 #define AV1ENC_NO_EC
 #endif
 
@@ -31,8 +31,84 @@ struct alignas(64) WorkerWriterScratch {
     alignas(64) uint8_t prev_v[1024];
     alignas(64) uint8_t strip_u[32][64];
     alignas(64) uint8_t strip_v[32][64];
+    alignas(64) uint8_t sy[256];
 };
-static_assert(sizeof(WorkerWriterScratch) <= 16384u, "WorkerWriterScratch exceeds CB 10 (16 KiB)");
+static_assert(sizeof(WorkerWriterScratch) <= 32768u, "WorkerWriterScratch exceeds CB 10 (32 KiB)");
+
+static __attribute__((noinline, optimize("Os"))) void run_brisc_pre_me(
+    Av1MeHandoff *me, uint32_t sb_seq, WorkerWriterScratch *ws)
+{
+    if (me->cancel_seq == sb_seq) {
+        me->ack_seq = sb_seq;
+        fence_memory();
+        return;
+    }
+    const auto *src_y = reinterpret_cast<const uint8_t *>(me->src_y_addr);
+    const auto *ref_y = reinterpret_cast<const uint8_t *>(me->ref_y_addr);
+    const int tr1 = me->tr1, tc1 = me->tc1, sby = me->sby, sbx = me->sbx;
+    const uint32_t ac_q = me->ac_q, lambda = me->lambda;
+    const int allow_hp = me->allow_hp, enable_subpel = me->enable_subpel;
+
+    if (sby * 64 + 64 <= tr1 * 4 && sbx * 64 + 64 <= tc1 * 4 &&
+        av1_sse_zero_rect(src_y, ref_y, 0, 0, 64) <= lambda * 200u) {
+        for (unsigned i = 0u; i < 16u; ++i) me->blk_valid[i] = 0u;
+        fence_memory();
+        for (unsigned i = 0u; i < 16u; ++i) me->blk_tok[i] = sb_seq;
+        fence_memory();
+        me->ack_seq = sb_seq;
+        fence_memory();
+        return;
+    }
+
+    uint32_t valid_mask = 0u;
+    for (int qy = 0; qy < 2; ++qy) {
+        for (int qx = 0; qx < 2; ++qx) {
+            int y32 = sby * 64 + qy * 32, x32 = sbx * 64 + qx * 32;
+            bool skip32 = (y32 >= tr1 * 4 || x32 >= tc1 * 4) ||
+                          (y32 + 32 <= tr1 * 4 && x32 + 32 <= tc1 * 4 &&
+                           av1_sse_zero_rect(src_y, ref_y, qx * 32, qy * 32, 32) <= lambda * 60u);
+            for (int hy = 0; hy < 2; ++hy) {
+                for (int hx = 0; hx < 2; ++hx) {
+                    int br = qy * 2 + hy, bc = qx * 2 + hx;
+                    unsigned idx = static_cast<unsigned>(br * 4 + bc);
+                    invalidate_l1_cache();
+                    if (me->cancel_seq == sb_seq) {
+                        fence_memory();
+                        me->ack_seq = sb_seq;
+                        fence_memory();
+                        return;
+                    }
+                    if (skip32 || sby * 64 + br * 16 >= tr1 * 4 || sbx * 64 + bc * 16 >= tc1 * 4) {
+                        me->blk_valid[idx] = 0u;
+                        fence_memory();
+                        me->blk_tok[idx] = sb_seq;
+                        continue;
+                    }
+                    int lx0 = bc * 16, ly0 = br * 16;
+                    if (av1_sse_zero_rect(src_y, ref_y, lx0, ly0, 16) <= lambda * 75u) {
+                        me->blk_valid[idx] = 0u;
+                        fence_memory();
+                        me->blk_tok[idx] = sb_seq;
+                        continue;
+                    }
+                    for (int r = 0; r < 16; ++r) memcpy(ws->sy + r * 16, src_y + (ly0 + r) * 64 + lx0, 16u);
+                    Av1V3Mv seed = {0, 0};
+                    if (bc > 0 && ((valid_mask >> (idx - 1u)) & 1u)) seed = me->mv[idx - 1u];
+                    else if (br > 0 && ((valid_mask >> (idx - 4u)) & 1u)) seed = me->mv[idx - 4u];
+                    me->mv[idx] = av1v3_search_mv_win(ws->sy, 16, ref_y, lx0, ly0, seed, ac_q,
+                                                      allow_hp, enable_subpel, nullptr);
+                    me->blk_valid[idx] = 1u;
+                    valid_mask |= (1u << idx);
+                    fence_memory();
+                    me->blk_tok[idx] = sb_seq;
+                }
+            }
+        }
+    }
+    fence_memory();
+    me->ack_seq = sb_seq;
+    fence_memory();
+}
 
 static void run_worker_writer() {
     const uint32_t width = get_arg_val<uint32_t>(ARG_WIDTH);
@@ -57,6 +133,10 @@ static void run_worker_writer() {
 
     cb_reserve_back(10, 1);
     auto *ws = reinterpret_cast<WorkerWriterScratch *>(get_write_ptr(10));
+    cb_wait_front(9, 1);
+    invalidate_l1_cache();
+    auto *me = reinterpret_cast<Av1MeHandoff *>(get_read_ptr(9));
+    cb_pop_front(9, 1);
 
     const uint32_t t_cols = av1enc_tile_cols(sb_cols);
     const uint32_t t_rows = av1enc_tile_rows(sb_rows);
@@ -91,6 +171,22 @@ static void run_worker_writer() {
                     uint32_t my_wf = wf_idx++;
                     if ((my_wf % num_workers) != rank) continue;
 
+                    const uint32_t sb_idx = sby * sb_cols + sbx;
+                    if (is_inter) {
+                        const uint32_t sb_seq = (tag << 12) | (sb_idx + 1u);
+                        bool got_req = false;
+                        for (;;) {
+                            invalidate_l1_cache();
+                            if (me->req_seq == sb_seq) { got_req = true; break; }
+                            if (cb_pages_available_at_front(8, 1)) break;
+                            asm volatile("nop");
+                        }
+                        if (got_req) {
+                            invalidate_l1_cache();
+                            run_brisc_pre_me(me, sb_seq, ws);
+                        }
+                    }
+
                     cb_wait_front(8, 1);
                     invalidate_l1_cache();
                     uint32_t src_addr = get_read_ptr(8);
@@ -101,7 +197,6 @@ static void run_worker_writer() {
                         continue;
                     }
 
-                    const uint32_t sb_idx = sby * sb_cols + sbx;
                     const uint32_t base_page = sb_idx * SB_SLOT_PAGES;
                     rec->ready = 0u;
                     fence_memory();

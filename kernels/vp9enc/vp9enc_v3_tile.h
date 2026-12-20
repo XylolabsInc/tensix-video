@@ -592,7 +592,7 @@ static __attribute__((noinline, optimize("Os"))) Vp9V3Mv vp9v3_search_mv_win(
 }
 
 /* Exact VP9 Spec §8.8.1 1D loop filter edge (kind: 0=4-tap, 1=8-tap). */
-static __attribute__((noinline, optimize("Os"))) void vp9v3_filter_edge_1d(
+static __attribute__((noinline, optimize("O2"))) void vp9v3_filter_edge_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh, int kind)
 {
     int p0 = q[-step], q0 = q[0];

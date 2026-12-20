@@ -5,7 +5,6 @@
 #pragma GCC optimize("O2")
 
 #if defined(VP9ENC_ROLE_WORKER)
-#define VP9ENC_NO_MC_ME
 #define VP9ENC_NO_TILE_WRITER
 #elif defined(VP9ENC_ROLE_BOOL)
 #define VP9ENC_NO_MC_ME
@@ -35,12 +34,81 @@ struct alignas(64) WorkerWriterScratch {
 
 static_assert(sizeof(WorkerWriterScratch) <= 16384u, "WorkerWriterScratch exceeds CB 10");
 
+static __attribute__((noinline, optimize("Os"))) void run_brisc_pre_me(
+    Vp9MeHandoff *me, uint32_t sb_seq)
+{
+    if (me->cancel_seq == sb_seq) {
+        me->ack_seq = sb_seq;
+        fence_memory();
+        return;
+    }
+    const auto *src_y = reinterpret_cast<const uint8_t *>(me->src_y_addr);
+    const auto *ref_y = reinterpret_cast<const uint8_t *>(me->ref_y_addr);
+    const uint32_t mi_rows = me->mi_rows, mi_cols = me->mi_cols;
+    const uint32_t sbx = me->sbx, sby = me->sby;
+    const uint32_t ac_q = me->ac_q, lambda = me->lambda;
+    const int allow_hp = me->allow_hp, enable_subpel = me->enable_subpel;
+
+    if (sby * 8u + 8u <= mi_rows && sbx * 8u + 8u <= mi_cols &&
+        vp9_sse_zero_rect(src_y, ref_y, 0u, 0u, 64u) <= lambda * 200u) {
+        for (unsigned i = 0u; i < 16u; ++i) me->blk_valid[i] = 0u;
+        fence_memory();
+        for (unsigned i = 0u; i < 16u; ++i) me->blk_tok[i] = sb_seq;
+        fence_memory();
+        me->ack_seq = sb_seq;
+        fence_memory();
+        return;
+    }
+
+    uint32_t valid_mask = 0u;
+    for (unsigned qy = 0u; qy < 2u; ++qy) {
+        for (unsigned qx = 0u; qx < 2u; ++qx) {
+            bool skip32 = (sby * 8u + qy * 4u + 4u <= mi_rows && sbx * 8u + qx * 4u + 4u <= mi_cols &&
+                           vp9_sse_zero_rect(src_y, ref_y, qx * 32u, qy * 32u, 32u) <= lambda * 60u);
+            for (unsigned hy = 0u; hy < 2u; ++hy) {
+                for (unsigned hx = 0u; hx < 2u; ++hx) {
+                    unsigned br = qy * 2u + hy, bc = qx * 2u + hx;
+                    unsigned idx = br * 4u + bc;
+                    invalidate_l1_cache();
+                    if (me->cancel_seq == sb_seq) {
+                        fence_memory();
+                        me->ack_seq = sb_seq;
+                        fence_memory();
+                        return;
+                    }
+                    if (skip32 || sby * 8u + br * 2u + 1u >= mi_rows || sbx * 8u + bc * 2u + 1u >= mi_cols ||
+                        vp9_sse_zero_rect(src_y, ref_y, bc * 16u, br * 16u, 16u) <= lambda * 75u) {
+                        me->blk_valid[idx] = 0u;
+                        fence_memory();
+                        me->blk_tok[idx] = sb_seq;
+                        continue;
+                    }
+                    Vp9V3Mv seed = {0, 0};
+                    if (bc > 0u && ((valid_mask >> (idx - 1u)) & 1u)) seed = me->mv[idx - 1u];
+                    else if (br > 0u && ((valid_mask >> (idx - 4u)) & 1u)) seed = me->mv[idx - 4u];
+                    me->mv[idx] = vp9v3_search_mv_win(src_y, ref_y, bc * 16u, br * 16u,
+                                                      16u, 16u, seed, ac_q, allow_hp, enable_subpel);
+                    me->blk_valid[idx] = 1u;
+                    valid_mask |= (1u << idx);
+                    fence_memory();
+                    me->blk_tok[idx] = sb_seq;
+                }
+            }
+        }
+    }
+    fence_memory();
+    me->ack_seq = sb_seq;
+    fence_memory();
+}
+
 static void run_worker_writer() {
     const uint32_t width = get_arg_val<uint32_t>(ARG_WIDTH);
     const uint32_t height = get_arg_val<uint32_t>(ARG_HEIGHT);
     const uint32_t tag = get_arg_val<uint32_t>(ARG_TAG);
     const uint32_t rank = get_arg_val<uint32_t>(ARG_RANK);
-    const uint32_t num_workers = get_arg_val<uint32_t>(ARG_NUM_WORKERS);
+    const uint32_t num_workers = get_arg_val<uint32_t>(ARG_NUM_WORKERS) & 0xffffu;
+    if (rank >= num_workers) return;
+    const uint32_t is_key = get_arg_val<uint32_t>(ARG_IS_KEY);
 
     const uint32_t sb_cols = (((width + 7u) >> 3) + 7u) >> 3;
     const uint32_t sb_rows = (((height + 7u) >> 3) + 7u) >> 3;
@@ -60,6 +128,10 @@ static void run_worker_writer() {
 
     cb_reserve_back(10, 1);
     auto *ws = reinterpret_cast<WorkerWriterScratch *>(get_write_ptr(10));
+    cb_wait_front(9, 1);
+    invalidate_l1_cache();
+    auto *me = reinterpret_cast<Vp9MeHandoff *>(get_read_ptr(9));
+    cb_pop_front(9, 1);
 
     const uint32_t l2tc = vp9v3_log2_tile_cols(sb_cols);
     const uint32_t ntc = 1u << l2tc;
@@ -81,6 +153,22 @@ static void run_worker_writer() {
             uint32_t my_wf = wf_idx++;
             if ((my_wf % sub_workers) != sub_rank) continue;
 
+            const uint32_t sb_idx = sby * sb_cols + sbx;
+            if (!is_key) {
+                const uint32_t sb_seq = (tag << 12) | (sb_idx + 1u);
+                bool got_req = false;
+                for (;;) {
+                    invalidate_l1_cache();
+                    if (me->req_seq == sb_seq) { got_req = true; break; }
+                    if (cb_pages_available_at_front(8, 1)) break;
+                    asm volatile("nop");
+                }
+                if (got_req) {
+                    invalidate_l1_cache();
+                    run_brisc_pre_me(me, sb_seq);
+                }
+            }
+
             cb_wait_front(8, 1);
             invalidate_l1_cache();
             uint32_t src_addr = get_read_ptr(8);
@@ -91,7 +179,6 @@ static void run_worker_writer() {
                 continue;
             }
 
-            const uint32_t sb_idx = sby * sb_cols + sbx;
             const uint32_t base_page = sb_idx * SB_SLOT_PAGES;
             rec->ready = 0u;
             fence_memory();

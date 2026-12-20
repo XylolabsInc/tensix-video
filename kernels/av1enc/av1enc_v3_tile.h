@@ -584,7 +584,7 @@ static inline uint32_t av1v3_iabs(int d) {
     return (uint32_t)((d ^ m) - m);
 }
 
-static __attribute__((noinline, optimize("O2"))) uint32_t av1v3_sad_int_bounded(
+static __attribute__((noinline, optimize("Os"))) uint32_t av1v3_sad_int_bounded(
     const uint8_t *sy, int N, const uint8_t *rw_y, int lx0, int ly0,
     int dx, int dy, uint32_t limit = ~0u)
 {
@@ -603,7 +603,7 @@ static __attribute__((noinline, optimize("O2"))) uint32_t av1v3_sad_int_bounded(
     return sad;
 }
 
-static __attribute__((noinline, optimize("O2"))) uint32_t av1v3_sad_bilin_bounded(
+static __attribute__((noinline, optimize("Os"))) uint32_t av1v3_sad_bilin_bounded(
     const uint8_t *sy, int N, const uint8_t *rw_y, int lx0, int ly0,
     int mv_x, int mv_y, uint32_t limit = ~0u)
 {
@@ -755,15 +755,52 @@ static inline void av1v3_lf_filter4_1d(uint8_t *q, int step, int limit, int blim
 
 static inline unsigned av1v3_cdef_log2(unsigned v) { unsigned r = 0; while (v > 1u) { v >>= 1; ++r; } return r; }
 static inline int av1v3_cdef_constrain(int diff, unsigned str, unsigned sh) {
-    if (!str) return 0;
-    int s = diff < 0 ? -1 : 1, a = diff < 0 ? -diff : diff;
+    int a = diff < 0 ? -diff : diff;
     int v = (int)str - (a >> sh);
-    if (v < 0) v = 0;
-    return s * (a < v ? a : v);
+    if (v <= 0) return 0;
+    int m = a < v ? a : v;
+    return diff < 0 ? -m : m;
+}
+
+static __attribute__((noinline, optimize("Os"))) void av1v3_cdef_filter_edge(
+    const uint8_t *sp, int ss, uint8_t *dp, int ds,
+    int gx0, int gy0, int pw, int ph, int side,
+    unsigned dir, unsigned pri, unsigned sec, unsigned psh, unsigned ssh, int pw0, int pw1)
+{
+    static const int8_t offsets[8][2][2] = {
+        {{1, -1}, {2, -2}}, {{1, 0}, {2, -1}}, {{1, 0}, {2, 0}}, {{1, 0}, {2, 1}},
+        {{1, 1}, {2, 2}}, {{0, 1}, {1, 2}}, {{0, 1}, {0, 2}}, {{0, 1}, {-1, 2}}
+    };
+    unsigned ptaps[2] = { (unsigned)pw0, (unsigned)pw1 };
+    for (int ly = 0; ly < side; ++ly) {
+        for (int lx = 0; lx < side; ++lx) {
+            int val = sp[ly * ss + lx], lo = val, hi = val, sum = 0;
+            for (int sd = -2; sd <= 2; sd += 2) {
+                unsigned dd = (dir + (unsigned)sd) & 7u;
+                unsigned st = sd ? sec : pri, sh = sd ? ssh : psh;
+                if (!st) continue;
+                for (unsigned tap = 0u; tap < 2u; ++tap) {
+                    unsigned wt = sd ? (2u - tap) : ptaps[tap];
+                    for (int sg = -1; sg <= 1; sg += 2) {
+                        int dx_o = sg * offsets[dd][tap][0], dy_o = sg * offsets[dd][tap][1];
+                        int gx = gx0 + lx + dx_o, gy = gy0 + ly + dy_o;
+                        if (gx < 0 || gx >= pw || gy < 0 || gy >= ph) continue;
+                        int nb = sp[(ly + dy_o) * ss + (lx + dx_o)];
+                        if (nb < lo) lo = nb;
+                        if (nb > hi) hi = nb;
+                        sum += (int)wt * av1v3_cdef_constrain(nb - val, st, sh);
+                    }
+                }
+            }
+            int out = val + ((8 + sum - (sum < 0)) >> 4);
+            if (out < lo) out = lo; else if (out > hi) out = hi;
+            dp[ly * ds + lx] = (uint8_t)out;
+        }
+    }
 }
 
 /* Filter one 8x8 luma + 4x4 U/V block with CDEF (sp_* point to top-left pixel with 2px halo!). */
-static __attribute__((noinline, optimize("Os"))) void av1v3_cdef_filter_8x8(
+static __attribute__((noinline, optimize("O2"))) void av1v3_cdef_filter_8x8(
     const uint8_t *sy, int sy_stride, uint8_t *dy, int dy_stride,
     const uint8_t *su, int su_stride, uint8_t *du, int du_stride,
     const uint8_t *sv, int sv_stride, uint8_t *dv, int dv_stride,
@@ -817,37 +854,55 @@ static __attribute__((noinline, optimize("Os"))) void av1v3_cdef_filter_8x8(
         unsigned damp = 5u - sub;
         unsigned psh = damp - (av1v3_cdef_log2(pri) < damp ? av1v3_cdef_log2(pri) : damp);
         unsigned ssh = damp - (av1v3_cdef_log2(sec) < damp ? av1v3_cdef_log2(sec) : damp);
-        unsigned ptaps[2] = { 4u - (pri & 1u), 2u + (pri & 1u) };
+        int pw0 = (int)(4u - (pri & 1u)), pw1 = (int)(2u + (pri & 1u));
         int pw = w >> sub, ph = h >> sub, side = 8 >> sub;
         const uint8_t *sp = (pl == 0u) ? sy : (pl == 1u) ? su : sv;
         int ss = (pl == 0u) ? sy_stride : (pl == 1u) ? su_stride : sv_stride;
         uint8_t *dp = (pl == 0u) ? dy : (pl == 1u) ? du : dv;
         int ds = (pl == 0u) ? dy_stride : (pl == 1u) ? du_stride : dv_stride;
         int gx0 = bx >> sub, gy0 = by >> sub;
-        for (int ly = 0; ly < side; ++ly) {
-            for (int lx = 0; lx < side; ++lx) {
-                int val = sp[ly * ss + lx], lo = val, hi = val, sum = 0;
-                for (int sd = -2; sd <= 2; sd += 2) {
-                    unsigned dd = (dir + (unsigned)sd) & 7u;
-                    unsigned st = sd ? sec : pri, sh = sd ? ssh : psh;
-                    if (!st) continue;
-                    for (unsigned tap = 0u; tap < 2u; ++tap) {
-                        unsigned wt = sd ? (2u - tap) : ptaps[tap];
-                        for (int sg = -1; sg <= 1; sg += 2) {
-                            int dx_o = sg * offsets[dd][tap][0], dy_o = sg * offsets[dd][tap][1];
-                            int gx = gx0 + lx + dx_o, gy = gy0 + ly + dy_o;
-                            if (gx < 0 || gx >= pw || gy < 0 || gy >= ph) continue;
-                            int nb = sp[(ly + dy_o) * ss + (lx + dx_o)];
-                            if (nb < lo) lo = nb;
-                            if (nb > hi) hi = nb;
-                            sum += (int)wt * av1v3_cdef_constrain(nb - val, st, sh);
+        if (gx0 >= 2 && gx0 + side + 2 <= pw && gy0 >= 2 && gy0 + side + 2 <= ph) {
+            /* Interior fast path: hoisted byte stride deltas, zero bounds checks, shift-add weights. */
+            const unsigned dm = (dir - 2u) & 7u, dp_d = (dir + 2u) & 7u;
+            const int o_p0 = offsets[dir][0][1] * ss + offsets[dir][0][0];
+            const int o_p1 = offsets[dir][1][1] * ss + offsets[dir][1][0];
+            const int o_m0 = offsets[dm][0][1] * ss + offsets[dm][0][0];
+            const int o_m1 = offsets[dm][1][1] * ss + offsets[dm][1][0];
+            const int o_q0 = offsets[dp_d][0][1] * ss + offsets[dp_d][0][0];
+            const int o_q1 = offsets[dp_d][1][1] * ss + offsets[dp_d][1][0];
+            const int so[4] = { o_m0, o_q0, o_m1, o_q1 };
+            for (int ly = 0; ly < side; ++ly) {
+                const uint8_t *sr = sp + ly * ss;
+                uint8_t *dr = dp + ly * ds;
+                for (int lx = 0; lx < side; ++lx) {
+                    const uint8_t *p = sr + lx;
+                    int val = *p, lo = val, hi = val, sum = 0;
+                    if (pri) {
+                        int a0 = p[-o_p0], a1 = p[o_p0], b0 = p[-o_p1], b1 = p[o_p1];
+                        if (a0 < lo) lo = a0; else if (a0 > hi) hi = a0;
+                        if (a1 < lo) lo = a1; else if (a1 > hi) hi = a1;
+                        if (b0 < lo) lo = b0; else if (b0 > hi) hi = b0;
+                        if (b1 < lo) lo = b1; else if (b1 > hi) hi = b1;
+                        sum += pw0 * (av1v3_cdef_constrain(a0 - val, pri, psh) + av1v3_cdef_constrain(a1 - val, pri, psh))
+                             + pw1 * (av1v3_cdef_constrain(b0 - val, pri, psh) + av1v3_cdef_constrain(b1 - val, pri, psh));
+                    }
+                    if (sec) {
+                        for (int k = 0; k < 4; ++k) {
+                            int o = so[k];
+                            int c0 = p[-o], c1 = p[o];
+                            if (c0 < lo) lo = c0; else if (c0 > hi) hi = c0;
+                            if (c1 < lo) lo = c1; else if (c1 > hi) hi = c1;
+                            int cs = av1v3_cdef_constrain(c0 - val, sec, ssh) + av1v3_cdef_constrain(c1 - val, sec, ssh);
+                            sum += (k < 2) ? (cs << 1) : cs;
                         }
                     }
+                    int out = val + ((8 + sum - (sum < 0)) >> 4);
+                    if (out < lo) out = lo; else if (out > hi) out = hi;
+                    dr[lx] = (uint8_t)out;
                 }
-                int out = val + ((8 + sum - (sum < 0)) >> 4);
-                if (out < lo) out = lo; else if (out > hi) out = hi;
-                dp[ly * ds + lx] = (uint8_t)out;
             }
+        } else {
+            av1v3_cdef_filter_edge(sp, ss, dp, ds, gx0, gy0, pw, ph, side, dir, pri, sec, psh, ssh, pw0, pw1);
         }
     }
 }

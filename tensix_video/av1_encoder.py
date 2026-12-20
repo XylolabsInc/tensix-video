@@ -23,7 +23,7 @@ SB_SLOT_BYTES = 20480
 CDF_PAGES = 6
 EC_BODY_BYTES = 131072
 TILE_STAGE_BYTES = 131072
-MAX_TILES = 8
+MAX_TILES = 16
 WORKER_SCRATCH_BYTES = 65536
 EC_SCRATCH_BYTES = 32768
 L1_MARGIN = 16 * 1024
@@ -225,10 +225,10 @@ class AV1Encoder:
         self.sb_rows = ((height // 16) + 3) // 4
         self.total_sbs = self.sb_cols * self.sb_rows
 
-        t_cols_log2 = 2 if self.sb_cols >= 12 else 0
+        t_cols_log2 = 2 if self.sb_cols >= 12 else (1 if self.sb_cols >= 6 else 0)
         tw = (self.sb_cols + (1 << t_cols_log2) - 1) >> t_cols_log2
         t_cols = (self.sb_cols + tw - 1) // tw
-        t_rows_log2 = 1 if self.sb_rows >= 4 else 0
+        t_rows_log2 = 2 if self.sb_rows >= 12 else (1 if self.sb_rows >= 4 else 0)
         th = (self.sb_rows + (1 << t_rows_log2) - 1) >> t_rows_log2
         t_rows = (self.sb_rows + th - 1) // th
         num_tiles = t_cols * t_rows

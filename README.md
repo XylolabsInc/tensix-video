@@ -17,9 +17,11 @@
   <a href="libtensixvideo/README.md">libtensixvideo (FFmpeg 9.1)</a>
 </p>
 
-Runs VP9, H.264, HEVC, and AV1 decode and encode on Tenstorrent Tensix cores via TT-Metalium and TT-NN (`ttnn` 0.81.1 / `ttsim` 1.12.1). Bitstream parsing, prediction, transforms, quantization, and loop filters run on device; the host handles container I/O and buffer transfers only.
+Runs VP9, H.264, HEVC, and AV1 decode and encode on Tenstorrent Tensix cores via TT-Metalium and TT-NN (`ttnn` 0.83.0 on Blackhole p300c / `ttsim` 1.12.1). Bitstream parsing, prediction, transforms, quantization, and loop filters run on device; the host handles container I/O and buffer transfers only.
 
 ## Codec status
+
+All eight decoders and encoders pass bit-exact checks on Tenstorrent Blackhole p300c (`11x10` Tensix grid, TT-NN 0.83.0).
 
 | Codec | Decode | Encode | Hardware |
 |---|---|---|---|

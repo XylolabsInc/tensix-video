@@ -1649,42 +1649,48 @@ static void run_worker_reader() {
                     ws->nb.has_ar  = (sby > sy0 && sbx + 1u < sx1);
                     ws->al_y = ws->al_u = ws->al_v = 128u;
 
-                    if (sby > sy0) {
-                        noc_async_read_page((sb_idx - sb_cols) * SB_SLOT_PAGES, rec_acc, l1_addr(ws->dma_page));
+                    /* Batch up to 4 neighbor Page 0 reads into ws->u.dma_strip (6144 B, unused before read_sb_source). */
+                    uint8_t *nb_pages = reinterpret_cast<uint8_t *>(ws->u.dma_strip);
+                    const bool want_abv = (sby > sy0);
+                    const bool want_lft = (sbx > sx0);
+                    const bool want_al  = (sby > sy0 && sbx > sx0);
+                    const bool want_ar  = (is_inter && sby > sy0 && sbx + 1u < sx1);
+                    if (want_abv)
+                        noc_async_read_page((sb_idx - sb_cols) * SB_SLOT_PAGES, rec_acc, l1_addr(nb_pages + 0u * PAGE_BYTES));
+                    if (want_lft)
+                        noc_async_read_page((sb_idx - 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(nb_pages + 1u * PAGE_BYTES));
+                    if (want_al)
+                        noc_async_read_page((sb_idx - sb_cols - 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(nb_pages + 2u * PAGE_BYTES));
+                    if (want_ar)
+                        noc_async_read_page((sb_idx - sb_cols + 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(nb_pages + 3u * PAGE_BYTES));
+                    if (want_abv || want_lft || want_al || want_ar) {
                         noc_async_read_barrier();
                         invalidate_l1_cache();
-                        const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(ws->dma_page);
+                    }
+                    if (want_abv) {
+                        const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(nb_pages + 0u * PAGE_BYTES);
                         memcpy(ws->abv_y, nr->bottom_y, 64u);
                         memcpy(ws->abv_u, nr->bottom_u, 32u);
                         memcpy(ws->abv_v, nr->bottom_v, 32u);
                         for (int r = 0; r < 3; ++r)
                             for (int c = 0; c < 8; ++c) ws->nb.abv[r][c] = nr->mi[5 + r][c];
                     }
-                    if (sbx > sx0) {
-                        noc_async_read_page((sb_idx - 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(ws->dma_page));
-                        noc_async_read_barrier();
-                        invalidate_l1_cache();
-                        const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(ws->dma_page);
+                    if (want_lft) {
+                        const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(nb_pages + 1u * PAGE_BYTES);
                         memcpy(ws->lft_y, nr->right_y, 64u);
                         memcpy(ws->lft_u, nr->right_u, 32u);
                         memcpy(ws->lft_v, nr->right_v, 32u);
                         for (int r = 0; r < 8; ++r)
                             for (int c = 0; c < 3; ++c) ws->nb.lft[r][c] = nr->mi[r][5 + c];
                     }
-                    if (sby > sy0 && sbx > sx0) {
-                        noc_async_read_page((sb_idx - sb_cols - 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(ws->dma_page));
-                        noc_async_read_barrier();
-                        invalidate_l1_cache();
-                        const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(ws->dma_page);
+                    if (want_al) {
+                        const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(nb_pages + 2u * PAGE_BYTES);
                         ws->al_y = nr->bottom_y[63]; ws->al_u = nr->bottom_u[31]; ws->al_v = nr->bottom_v[31];
                         for (int r = 0; r < 3; ++r)
                             for (int c = 0; c < 3; ++c) ws->nb.al[r][c] = nr->mi[5 + r][5 + c];
                     }
-                    if (is_inter && sby > sy0 && sbx + 1u < sx1) {
-                        noc_async_read_page((sb_idx - sb_cols + 1u) * SB_SLOT_PAGES, rec_acc, l1_addr(ws->dma_page));
-                        noc_async_read_barrier();
-                        invalidate_l1_cache();
-                        const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(ws->dma_page);
+                    if (want_ar) {
+                        const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(nb_pages + 3u * PAGE_BYTES);
                         ws->nb.ar = nr->mi[7][0];
                     }
 

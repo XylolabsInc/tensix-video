@@ -21,7 +21,7 @@ DMA_ALIGNMENT = 64
 STACK = 16384
 WORKER_SCRATCH = 245760
 DEBLOCK_SCRATCH = 81920
-MAX_SLICES = 5
+MAX_SLICES = 15
 RUNTIME_SLOTS = 28
 INCLUDE_RE = re.compile(r'^\s*#include\s+"([^"]+)"\s*$')
 
@@ -103,7 +103,9 @@ class HEVCEncoder:
 
     def __init__(self, width: int, height: int, *, qp: int = 26, target_bps: int = 0,
                  fps: tuple[int, int] | None = None, fps_num: int = 30000, fps_den: int = 1001,
-                 gop: int = 32, device=None, reconstruction: bool = False):
+                 gop: int = 32, device=None, reconstruction: bool = False,
+                 num_slices: int | None = None,
+                 core_coords: list[tuple[int, int]] | None = None):
         if fps is not None:
             fps_num, fps_den = fps
         if width <= 0 or height <= 0 or width % 2 or height % 2 or width > 1920 or height > 1088:
@@ -114,10 +116,17 @@ class HEVCEncoder:
             raise ValueError("invalid rate control or frame rate parameters")
         if gop < 1 or gop > 128:
             raise ValueError("GOP must lie in 1..128")
+        if num_slices is not None and (
+            not isinstance(num_slices, int) or isinstance(num_slices, bool)
+            or not 1 <= num_slices <= MAX_SLICES
+        ):
+            raise ValueError(f"num_slices must be in 1..{MAX_SLICES}")
 
+        import torch
         import ttnn
         from kernels.hevcenc.program import program_image
 
+        self._torch = torch
         self._tt = ttnn
         self._width = width
         self._height = height
@@ -148,13 +157,27 @@ class HEVCEncoder:
         self._tag = 1
         self._failed = False
 
-        grid = self._device.compute_with_storage_grid_size()
-        gx, gy = int(grid.x), int(grid.y)
-        total_cores = gx * gy
-        if total_cores < 2:
-            raise ValueError("device grid needs at least 2 cores")
-        all_coords = [(x, y) for y in range(gy) for x in range(gx)]
-        want_slices = 5 if (self._rows >= 25 and total_cores >= 10) else 1
+        if core_coords is not None:
+            all_coords = [(int(x), int(y)) for x, y in core_coords]
+            total_cores = len(all_coords)
+            if total_cores < 2:
+                raise ValueError("core_coords needs at least 2 cores")
+        else:
+            grid = self._device.compute_with_storage_grid_size()
+            gx, gy = int(grid.x), int(grid.y)
+            total_cores = gx * gy
+            if total_cores < 2:
+                raise ValueError("device grid needs at least 2 cores")
+            all_coords = [(x, y) for y in range(gy) for x in range(gx)]
+
+        if num_slices is not None:
+            want_slices = num_slices
+        elif self._rows >= 25 and total_cores >= 10:
+            want_slices = min(12, max(5, min(self._rows // 5, total_cores // 8)))
+        elif self._rows >= 17 and total_cores >= 24:
+            want_slices = 4
+        else:
+            want_slices = 1
         self._slice_count = min(want_slices, self._rows, total_cores // 2)
         if self._slice_count < 1 or self._slice_count > MAX_SLICES:
             raise ValueError(f"slice count {self._slice_count} exceeds MAX_SLICES ({MAX_SLICES})")
@@ -198,12 +221,16 @@ class HEVCEncoder:
         self._deblock_reader_src = _inline_source(KERNELS / "deblock_reader.cpp")
         self._compute_src = (KERNELS / "compute.cpp").read_text()
 
-        self._records = self._unfiltered = self._recon = self._ref = None
+        self._source = self._records = self._unfiltered = self._recon = self._ref = None
         self._dmeta = self._completion = self._output = self._code = self._rc = None
+        self._src_pages = pages(self._picture_bytes, PAGE)
+        self._src_buf = np.zeros(self._src_pages * PAGE, dtype=np.uint8)
+        self._src_torch = self._torch.from_numpy(self._src_buf).view(self._torch.uint32).reshape(self._src_pages, PAGE // 4)
         try:
             words = np.zeros(self._code_pages * (TILE // 4), dtype="<u4")
             words[:len(code)] = np.asarray(code, dtype="<u4")
             self._code = self._upload_u32(words.reshape(-1, TILE // 4))
+            self._source = self._allocate(self._picture_bytes)
             self._records = self._upload_u32(np.zeros((SLOT * self._cols * self._rows // PAGE, PAGE // 4), dtype="<u4"))
             self._unfiltered = self._allocate(self._ctu_bytes)
             self._recon = self._allocate(self._ctu_bytes)
@@ -217,6 +244,37 @@ class HEVCEncoder:
             self._output = self._allocate(self._output_pages * PAGE)
             rc_init = pack("<qQIIII8I", 0, 0, self._init_qp, self._target_bps, 0, self._init_qp, *([0] * 8))
             self._rc = self._upload_bytes(rc_init)
+
+            self._ct = self._ct_args()
+            self._entropy_cbs = [
+                self._cb(self._entropy_grid, 8, ttnn.int32, SLOT + DMA_ALIGNMENT, 2 * (SLOT + DMA_ALIGNMENT)),
+                self._cb(self._entropy_grid, 10, ttnn.int32, STACK, STACK),
+                self._cb(self._entropy_grid, 11, ttnn.int32, 2 * DMA_ALIGNMENT, 2 * DMA_ALIGNMENT),
+            ]
+            self._worker_cbs = [
+                self._cb(self._worker_grid, 0, ttnn.int32, TILE, TILE),
+                self._cb(self._worker_grid, 3, ttnn.bfloat16, TILE // 2, TILE // 2),
+                self._cb(self._worker_grid, 4, ttnn.int32, 64, 64),
+                self._cb(self._worker_grid, 6, ttnn.int32, TILE, self._code_pages * TILE),
+                self._cb(self._worker_grid, 8, ttnn.int32, SLOT + DMA_ALIGNMENT, 2 * (SLOT + DMA_ALIGNMENT)),
+                self._cb(self._worker_grid, 9, ttnn.int32, STACK, STACK),
+                self._cb(self._worker_grid, 10, ttnn.int32, STACK, STACK),
+                self._cb(self._worker_grid, 11, ttnn.int32, WORKER_SCRATCH + DMA_ALIGNMENT, WORKER_SCRATCH + DMA_ALIGNMENT),
+                self._cb(self._worker_grid, 16, ttnn.int32, TILE, TILE),
+            ]
+            self._all_pass1_cbs = [*self._worker_cbs, *self._entropy_cbs]
+            math = ttnn.ComputeConfigDescriptor(math_approx_mode=False, fp32_dest_acc_en=True)
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            modes[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            math.unpack_to_dest_mode = modes
+            self._compute_desc = self._kernel(
+                self._compute_src, self._worker_grid, [self._code_pages], ttnn.RuntimeArgs(), math
+            )
+            self._deblock_cbs = [
+                self._cb(self._deblock_grid, 9, ttnn.int32, STACK, STACK),
+                self._cb(self._deblock_grid, 11, ttnn.int32, DEBLOCK_SCRATCH + DMA_ALIGNMENT,
+                         DEBLOCK_SCRATCH + DMA_ALIGNMENT),
+            ]
         except BaseException:
             self.close()
             raise
@@ -243,30 +301,43 @@ class HEVCEncoder:
         return self._upload_u32(np.frombuffer(padded, dtype="<u4").reshape(count, PAGE // 4))
 
     def _download(self, tensor) -> bytes:
-        return tensor.cpu().to_numpy().astype("<u4", copy=False).tobytes()
+        return np.ascontiguousarray(tensor.cpu().to_numpy(), dtype="<u4").tobytes()
 
-    def _planes(self, raw: memoryview) -> bytearray:
+    def _download_u8(self, tensor) -> np.ndarray:
+        return np.ascontiguousarray(tensor.cpu().to_numpy(), dtype="<u4").view(np.uint8).ravel()
+
+    def _download_prefix(self, tensor, byte_size: int, total_pages: int) -> bytes:
+        need_pages = max(1, pages(byte_size, PAGE))
+        if total_pages > 64 and need_pages * 2 < total_pages:
+            sliced = self._tt.slice(tensor, [0, 0], [need_pages, PAGE // 4], [1, 1])
+            try:
+                return self._download(sliced)[:byte_size]
+            finally:
+                self._tt.deallocate(sliced)
+        return self._download(tensor)[:byte_size]
+
+    def _upload_source(self, raw: memoryview) -> None:
         if len(raw) != self._visible_bytes:
             raise ValueError(f"expected {self._visible_bytes} I420 bytes, got {len(raw)}")
-        out = bytearray(self._picture_bytes)
+        src_arr = np.frombuffer(raw, dtype=np.uint8)
         src = dst = 0
         for w, h, stride in self._layout:
-            for _ in range(h):
-                out[dst:dst + w] = raw[src:src + w]
-                src += w
-                dst += stride
-        return out
+            plane_dst = self._src_buf[dst:dst + h * stride].reshape(h, stride)
+            plane_dst[:, :w] = src_arr[src:src + h * w].reshape(h, w)
+            src += h * w
+            dst += h * stride
+        host = self._tt.from_torch(self._src_torch, dtype=self._tt.uint32, layout=self._tt.ROW_MAJOR_LAYOUT)
+        self._tt.copy_host_to_device_tensor(host, self._source)
 
-    def _visible_from_ctu(self, data: bytes) -> bytes:
-        out = bytearray(self._visible_bytes)
+    def _visible_from_ctu(self, raw_u8: np.ndarray) -> bytes:
+        out = np.empty(self._visible_bytes, dtype=np.uint8)
         src = dst = 0
         for (vw, vh, _), (_, ch, cstride) in zip(self._layout, self._ctu_layout):
-            for y in range(vh):
-                row_off = src + y * cstride
-                out[dst:dst + vw] = data[row_off:row_off + vw]
-                dst += vw
+            plane = raw_u8[src:src + ch * cstride].reshape(ch, cstride)
+            out[dst:dst + vh * vw].reshape(vh, vw)[:] = plane[:vh, :vw]
             src += ch * cstride
-        return bytes(out)
+            dst += vh * vw
+        return out.tobytes()
 
     def _base_args(self, stream_buf, recon_buf, *, is_p: bool, poc: int, workers: int, db_pass: int = 0) -> list[int]:
         return [
@@ -303,7 +374,7 @@ class HEVCEncoder:
 
     def _build_pass1(self, source, *, analyze: bool, is_p: bool, poc: int):
         tt = self._tt
-        ct = self._ct_args()
+        ct = self._ct
         workers = len(self._worker_coords)
 
         base_worker = self._base_args(source, self._unfiltered, is_p=is_p, poc=poc, workers=workers)
@@ -323,13 +394,8 @@ class HEVCEncoder:
 
         e_reader = self._kernel(self._entropy_reader_src, self._entropy_grid, ct, e_rt, tt.ReaderConfigDescriptor())
         e_writer = self._kernel(self._entropy_writer_src, self._entropy_grid, ct, e_rt2, tt.WriterConfigDescriptor())
-        entropy_cbs = [
-            self._cb(self._entropy_grid, 8, tt.int32, SLOT + DMA_ALIGNMENT, 2 * (SLOT + DMA_ALIGNMENT)),
-            self._cb(self._entropy_grid, 10, tt.int32, STACK, STACK),
-            self._cb(self._entropy_grid, 11, tt.int32, 2 * DMA_ALIGNMENT, 2 * DMA_ALIGNMENT),
-        ]
         if not analyze:
-            desc = tt.ProgramDescriptor(kernels=[e_reader, e_writer], semaphores=[], cbs=entropy_cbs)
+            desc = tt.ProgramDescriptor(kernels=[e_reader, e_writer], semaphores=[], cbs=self._entropy_cbs)
             return [self._output, self._records, self._unfiltered, self._completion,
                     self._code, self._ref, self._dmeta, self._rc], desc
 
@@ -352,27 +418,10 @@ class HEVCEncoder:
 
         reader = self._kernel(self._reader_src, self._worker_grid, ct, w_rt, tt.ReaderConfigDescriptor())
         writer = self._kernel(self._writer_src, self._worker_grid, ct, w_rt2, tt.WriterConfigDescriptor())
-        math = tt.ComputeConfigDescriptor(math_approx_mode=False, fp32_dest_acc_en=True)
-        modes = [tt.UnpackToDestMode.Default] * 64
-        modes[0] = tt.UnpackToDestMode.UnpackToDestFp32
-        math.unpack_to_dest_mode = modes
-        compute = self._kernel(self._compute_src, self._worker_grid, [self._code_pages], tt.RuntimeArgs(), math)
-
-        worker_cbs = [
-            self._cb(self._worker_grid, 0, tt.int32, TILE, TILE),
-            self._cb(self._worker_grid, 3, tt.bfloat16, TILE // 2, TILE // 2),
-            self._cb(self._worker_grid, 4, tt.int32, 64, 64),
-            self._cb(self._worker_grid, 6, tt.int32, TILE, self._code_pages * TILE),
-            self._cb(self._worker_grid, 8, tt.int32, SLOT + DMA_ALIGNMENT, 2 * (SLOT + DMA_ALIGNMENT)),
-            self._cb(self._worker_grid, 9, tt.int32, STACK, STACK),
-            self._cb(self._worker_grid, 10, tt.int32, STACK, STACK),
-            self._cb(self._worker_grid, 11, tt.int32, WORKER_SCRATCH + DMA_ALIGNMENT, WORKER_SCRATCH + DMA_ALIGNMENT),
-            self._cb(self._worker_grid, 16, tt.int32, TILE, TILE),
-        ]
         desc = tt.ProgramDescriptor(
-            kernels=[reader, writer, compute, e_reader, e_writer],
+            kernels=[reader, writer, self._compute_desc, e_reader, e_writer],
             semaphores=[],
-            cbs=[*worker_cbs, *entropy_cbs],
+            cbs=self._all_pass1_cbs,
         )
         buffers = [source, self._records, self._unfiltered, self._completion,
                    self._code, self._ref, self._dmeta, self._output, self._rc]
@@ -380,7 +429,6 @@ class HEVCEncoder:
 
     def _build_deblock(self, *, is_p: bool, poc: int, db_pass: int):
         tt = self._tt
-        ct = self._ct_args()
         n_db = len(self._deblock_coords)
         base_db = self._base_args(self._unfiltered, self._recon, is_p=is_p, poc=poc, workers=n_db, db_pass=db_pass)
         db_rt = tt.RuntimeArgs()
@@ -388,13 +436,8 @@ class HEVCEncoder:
             args = list(base_db)
             args[13] = rank
             db_rt[x][y] = args + [0] * (RUNTIME_SLOTS - len(args))
-        db_reader = self._kernel(self._deblock_reader_src, self._deblock_grid, ct, db_rt, tt.ReaderConfigDescriptor())
-        db_cbs = [
-            self._cb(self._deblock_grid, 9, tt.int32, STACK, STACK),
-            self._cb(self._deblock_grid, 11, tt.int32, DEBLOCK_SCRATCH + DMA_ALIGNMENT,
-                     DEBLOCK_SCRATCH + DMA_ALIGNMENT),
-        ]
-        desc = tt.ProgramDescriptor(kernels=[db_reader], semaphores=[], cbs=db_cbs)
+        db_reader = self._kernel(self._deblock_reader_src, self._deblock_grid, self._ct, db_rt, tt.ReaderConfigDescriptor())
+        desc = tt.ProgramDescriptor(kernels=[db_reader], semaphores=[], cbs=self._deblock_cbs)
         buffers = [self._unfiltered, self._records, self._recon, self._completion,
                    self._code, self._ref, self._dmeta, self._rc]
         return buffers, desc
@@ -411,10 +454,9 @@ class HEVCEncoder:
         mv = memoryview(raw).cast("B")
         poc = self._frame_idx % self._gop
         is_p = (poc != 0)
-        source = None
         try:
-            source = self._upload_bytes(self._planes(mv))
-            buffers, desc = self._build_pass1(source, analyze=True, is_p=is_p, poc=poc)
+            self._upload_source(mv)
+            buffers, desc = self._build_pass1(self._source, analyze=True, is_p=is_p, poc=poc)
             dev_s = self._run_op(buffers, desc)
             status, size, level, next_qp, used_qp, debt = unpack_from("<5Iq", self._download(self._completion))
             if status == 1 and size > 0:
@@ -424,7 +466,7 @@ class HEVCEncoder:
                 self._slice_cap_pages = new_cap_pages
                 self._output_pages = new_cap_pages * self._slice_count
                 self._output = self._allocate(self._output_pages * PAGE)
-                buffers, desc = self._build_pass1(source, analyze=False, is_p=is_p, poc=poc)
+                buffers, desc = self._build_pass1(self._source, analyze=False, is_p=is_p, poc=poc)
                 dev_s += self._run_op(buffers, desc)
                 status, size, level, next_qp, used_qp, debt = unpack_from("<5Iq", self._download(self._completion))
             if status == 3:
@@ -435,23 +477,21 @@ class HEVCEncoder:
                 raise RuntimeError(f"invalid HEVC encoder completion status={status} bytes={size}")
 
             db_v_bufs, db_v_desc = self._build_deblock(is_p=is_p, poc=poc, db_pass=0)
-            deblock_v_s = self._run_op(db_v_bufs, db_v_desc)
             db_h_bufs, db_h_desc = self._build_deblock(is_p=is_p, poc=poc, db_pass=1)
-            deblock_h_s = self._run_op(db_h_bufs, db_h_desc)
-            deblock_s = deblock_v_s + deblock_h_s
+            t_db = perf_counter()
+            self._tt.generic_op(db_v_bufs, db_v_desc)
+            self._tt.generic_op(db_h_bufs, db_h_desc)
+            self._tt.synchronize_device(self._device)
+            deblock_s = perf_counter() - t_db
+            deblock_v_s = deblock_s
+            deblock_h_s = 0.0
 
-            annex_b = self._download(self._output)[:size]
-            recon = self._visible_from_ctu(self._download(self._recon)) if self._return_recon else None
+            annex_b = self._download_prefix(self._output, size, self._output_pages)
+            recon = self._visible_from_ctu(self._download_u8(self._recon)) if self._return_recon else None
             self._ref, self._recon = self._recon, self._ref
         except BaseException:
             self._failed = True
             raise
-        finally:
-            if source is not None:
-                try:
-                    self._tt.deallocate(source)
-                except Exception:
-                    pass
 
         self._frame_idx += 1
         self._tag += 1
@@ -459,7 +499,7 @@ class HEVCEncoder:
                                 dev_s + deblock_s, deblock_s, deblock_v_s, deblock_h_s)
 
     def close(self) -> None:
-        for name in ("_records", "_unfiltered", "_recon", "_ref", "_dmeta",
+        for name in ("_source", "_records", "_unfiltered", "_recon", "_ref", "_dmeta",
                      "_completion", "_output", "_code", "_rc"):
             tensor = getattr(self, name, None)
             setattr(self, name, None)

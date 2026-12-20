@@ -9,6 +9,7 @@ from pathlib import Path
 from struct import pack, unpack_from
 from time import perf_counter_ns
 
+import numpy as np
 import torch
 import ttnn
 
@@ -93,6 +94,17 @@ def _upload_u32(words: torch.Tensor, device):
 
 def _read_u32(tensor):
     return ttnn.to_torch(ttnn.from_device(tensor)).view(torch.uint32).numpy()
+
+
+def _read_prefix_bytes(tensor, byte_size: int, total_pages: int) -> bytes:
+    need_pages = max(1, _ceil_pages(byte_size))
+    if total_pages > 64 and need_pages * 2 < total_pages:
+        sliced = ttnn.slice(tensor, [0, 0], [need_pages, PAGE_BYTES // 4], [1, 1])
+        try:
+            return _read_u32(sliced).tobytes()[:byte_size]
+        finally:
+            ttnn.deallocate(sliced)
+    return _read_u32(tensor).tobytes()[:byte_size]
 
 
 def _load_sources() -> tuple[str, str, str, str, str, list[int]]:
@@ -185,6 +197,8 @@ class VP9Encoder:
         enable_subpel: bool = True,
         enable_lf: bool = True,
         output_capacity: int | None = None,
+        max_workers: int | None = None,
+        core_coords: list[tuple[int, int]] | None = None,
     ):
         if not (2 <= width <= 1920 and 2 <= height <= 1088 and width % 2 == 0 and height % 2 == 0):
             raise ValueError(f"Unsupported dimensions {width}x{height}")
@@ -241,23 +255,41 @@ class VP9Encoder:
                 f"VP9 encoder tile column count {ntc} exceeds staging capacity {MAX_TILE_COLS}"
             )
 
-        grid = device.compute_with_storage_grid_size()
-        gx, gy = int(grid.x), int(grid.y)
-        total_cores = gx * gy
         min_cores = 2 * ntc
-        if total_cores < min_cores:
-            raise RuntimeError(
-                f"Device grid {gx}x{gy} needs at least {min_cores} cores for {ntc} tile column(s)"
-            )
-        all_coords = [(x, y) for y in range(gy) for x in range(gx)]
-        if ntc == 1:
-            self.bool_coords = [(gx - 1, gy - 1)]
-        elif gx >= 2 and gy >= ntc:
-            self.bool_coords = [(gx - 1, y) for y in range(ntc)]
-        else:
+        if core_coords is not None:
+            all_coords = [(int(x), int(y)) for x, y in core_coords]
+            total_cores = len(all_coords)
+            if total_cores < min_cores:
+                raise RuntimeError(
+                    f"core_coords needs at least {min_cores} cores for {ntc} tile column(s)"
+                )
             self.bool_coords = all_coords[-ntc:]
+        else:
+            grid = device.compute_with_storage_grid_size()
+            gx, gy = int(grid.x), int(grid.y)
+            total_cores = gx * gy
+            if total_cores < min_cores:
+                raise RuntimeError(
+                    f"Device grid {gx}x{gy} needs at least {min_cores} cores for {ntc} tile column(s)"
+                )
+            all_coords = [(x, y) for y in range(gy) for x in range(gx)]
+            if ntc == 1:
+                self.bool_coords = [(gx - 1, gy - 1)]
+            elif gx >= 2 and gy >= ntc:
+                self.bool_coords = [(gx - 1, y) for y in range(ntc)]
+            else:
+                self.bool_coords = all_coords[-ntc:]
         bool_set = set(self.bool_coords)
-        self.worker_coords = [c for c in all_coords if c not in bool_set]
+        avail_workers = [c for c in all_coords if c not in bool_set]
+        if max_workers is not None:
+            if not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers < 1:
+                raise ValueError("max_workers must be a positive integer")
+            worker_cap = min(len(avail_workers), max_workers)
+        elif self.total_sbs >= 400 and len(avail_workers) > 64:
+            worker_cap = 64
+        else:
+            worker_cap = len(avail_workers)
+        self.worker_coords = avail_workers[:worker_cap]
         self.num_workers = len(self.worker_coords)
         self.num_bool = len(self.bool_coords)
         self.worker_cores = _coords_to_range_set(self.worker_coords)
@@ -318,11 +350,14 @@ class VP9Encoder:
         rc_init_bytes[:24] = pack("<qqII", 0, 0, init_q, 0)
         rc_buf = torch.frombuffer(rc_init_bytes, dtype=torch.uint32).reshape(1, PAGE_BYTES // 4)
 
-        self.code = self.records = self.output = self.completion = self.tile_stage = None
+        self.source = self.code = self.records = self.output = self.completion = self.tile_stage = None
         self.unfilt = self.rc_state = self.probs_state = None
         self.pic_slots = [None, None, None]
         self.mi_slots = [None, None]
+        self._src_buf = np.zeros(self.recon_pages * PAGE_BYTES, dtype=np.uint8)
+        self._src_torch = torch.from_numpy(self._src_buf).view(torch.uint32).reshape(self.recon_pages, PAGE_BYTES // 4)
         try:
+            self.source = _allocate_u32([self.recon_pages, PAGE_BYTES // 4], device)
             self.code = _upload_u32(code_buf.reshape(-1, CODE_PAGE_BYTES // 4), device)
             self.records = _upload_u32(
                 torch.zeros([self.record_pages, PAGE_BYTES // 4], dtype=torch.uint32), device
@@ -340,6 +375,18 @@ class VP9Encoder:
             self.probs_state = _upload_u32(
                 torch.zeros([PROBS_PAGES, PAGE_BYTES // 4], dtype=torch.uint32), device
             )
+            proto_tensors = [
+                self.source, self.records, self.pic_slots[0], self.output, self.completion,
+                self.code, self.pic_slots[0], self.mi_slots[0], self.mi_slots[1],
+                self.unfilt, self.rc_state, self.tile_stage, self.probs_state,
+            ]
+            access = [ttnn.TensorAccessorArgs(t).get_compile_time_args() for t in proto_tensors]
+            flat, offsets = [], []
+            header_len = 1 + len(proto_tensors)
+            for field in access:
+                offsets.append(header_len + len(flat))
+                flat.extend(field)
+            self._ct = [self.code_pages, *offsets, *flat]
         except BaseException:
             self.close()
             raise
@@ -350,34 +397,37 @@ class VP9Encoder:
     def __exit__(self, *_exc) -> None:
         self.close()
 
-    def _pack_source(self, raw_i420: bytes) -> torch.Tensor:
-        padded = bytearray(_ceil_pages(self.picture_bytes) * PAGE_BYTES)
-        src = 0
-        dst = 0
+    def _upload_source(self, raw_i420: bytes) -> None:
+        src_arr = np.frombuffer(raw_i420, dtype=np.uint8)
+        src = dst = 0
         for w, h, stride in (
             (self.width, self.height, self.y_stride),
             (self.cw, self.ch, self.uv_stride),
             (self.cw, self.ch, self.uv_stride),
         ):
-            for _ in range(h):
-                padded[dst : dst + w] = raw_i420[src : src + w]
-                dst += stride
-                src += w
-        return torch.frombuffer(padded, dtype=torch.uint32).reshape(-1, PAGE_BYTES // 4)
+            self._src_buf[dst : dst + h * stride].reshape(h, stride)[:, :w] = (
+                src_arr[src : src + h * w].reshape(h, w)
+            )
+            dst += h * stride
+            src += h * w
+        host = ttnn.from_torch(self._src_torch, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_host_to_device_tensor(host, self.source)
 
     def _unpack_recon(self, raw_words) -> bytes:
-        raw = raw_words.tobytes()
-        out = bytearray()
-        off = 0
+        raw = np.ascontiguousarray(raw_words, dtype="<u4").view(np.uint8).ravel()
+        out = np.empty(self.visible_bytes, dtype=np.uint8)
+        src = dst = 0
         for w, h, stride in (
             (self.width, self.height, self.y_stride),
             (self.cw, self.ch, self.uv_stride),
             (self.cw, self.ch, self.uv_stride),
         ):
-            for _ in range(h):
-                out.extend(raw[off : off + w])
-                off += stride
-        return bytes(out)
+            out[dst : dst + h * w].reshape(h, w)[:] = (
+                raw[src : src + h * stride].reshape(h, stride)[:, :w]
+            )
+            src += h * stride
+            dst += h * w
+        return out.tobytes()
 
     def encode(self, raw_i420: bytes, *, force_key: bool = False, timed: bool = False) -> VP9EncodedFrame:
         self.tag += 1
@@ -394,9 +444,9 @@ class VP9Encoder:
         prev_mi_idx = 1 - self.mi_toggle
         cur_mi_idx = self.mi_toggle
 
-        source_t = _upload_u32(self._pack_source(raw_i420), self.device)
+        self._upload_source(raw_i420)
         tensors = [
-            source_t,
+            self.source,
             self.records,
             self.pic_slots[recon_slot],
             self.output,
@@ -410,135 +460,121 @@ class VP9Encoder:
             self.tile_stage,
             self.probs_state,
         ]
-        try:
-            access = [ttnn.TensorAccessorArgs(t).get_compile_time_args() for t in tensors]
-            flat, offsets = [], []
-            header_len = 1 + len(tensors)
-            for field in access:
-                offsets.append(header_len + len(flat))
-                flat.extend(field)
-            ct = [self.code_pages, *offsets, *flat]
+        ct = self._ct
+        common_rt = [
+            *(t.buffer_address() for t in tensors[:11]),
+            self.width,
+            self.height,
+            self.base_q_idx,
+            self.tag,
+        ]
+        tail_rt = [
+            self.num_workers,
+            self.output_pages,
+            self.wait_unit,
+            int(is_key),
+            int(use_prev_mvs),
+            self.flags,
+            self.target_bit_s & 0xFFFFFFFF,
+            (self.target_bit_s >> 32) & 0xFFFFFFFF,
+            self.fps_num,
+            self.fps_den,
+            frame_tag,
+            tensors[11].buffer_address(),
+            tensors[12].buffer_address(),
+        ]
 
-            common_rt = [
-                *(t.buffer_address() for t in tensors[:11]),
-                self.width,
-                self.height,
-                self.base_q_idx,
-                self.tag,
-            ]
-            tail_rt = [
-                self.num_workers,
-                self.output_pages,
-                self.wait_unit,
-                int(is_key),
-                int(use_prev_mvs),
-                self.flags,
-                self.target_bit_s & 0xFFFFFFFF,
-                (self.target_bit_s >> 32) & 0xFFFFFFFF,
-                self.fps_num,
-                self.fps_den,
-                frame_tag,
-                tensors[11].buffer_address(),
-                tensors[12].buffer_address(),
-            ]
+        def pad32(vals: list[int]) -> list[int]:
+            return [*vals, *([0] * (32 - len(vals)))]
 
-            def pad32(vals: list[int]) -> list[int]:
-                return [*vals, *([0] * (32 - len(vals)))]
+        w_rt = ttnn.RuntimeArgs()
+        for rank, (x, y) in enumerate(self.worker_coords):
+            w_rt[x][y] = pad32([*common_rt, rank, *tail_rt])
 
-            w_rt = ttnn.RuntimeArgs()
-            for rank, (x, y) in enumerate(self.worker_coords):
-                w_rt[x][y] = pad32([*common_rt, rank, *tail_rt])
+        b_rt = ttnn.RuntimeArgs()
+        for br, (bx, by) in enumerate(self.bool_coords):
+            b_rt[bx][by] = pad32([*common_rt, br, *tail_rt])
 
-            b_rt = ttnn.RuntimeArgs()
-            for br, (bx, by) in enumerate(self.bool_coords):
-                b_rt[bx][by] = pad32([*common_rt, br, *tail_rt])
+        w_reader = ttnn.KernelDescriptor(
+            kernel_source=self.w_reader_src,
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=self.worker_cores,
+            compile_time_args=ct,
+            runtime_args=w_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        w_writer = ttnn.KernelDescriptor(
+            kernel_source=self.w_writer_src,
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=self.worker_cores,
+            compile_time_args=ct,
+            runtime_args=w_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        b_reader = ttnn.KernelDescriptor(
+            kernel_source=self.b_reader_src,
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=self.bool_cores,
+            compile_time_args=ct,
+            runtime_args=b_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        b_writer = ttnn.KernelDescriptor(
+            kernel_source=self.b_writer_src,
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=self.bool_cores,
+            compile_time_args=ct,
+            runtime_args=b_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        )
 
-            w_reader = ttnn.KernelDescriptor(
-                kernel_source=self.w_reader_src,
-                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.worker_cores,
-                compile_time_args=ct,
-                runtime_args=w_rt,
-                config=ttnn.ReaderConfigDescriptor(),
+        desc = ttnn.ProgramDescriptor(
+            kernels=[w_writer, w_reader, b_writer, b_reader, self.compute_desc],
+            cbs=self.cbs,
+        )
+        if timed:
+            ttnn.synchronize_device(self.device)
+            t0 = perf_counter_ns()
+            ttnn.generic_op(tensors, desc)
+            ttnn.synchronize_device(self.device)
+            elapsed_ns = perf_counter_ns() - t0
+        else:
+            ttnn.generic_op(tensors, desc)
+            elapsed_ns = 0
+
+        comp = _read_u32(self.completion).tobytes()
+        status, frame_bytes, _comp_hdr, timeout_site, done_tag, chosen_q, chosen_lf = unpack_from("<7I", comp)
+        self.last_device_ticks = unpack_from("<I", comp, 44)[0]
+        if status == STATUS_TIMEOUT:
+            raise RuntimeError(f"VP9 encoder timeout site={timeout_site} tag={self.tag}")
+        if status != STATUS_OK or done_tag != self.tag:
+            raise RuntimeError(
+                f"VP9 encoder failed status={status} bytes={frame_bytes} tag={done_tag}/{self.tag}"
             )
-            w_writer = ttnn.KernelDescriptor(
-                kernel_source=self.w_writer_src,
-                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.worker_cores,
-                compile_time_args=ct,
-                runtime_args=w_rt,
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            b_reader = ttnn.KernelDescriptor(
-                kernel_source=self.b_reader_src,
-                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.bool_cores,
-                compile_time_args=ct,
-                runtime_args=b_rt,
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            b_writer = ttnn.KernelDescriptor(
-                kernel_source=self.b_writer_src,
-                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.bool_cores,
-                compile_time_args=ct,
-                runtime_args=b_rt,
-                config=ttnn.WriterConfigDescriptor(),
-            )
+        payload = _read_prefix_bytes(self.output, frame_bytes, self.output_pages)
+        recon = self._unpack_recon(_read_u32(self.pic_slots[recon_slot])) if self.return_recon else None
 
-            desc = ttnn.ProgramDescriptor(
-                kernels=[w_writer, w_reader, b_writer, b_reader, self.compute_desc],
-                cbs=self.cbs,
-            )
-            if timed:
-                ttnn.synchronize_device(self.device)
-                t0 = perf_counter_ns()
-                ttnn.generic_op(tensors, desc)
-                ttnn.synchronize_device(self.device)
-                elapsed_ns = perf_counter_ns() - t0
-            else:
-                ttnn.generic_op(tensors, desc)
-                elapsed_ns = 0
-
-            comp = _read_u32(self.completion).tobytes()
-            status, frame_bytes, _comp_hdr, timeout_site, done_tag, chosen_q, chosen_lf = unpack_from("<7I", comp)
-            self.last_device_ticks = unpack_from("<I", comp, 44)[0]
-            if status == STATUS_TIMEOUT:
-                raise RuntimeError(f"VP9 encoder timeout site={timeout_site} tag={self.tag}")
-            if status != STATUS_OK or done_tag != self.tag:
-                raise RuntimeError(
-                    f"VP9 encoder failed status={status} bytes={frame_bytes} tag={done_tag}/{self.tag}"
-                )
-            payload = _read_u32(self.output).tobytes()[:frame_bytes]
-            recon = self._unpack_recon(_read_u32(self.pic_slots[recon_slot])) if self.return_recon else None
-
-            self.last_slot = recon_slot
-            if is_key:
-                self.prev_mi_valid = False
-                self.mi_toggle = 0
-            else:
-                self.prev_mi_valid = True
-                self.mi_toggle = 1 - self.mi_toggle
-            self.frame_idx += 1
-            return VP9EncodedFrame(
-                payload=payload,
-                reconstruction=recon,
-                is_key=is_key,
-                qindex=chosen_q,
-                loop_filter_level=chosen_lf,
-                elapsed_ns=elapsed_ns,
-                device_ticks=self.last_device_ticks,
-            )
-        finally:
-            if source_t is not None:
-                try:
-                    ttnn.deallocate(source_t)
-                except Exception:
-                    pass
+        self.last_slot = recon_slot
+        if is_key:
+            self.prev_mi_valid = False
+            self.mi_toggle = 0
+        else:
+            self.prev_mi_valid = True
+            self.mi_toggle = 1 - self.mi_toggle
+        self.frame_idx += 1
+        return VP9EncodedFrame(
+            payload=payload,
+            reconstruction=recon,
+            is_key=is_key,
+            qindex=chosen_q,
+            loop_filter_level=chosen_lf,
+            elapsed_ns=elapsed_ns,
+            device_ticks=self.last_device_ticks,
+        )
 
     def close(self) -> None:
         for name in (
-            "tile_stage", "probs_state", "code", "records", "output",
+            "source", "tile_stage", "probs_state", "code", "records", "output",
             "completion", "unfilt", "rc_state",
         ):
             tensor = getattr(self, name, None)

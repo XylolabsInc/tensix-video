@@ -16,7 +16,7 @@ constexpr unsigned max_height = 1088;
 constexpr unsigned max_cols = max_width / 16;
 constexpr unsigned max_rows = max_height / 16;
 constexpr unsigned max_mbs = max_cols * max_rows;
-constexpr unsigned max_slices = 8;
+constexpr unsigned max_slices = 15;
 constexpr uint32_t ready_abort = 0xdeadbeefu;
 
 constexpr unsigned align_up(unsigned n, unsigned alignment) {

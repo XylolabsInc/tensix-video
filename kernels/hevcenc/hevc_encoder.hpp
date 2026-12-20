@@ -73,7 +73,7 @@ struct Picture {
     }
 };
 
-constexpr unsigned max_slices = 5;
+constexpr unsigned max_slices = 15;
 inline unsigned slice_count_for_rows(unsigned rows) {
     return rows >= 25u ? 5u : 1u;
 }

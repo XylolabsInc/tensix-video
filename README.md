@@ -10,6 +10,13 @@
 
 <h1 align="center">tensix-video</h1>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
+  <img src="https://img.shields.io/badge/language-C-007ec6" alt="Language C">
+  <a href="https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
+  <a href="#install-and-quick-start"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+</p>
+
 Decode and encode VP9, H.264, HEVC, and AV1 on Tenstorrent Tensix. After [installing the package and fetching the test streams](#install-and-quick-start), decode the VP9 sample.
 
 ```sh

@@ -31,12 +31,16 @@ enum Arg : unsigned {
     pic_fps_num = 18,
     pic_fps_den = 19,
     pic_init_qp = 20,
-    db_pass = 21,          // 0=vertical 8x8 edges (Pass 2A), 1=horizontal 8x8 edges (Pass 2B)
+    db_pass = 21,          // 0=vertical 8x8 edges (Pass 2A), 1=horizontal 8x8 edges (Pass 2B), 2=fused L1-to-L1 V+H
     slice_id = 22,         // 0..slice_count-1
     slice_count = 23,      // 1 (rows <= 24) or 5 (rows >= 25)
     slice_row0 = 24,       // inclusive first CTU row in this slice
     slice_row1 = 25,       // exclusive last CTU row in this slice
     slice_cap_pages = 26,  // per-slice page capacity in stream_buffer
+    db_prev_noc_x = 27,    // fused deblock: core (cy-1) physical NoC X
+    db_prev_noc_y = 28,    // fused deblock: core (cy-1) physical NoC Y
+    db_next_noc_x = 29,    // fused deblock: core (cy+1) physical NoC X
+    db_next_noc_y = 30,    // fused deblock: core (cy+1) physical NoC Y
 };
 
 constexpr unsigned record_cb = 8;

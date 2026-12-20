@@ -79,21 +79,56 @@ inline uint32_t satd_4x4_diff(const int d[16]) {
     return (s + 1u) >> 1;
 }
 
+__attribute__((noinline, optimize("O2")))
 inline uint32_t block_satd(const uint8_t *src, int src_stride, int bx, int by,
                            const uint8_t *pred, int pred_stride, int rw, int rh) {
     uint32_t total = 0;
-    int d[16];
     for (int y = 0; y < rh; y += 4) {
+        const uint8_t *sy0 = src + (by + y) * src_stride + bx;
+        const uint8_t *py0 = pred + y * pred_stride;
         for (int x = 0; x < rw; x += 4) {
-            for (int r = 0; r < 4; ++r) {
-                const uint8_t *sr = src + (by + y + r) * src_stride + (bx + x);
-                const uint8_t *pr = pred + (y + r) * pred_stride + x;
-                d[r * 4 + 0] = int(sr[0]) - int(pr[0]);
-                d[r * 4 + 1] = int(sr[1]) - int(pr[1]);
-                d[r * 4 + 2] = int(sr[2]) - int(pr[2]);
-                d[r * 4 + 3] = int(sr[3]) - int(pr[3]);
+            const uint8_t *s0 = sy0 + x, *p0 = py0 + x;
+            const int d00 = int(s0[0]) - int(p0[0]), d01 = int(s0[1]) - int(p0[1]);
+            const int d02 = int(s0[2]) - int(p0[2]), d03 = int(s0[3]) - int(p0[3]);
+            const int a00 = d00 + d02, a01 = d01 + d03, a02 = d00 - d02, a03 = d01 - d03;
+            const int t00 = a00 + a01, t01 = a02 + a03, t02 = a00 - a01, t03 = a02 - a03;
+
+            const uint8_t *s1 = s0 + src_stride, *p1 = p0 + pred_stride;
+            const int d10 = int(s1[0]) - int(p1[0]), d11 = int(s1[1]) - int(p1[1]);
+            const int d12 = int(s1[2]) - int(p1[2]), d13 = int(s1[3]) - int(p1[3]);
+            const int a10 = d10 + d12, a11 = d11 + d13, a12 = d10 - d12, a13 = d11 - d13;
+            const int t10 = a10 + a11, t11 = a12 + a13, t12 = a10 - a11, t13 = a12 - a13;
+
+            const uint8_t *s2 = s1 + src_stride, *p2 = p1 + pred_stride;
+            const int d20 = int(s2[0]) - int(p2[0]), d21 = int(s2[1]) - int(p2[1]);
+            const int d22 = int(s2[2]) - int(p2[2]), d23 = int(s2[3]) - int(p2[3]);
+            const int a20 = d20 + d22, a21 = d21 + d23, a22 = d20 - d22, a23 = d21 - d23;
+            const int t20 = a20 + a21, t21 = a22 + a23, t22 = a20 - a21, t23 = a22 - a23;
+
+            const uint8_t *s3 = s2 + src_stride, *p3 = p2 + pred_stride;
+            const int d30 = int(s3[0]) - int(p3[0]), d31 = int(s3[1]) - int(p3[1]);
+            const int d32 = int(s3[2]) - int(p3[2]), d33 = int(s3[3]) - int(p3[3]);
+            const int a30 = d30 + d32, a31 = d31 + d33, a32 = d30 - d32, a33 = d31 - d33;
+            const int t30 = a30 + a31, t31 = a32 + a33, t32 = a30 - a31, t33 = a32 - a33;
+
+            uint32_t s = 0;
+            {
+                const int b0 = t00 + t20, b1 = t10 + t30, b2 = t00 - t20, b3 = t10 - t30;
+                s += uint32_t(iabs(b0 + b1) + iabs(b2 + b3) + iabs(b0 - b1) + iabs(b2 - b3));
             }
-            total += satd_4x4_diff(d);
+            {
+                const int b0 = t01 + t21, b1 = t11 + t31, b2 = t01 - t21, b3 = t11 - t31;
+                s += uint32_t(iabs(b0 + b1) + iabs(b2 + b3) + iabs(b0 - b1) + iabs(b2 - b3));
+            }
+            {
+                const int b0 = t02 + t22, b1 = t12 + t32, b2 = t02 - t22, b3 = t12 - t32;
+                s += uint32_t(iabs(b0 + b1) + iabs(b2 + b3) + iabs(b0 - b1) + iabs(b2 - b3));
+            }
+            {
+                const int b0 = t03 + t23, b1 = t13 + t33, b2 = t03 - t23, b3 = t13 - t33;
+                s += uint32_t(iabs(b0 + b1) + iabs(b2 + b3) + iabs(b0 - b1) + iabs(b2 - b3));
+            }
+            total += (s + 1u) >> 1;
         }
     }
     return total;
@@ -371,6 +406,7 @@ inline constexpr int16_t hevc_inv_angle[15] = {
     -315, -390, -482, -630, -910, -1638, -4096
 };
 
+__attribute__((noinline, HEVC_SLICE_OPT))
 inline void hevc_intra_predict_from_ref(uint8_t *pred, int n, bool is_chroma, uint8_t mode,
                                         const uint8_t ref[33]) {
     const int total = 4 * n + 1;
@@ -391,12 +427,16 @@ inline void hevc_intra_predict_from_ref(uint8_t *pred, int n, bool is_chroma, ui
 
     if (mode == mode_planar) {
         const int tr = top[n], bl = p[2 * n - 1 - n];
+        const int shift = log2n + 1;
         for (int y = 0; y < n; ++y) {
             const int ly = p[2 * n - 1 - y];
+            const int hstep = tr - ly;
+            const int ym = n - 1 - y;
+            int hval = (n - 1) * ly + tr + (y + 1) * bl + n;
+            uint8_t *out = pred + y * n;
             for (int x = 0; x < n; ++x) {
-                const int val = (n - 1 - x) * ly + (x + 1) * tr +
-                                (n - 1 - y) * int(top[x]) + (y + 1) * bl + n;
-                pred[y * n + x] = uint8_t(val >> (log2n + 1));
+                out[x] = uint8_t((hval + ym * int(top[x])) >> shift);
+                hval += hstep;
             }
         }
         return;
@@ -422,28 +462,35 @@ inline void hevc_intra_predict_from_ref(uint8_t *pred, int n, bool is_chroma, ui
     const int angle = hevc_intra_angle[mode];
     uint8_t ref_main[33];
     if (mode >= 18) {
-        for (int k = 0; k <= n; ++k) ref_main[n + k] = p[2 * n + k];
+        const uint8_t *rm_base;
         if (angle < 0) {
+            for (int k = 0; k <= n; ++k) ref_main[n + k] = p[2 * n + k];
             const int min_k = floor_shift(n * angle, 5);
             if (min_k < -1) {
                 const int inv_a = hevc_inv_angle[mode - 11];
                 for (int k = min_k; k <= -1; ++k)
                     ref_main[n + k] = p[2 * n - ((k * inv_a + 128) >> 8)];
             }
+            rm_base = ref_main + n;
         } else {
-            for (int k = n + 1; k <= 2 * n; ++k) ref_main[n + k] = p[2 * n + k];
+            rm_base = p + 2 * n;
         }
         for (int y = 0; y < n; ++y) {
-            const int iidx = floor_shift((y + 1) * angle, 5);
-            const int ifact = ((y + 1) * angle) & 31;
-            const uint8_t *rm = ref_main + n + iidx + 1;
+            const int pos = (y + 1) * angle;
+            const int iidx = floor_shift(pos, 5);
+            const int ifact = pos & 31;
+            const uint8_t *rm = rm_base + iidx + 1;
+            uint8_t *out = pred + y * n;
             if (ifact != 0) {
-                const int w0 = 32 - ifact;
-                for (int x = 0; x < n; ++x)
-                    pred[y * n + x] = uint8_t((w0 * int(rm[x]) + ifact * int(rm[x + 1]) + 16) >> 5);
+                int a = rm[0];
+                for (int x = 0; x < n; ++x) {
+                    const int b = rm[x + 1];
+                    out[x] = uint8_t(((a << 5) + ifact * (b - a) + 16) >> 5);
+                    a = b;
+                }
             } else {
                 for (int x = 0; x < n; ++x)
-                    pred[y * n + x] = rm[x];
+                    out[x] = rm[x];
             }
         }
         if (mode == mode_vert && !is_chroma) {
@@ -463,16 +510,24 @@ inline void hevc_intra_predict_from_ref(uint8_t *pred, int n, bool is_chroma, ui
             for (int k = n + 1; k <= 2 * n; ++k) ref_main[n + k] = p[2 * n - k];
         }
         for (int x = 0; x < n; ++x) {
-            const int iidx = floor_shift((x + 1) * angle, 5);
-            const int ifact = ((x + 1) * angle) & 31;
+            const int pos = (x + 1) * angle;
+            const int iidx = floor_shift(pos, 5);
+            const int ifact = pos & 31;
             const uint8_t *rm = ref_main + n + iidx + 1;
+            uint8_t *out = pred + x;
             if (ifact != 0) {
-                const int w0 = 32 - ifact;
-                for (int y = 0; y < n; ++y)
-                    pred[y * n + x] = uint8_t((w0 * int(rm[y]) + ifact * int(rm[y + 1]) + 16) >> 5);
+                int a = rm[0];
+                for (int y = 0; y < n; ++y) {
+                    const int b = rm[y + 1];
+                    *out = uint8_t(((a << 5) + ifact * (b - a) + 16) >> 5);
+                    out += n;
+                    a = b;
+                }
             } else {
-                for (int y = 0; y < n; ++y)
-                    pred[y * n + x] = rm[y];
+                for (int y = 0; y < n; ++y) {
+                    *out = rm[y];
+                    out += n;
+                }
             }
         }
         if (mode == mode_horiz && !is_chroma) {
@@ -528,30 +583,30 @@ inline void hevc_interp_v_row(uint8_t *out, const int16_t *trow) {
 template<int Fx>
 inline void hevc_luma_h_1d(uint8_t *dst, int dst_stride, const uint8_t *base, int S, int rw, int rh) {
     for (int y = 0; y < rh; ++y) {
-        const uint8_t *row = base + y * S;
+        const uint8_t *r = base + y * S;
         uint8_t *out = dst + y * dst_stride;
         for (int x = 0; x < rw; ++x)
-            out[x] = clip_u8((luma_tap8_f<Fx>(row + x, 1) + 32) >> 6);
+            out[x] = clip_u8((luma_tap8_f<Fx>(r + x, 1) + 32) >> 6);
     }
 }
 
 template<int Fy>
 inline void hevc_luma_v_1d(uint8_t *dst, int dst_stride, const uint8_t *base, int S, int rw, int rh) {
     for (int y = 0; y < rh; ++y) {
-        const uint8_t *row = base + y * S;
+        const uint8_t *r = base + y * S;
         uint8_t *out = dst + y * dst_stride;
         for (int x = 0; x < rw; ++x)
-            out[x] = clip_u8((luma_tap8_f<Fy>(row + x, S) + 32) >> 6);
+            out[x] = clip_u8((luma_tap8_f<Fy>(r + x, S) + 32) >> 6);
     }
 }
 
 template<int Fx>
 inline void hevc_luma_h_tmp(int16_t *tmp, const uint8_t *base, int S, int rw, int rh) {
     for (int y = -3; y < rh + 4; ++y) {
-        const uint8_t *row = base + y * S;
+        const uint8_t *r = base + y * S;
         int16_t *trow = tmp + (y + 3) * rw;
         for (int x = 0; x < rw; ++x)
-            trow[x] = int16_t(luma_tap8_f<Fx>(row + x, 1));
+            trow[x] = int16_t(luma_tap8_f<Fx>(r + x, 1));
     }
 }
 
@@ -867,6 +922,182 @@ __attribute__((noinline, HEVC_I_OPT)) inline PuChoice search_pu_best(const uint8
     return best;
 }
 
+// Ultra-fast zero-multiply sliding-register bilinear qpel SAD for arbitrary (rw%4==0)xrh blocks.
+#ifdef HEVCENC_BRISC_WRITER
+__attribute__((noinline, optimize("O2")))
+static uint32_t sad_rect_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
+                                       int ox, int oy, int rw, int rh,
+                                       int qmv_x, int qmv_y, uint32_t limit) {
+    const int dx = qmv_x >> 2, dy = qmv_y >> 2, fx = qmv_x & 3, fy = qmv_y & 3;
+    const int S = ref.y_stride;
+    const uint8_t *base = ref.y + (oy + dy) * S + (ox + dx);
+    uint32_t s = 0;
+    if (fy == 0) {
+        if (fx == 0) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+                const uint8_t *rr = base + y * S;
+                for (int x = 0; x < rw; x += 4) {
+                    s += uint32_t(iabs(int(sr[x + 0]) - int(rr[x + 0])))
+                       + uint32_t(iabs(int(sr[x + 1]) - int(rr[x + 1])))
+                       + uint32_t(iabs(int(sr[x + 2]) - int(rr[x + 2])))
+                       + uint32_t(iabs(int(sr[x + 3]) - int(rr[x + 3])));
+                }
+                if (s >= limit) return s;
+            }
+            return s;
+        }
+        if (fx == 2) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+                const uint8_t *r0 = base + y * S;
+                int v0 = r0[0];
+                for (int x = 0; x < rw; x += 4) {
+                    const int v1 = r0[x + 1], v2 = r0[x + 2], v3 = r0[x + 3], v4 = r0[x + 4];
+                    s += uint32_t(iabs(int(sr[x + 0]) - ((v0 + v1 + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 1]) - ((v1 + v2 + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 2]) - ((v2 + v3 + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 3]) - ((v3 + v4 + 1) >> 1)));
+                    v0 = v4;
+                }
+                if (s >= limit) return s;
+            }
+            return s;
+        }
+        const bool fx3 = (fx == 3);
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+            const uint8_t *r0 = base + y * S;
+            int v0 = r0[0];
+            for (int x = 0; x < rw; x += 2) {
+                const int v1 = r0[x + 1], v2 = r0[x + 2];
+                const int p0 = ((fx3 ? v1 : v0) << 1) + v0 + v1 + 2;
+                const int p1 = ((fx3 ? v2 : v1) << 1) + v1 + v2 + 2;
+                s += uint32_t(iabs(int(sr[x + 0]) - (p0 >> 2)))
+                   + uint32_t(iabs(int(sr[x + 1]) - (p1 >> 2)));
+                v0 = v2;
+            }
+            if (s >= limit) return s;
+        }
+        return s;
+    }
+    if (fx == 0) {
+        if (fy == 2) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+                const uint8_t *r0 = base + y * S, *r1 = r0 + S;
+                for (int x = 0; x < rw; x += 4) {
+                    s += uint32_t(iabs(int(sr[x + 0]) - ((int(r0[x + 0]) + int(r1[x + 0]) + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 1]) - ((int(r0[x + 1]) + int(r1[x + 1]) + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 2]) - ((int(r0[x + 2]) + int(r1[x + 2]) + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 3]) - ((int(r0[x + 3]) + int(r1[x + 3]) + 1) >> 1)));
+                }
+                if (s >= limit) return s;
+            }
+            return s;
+        }
+        const bool swap_y = (fy == 3);
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+            const uint8_t *ra = base + (y + (swap_y ? 1 : 0)) * S;
+            const uint8_t *rb = base + (y + (swap_y ? 0 : 1)) * S;
+            for (int x = 0; x < rw; x += 4) {
+                const int a0 = ra[x + 0], a1 = ra[x + 1], a2 = ra[x + 2], a3 = ra[x + 3];
+                s += uint32_t(iabs(int(sr[x + 0]) - (((a0 << 1) + a0 + int(rb[x + 0]) + 2) >> 2)))
+                   + uint32_t(iabs(int(sr[x + 1]) - (((a1 << 1) + a1 + int(rb[x + 1]) + 2) >> 2)))
+                   + uint32_t(iabs(int(sr[x + 2]) - (((a2 << 1) + a2 + int(rb[x + 2]) + 2) >> 2)))
+                   + uint32_t(iabs(int(sr[x + 3]) - (((a3 << 1) + a3 + int(rb[x + 3]) + 2) >> 2)));
+            }
+            if (s >= limit) return s;
+        }
+        return s;
+    }
+    if (fx == 2 && fy == 2) {
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+            const uint8_t *r0 = base + y * S, *r1 = r0 + S;
+            int c0 = int(r0[0]) + int(r1[0]);
+            for (int x = 0; x < rw; x += 4) {
+                const int c1 = int(r0[x + 1]) + int(r1[x + 1]);
+                const int c2 = int(r0[x + 2]) + int(r1[x + 2]);
+                const int c3 = int(r0[x + 3]) + int(r1[x + 3]);
+                const int c4 = int(r0[x + 4]) + int(r1[x + 4]);
+                s += uint32_t(iabs(int(sr[x + 0]) - ((c0 + c1 + 2) >> 2)))
+                   + uint32_t(iabs(int(sr[x + 1]) - ((c1 + c2 + 2) >> 2)))
+                   + uint32_t(iabs(int(sr[x + 2]) - ((c2 + c3 + 2) >> 2)))
+                   + uint32_t(iabs(int(sr[x + 3]) - ((c3 + c4 + 2) >> 2)));
+                c0 = c4;
+            }
+            if (s >= limit) return s;
+        }
+        return s;
+    }
+    if (fx == 2) {
+        const bool swap_y = (fy == 3);
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+            const uint8_t *ra = base + (y + (swap_y ? 1 : 0)) * S;
+            const uint8_t *rb = base + (y + (swap_y ? 0 : 1)) * S;
+            int t0 = (int(ra[0]) << 1) + int(ra[0]) + int(rb[0]);
+            for (int x = 0; x < rw; x += 4) {
+                const int a1 = ra[x + 1], a2 = ra[x + 2], a3 = ra[x + 3], a4 = ra[x + 4];
+                const int t1 = (a1 << 1) + a1 + int(rb[x + 1]);
+                const int t2 = (a2 << 1) + a2 + int(rb[x + 2]);
+                const int t3 = (a3 << 1) + a3 + int(rb[x + 3]);
+                const int t4 = (a4 << 1) + a4 + int(rb[x + 4]);
+                s += uint32_t(iabs(int(sr[x + 0]) - ((t0 + t1 + 4) >> 3)))
+                   + uint32_t(iabs(int(sr[x + 1]) - ((t1 + t2 + 4) >> 3)))
+                   + uint32_t(iabs(int(sr[x + 2]) - ((t2 + t3 + 4) >> 3)))
+                   + uint32_t(iabs(int(sr[x + 3]) - ((t3 + t4 + 4) >> 3)));
+                t0 = t4;
+            }
+            if (s >= limit) return s;
+        }
+        return s;
+    }
+    if (fy == 2) {
+        const bool fx3 = (fx == 3);
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+            const uint8_t *r0 = base + y * S, *r1 = r0 + S;
+            int c0 = int(r0[0]) + int(r1[0]);
+            for (int x = 0; x < rw; x += 2) {
+                const int c1 = int(r0[x + 1]) + int(r1[x + 1]);
+                const int c2 = int(r0[x + 2]) + int(r1[x + 2]);
+                const int p0 = ((fx3 ? c1 : c0) << 1) + c0 + c1 + 4;
+                const int p1 = ((fx3 ? c2 : c1) << 1) + c1 + c2 + 4;
+                s += uint32_t(iabs(int(sr[x + 0]) - (p0 >> 3)))
+                   + uint32_t(iabs(int(sr[x + 1]) - (p1 >> 3)));
+                c0 = c2;
+            }
+            if (s >= limit) return s;
+        }
+        return s;
+    }
+    // fx in {1, 3}, fy in {1, 3}: 3*(3*ra + rb) + (3*ra' + rb') -> 2 loads/px, zero muls!
+    const bool swap_y = (fy == 3);
+    const bool fx3 = (fx == 3);
+    for (int y = 0; y < rh; ++y) {
+        const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+        const uint8_t *ra = base + (y + (swap_y ? 1 : 0)) * S;
+        const uint8_t *rb = base + (y + (swap_y ? 0 : 1)) * S;
+        int t0 = (int(ra[0]) << 1) + int(ra[0]) + int(rb[0]);
+        for (int x = 0; x < rw; x += 2) {
+            const int a1 = ra[x + 1], a2 = ra[x + 2];
+            const int t1 = (a1 << 1) + a1 + int(rb[x + 1]);
+            const int t2 = (a2 << 1) + a2 + int(rb[x + 2]);
+            const int p0 = ((fx3 ? t1 : t0) << 1) + t0 + t1 + 8;
+            const int p1 = ((fx3 ? t2 : t1) << 1) + t1 + t2 + 8;
+            s += uint32_t(iabs(int(sr[x + 0]) - (p0 >> 4)))
+               + uint32_t(iabs(int(sr[x + 1]) - (p1 >> 4)));
+            t0 = t2;
+        }
+        if (s >= limit) return s;
+    }
+    return s;
+}
+#endif
+
 // BRISC lookahead sub-PU search for PART_2NxN / PART_Nx2N (integer diamond + 4-dir bilinear qpel).
 #ifdef HEVCENC_BRISC_WRITER
 __attribute__((noinline, optimize("O2")))
@@ -877,8 +1108,11 @@ inline Mv search_pu_lookahead(const uint8_t *src_y, const RefView &ref,
                                int ox, int oy, int rw, int rh,
                                int seed_x, int seed_y, int prev_x, int prev_y, int qp) {
     const uint32_t slam = sad_lambda[clamp_int(qp, 0, 51)];
-    const int S = ref.y_stride;
     auto bilin_sad = [&](int xq, int yq, uint32_t limit) -> uint32_t {
+#ifdef HEVCENC_BRISC_WRITER
+        return sad_rect_bilinear_qpel(src_y, ref, ox, oy, rw, rh, xq, yq, limit);
+#else
+        const int S = ref.y_stride;
         const int ix = xq >> 2, iy = yq >> 2, fx = xq & 3, fy = yq & 3;
         const uint8_t *base = ref.y + (oy + iy) * S + (ox + ix);
         uint32_t s = 0;
@@ -902,6 +1136,7 @@ inline Mv search_pu_lookahead(const uint8_t *src_y, const RefView &ref,
             if (s >= limit) break;
         }
         return s;
+#endif
     };
     auto mvd_pen = [&](int xq, int yq) -> uint32_t {
         return slam * approx_mvd_bits(xq - seed_x, yq - seed_y);
@@ -1127,152 +1362,10 @@ inline uint32_t sad_16x16_qpel_bounded(const uint8_t *src_y, const RefView &ref,
     return s;
 }
 
-// Ultra-fast bilinear qpel SAD with zero-multiply half-pel paths + 4x-unrolled branchless iabs.
 #ifdef HEVCENC_BRISC_WRITER
-__attribute__((noinline, optimize("O2"))) inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
+inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
                                         int qmv_x, int qmv_y, uint32_t limit) {
-    const int dx = qmv_x >> 2;
-    const int dy = qmv_y >> 2;
-    const int fx = qmv_x & 3;
-    const int fy = qmv_y & 3;
-    if (fx == 0 && fy == 0)
-        return sad_16x16_ref_bounded(src_y, ref, dx, dy, limit);
-    const int S = ref.y_stride;
-    const uint8_t *base = ref.y + dy * S + dx;
-    uint32_t s = 0;
-    if (fy == 0) {
-        if (fx == 2) {
-            for (int y = 0; y < 16; ++y) {
-                const uint8_t *sr = src_y + y * 16;
-                const uint8_t *r0 = base + y * S;
-                for (int x = 0; x < 16; x += 4) {
-                    s += uint32_t(iabs(int(sr[x + 0]) - ((int(r0[x + 0]) + int(r0[x + 1]) + 1) >> 1)))
-                       + uint32_t(iabs(int(sr[x + 1]) - ((int(r0[x + 1]) + int(r0[x + 2]) + 1) >> 1)))
-                       + uint32_t(iabs(int(sr[x + 2]) - ((int(r0[x + 2]) + int(r0[x + 3]) + 1) >> 1)))
-                       + uint32_t(iabs(int(sr[x + 3]) - ((int(r0[x + 3]) + int(r0[x + 4]) + 1) >> 1)));
-                }
-                if (s >= limit) return s;
-            }
-            return s;
-        }
-        const int w0 = 4 - fx, w1 = fx;
-        for (int y = 0; y < 16; ++y) {
-            const uint8_t *sr = src_y + y * 16;
-            const uint8_t *r0 = base + y * S;
-            for (int x = 0; x < 16; x += 4) {
-                s += uint32_t(iabs(int(sr[x + 0]) - ((w0 * r0[x + 0] + w1 * r0[x + 1] + 2) >> 2)))
-                   + uint32_t(iabs(int(sr[x + 1]) - ((w0 * r0[x + 1] + w1 * r0[x + 2] + 2) >> 2)))
-                   + uint32_t(iabs(int(sr[x + 2]) - ((w0 * r0[x + 2] + w1 * r0[x + 3] + 2) >> 2)))
-                   + uint32_t(iabs(int(sr[x + 3]) - ((w0 * r0[x + 3] + w1 * r0[x + 4] + 2) >> 2)));
-            }
-            if (s >= limit) return s;
-        }
-        return s;
-    }
-    if (fx == 0) {
-        if (fy == 2) {
-            for (int y = 0; y < 16; ++y) {
-                const uint8_t *sr = src_y + y * 16;
-                const uint8_t *r0 = base + y * S;
-                const uint8_t *r1 = r0 + S;
-                for (int x = 0; x < 16; x += 4) {
-                    s += uint32_t(iabs(int(sr[x + 0]) - ((int(r0[x + 0]) + int(r1[x + 0]) + 1) >> 1)))
-                       + uint32_t(iabs(int(sr[x + 1]) - ((int(r0[x + 1]) + int(r1[x + 1]) + 1) >> 1)))
-                       + uint32_t(iabs(int(sr[x + 2]) - ((int(r0[x + 2]) + int(r1[x + 2]) + 1) >> 1)))
-                       + uint32_t(iabs(int(sr[x + 3]) - ((int(r0[x + 3]) + int(r1[x + 3]) + 1) >> 1)));
-                }
-                if (s >= limit) return s;
-            }
-            return s;
-        }
-        const int w0 = 4 - fy, w1 = fy;
-        for (int y = 0; y < 16; ++y) {
-            const uint8_t *sr = src_y + y * 16;
-            const uint8_t *r0 = base + y * S;
-            const uint8_t *r1 = r0 + S;
-            for (int x = 0; x < 16; x += 4) {
-                s += uint32_t(iabs(int(sr[x + 0]) - ((w0 * r0[x + 0] + w1 * r1[x + 0] + 2) >> 2)))
-                   + uint32_t(iabs(int(sr[x + 1]) - ((w0 * r0[x + 1] + w1 * r1[x + 1] + 2) >> 2)))
-                   + uint32_t(iabs(int(sr[x + 2]) - ((w0 * r0[x + 2] + w1 * r1[x + 2] + 2) >> 2)))
-                   + uint32_t(iabs(int(sr[x + 3]) - ((w0 * r0[x + 3] + w1 * r1[x + 3] + 2) >> 2)));
-            }
-            if (s >= limit) return s;
-        }
-        return s;
-    }
-    if (fx == 2 && fy == 2) {
-        for (int y = 0; y < 16; ++y) {
-            const uint8_t *sr = src_y + y * 16;
-            const uint8_t *r0 = base + y * S;
-            const uint8_t *r1 = r0 + S;
-            for (int x = 0; x < 16; x += 4) {
-                s += uint32_t(iabs(int(sr[x + 0]) - ((int(r0[x + 0]) + int(r0[x + 1]) + int(r1[x + 0]) + int(r1[x + 1]) + 2) >> 2)))
-                   + uint32_t(iabs(int(sr[x + 1]) - ((int(r0[x + 1]) + int(r0[x + 2]) + int(r1[x + 1]) + int(r1[x + 2]) + 2) >> 2)))
-                   + uint32_t(iabs(int(sr[x + 2]) - ((int(r0[x + 2]) + int(r0[x + 3]) + int(r1[x + 2]) + int(r1[x + 3]) + 2) >> 2)))
-                   + uint32_t(iabs(int(sr[x + 3]) - ((int(r0[x + 3]) + int(r0[x + 4]) + int(r1[x + 3]) + int(r1[x + 4]) + 2) >> 2)));
-            }
-            if (s >= limit) return s;
-        }
-        return s;
-    }
-    if (fx == 2) {
-        // fy in {1, 3}: weights are {6, 6, 2, 2} -> (3*(top_sum) + (bot_sum) + 4) >> 3 (zero muls!)
-        const bool swap_y = (fy == 3);
-        for (int y = 0; y < 16; ++y) {
-            const uint8_t *sr = src_y + y * 16;
-            const uint8_t *ra = base + (y + (swap_y ? 1 : 0)) * S;
-            const uint8_t *rb = base + (y + (swap_y ? 0 : 1)) * S;
-            for (int x = 0; x < 16; x += 4) {
-                for (int k = 0; k < 4; ++k) {
-                    const int a = int(ra[x + k]) + int(ra[x + k + 1]);
-                    const int b = int(rb[x + k]) + int(rb[x + k + 1]);
-                    const int p = ((a << 1) + a + b + 4) >> 3;
-                    s += uint32_t(iabs(int(sr[x + k]) - p));
-                }
-            }
-            if (s >= limit) return s;
-        }
-        return s;
-    }
-    if (fy == 2) {
-        // fx in {1, 3}: weights are {6, 2, 6, 2} -> (3*(left_sum) + (right_sum) + 4) >> 3 (zero muls!)
-        const int ax = (fx == 3) ? 1 : 0;
-        const int bx = 1 - ax;
-        for (int y = 0; y < 16; ++y) {
-            const uint8_t *sr = src_y + y * 16;
-            const uint8_t *r0 = base + y * S;
-            const uint8_t *r1 = r0 + S;
-            for (int x = 0; x < 16; x += 4) {
-                for (int k = 0; k < 4; ++k) {
-                    const int a = int(r0[x + k + ax]) + int(r1[x + k + ax]);
-                    const int b = int(r0[x + k + bx]) + int(r1[x + k + bx]);
-                    const int p = ((a << 1) + a + b + 4) >> 3;
-                    s += uint32_t(iabs(int(sr[x + k]) - p));
-                }
-            }
-            if (s >= limit) return s;
-        }
-        return s;
-    }
-    // fx in {1, 3}, fy in {1, 3}: weights {9, 3, 3, 1} -> (9*a + 3*(b+c) + d + 8) >> 4 (zero muls!)
-    const int ax = (fx == 3) ? 1 : 0, bx = 1 - ax;
-    const bool swap_y = (fy == 3);
-    for (int y = 0; y < 16; ++y) {
-        const uint8_t *sr = src_y + y * 16;
-        const uint8_t *ra = base + (y + (swap_y ? 1 : 0)) * S;
-        const uint8_t *rb = base + (y + (swap_y ? 0 : 1)) * S;
-        for (int x = 0; x < 16; x += 4) {
-            for (int k = 0; k < 4; ++k) {
-                const int a = int(ra[x + k + ax]);
-                const int bc = int(ra[x + k + bx]) + int(rb[x + k + ax]);
-                const int d = int(rb[x + k + bx]);
-                const int p = ((a << 3) + a + (bc << 1) + bc + d + 8) >> 4;
-                s += uint32_t(iabs(int(sr[x + k]) - p));
-            }
-        }
-        if (s >= limit) return s;
-    }
-    return s;
+    return sad_rect_bilinear_qpel(src_y, ref, 0, 0, 16, 16, qmv_x, qmv_y, limit);
 }
 #else
 __attribute__((noinline, HEVC_I_OPT)) inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref,

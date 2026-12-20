@@ -482,76 +482,152 @@ static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
     if (!fx && !fy) return vp9v3_sad_int_win(src_y, ref_y, lx0, ly0, lw, lh, dy, dx, limit);
     int by = (int)ly0 + 19 + dy, bx = (int)lx0 + 19 + dx;
     uint32_t sad = 0u;
-    if (fy == 0) {
-        if (fx == 4) {
+    if (((fx | fy) & 1) == 0) {
+        const int qx = fx >> 1, qy = fy >> 1;
+        if (qy == 0) {
+            if (qx == 2) {
+                for (unsigned r = 0u; r < lh; ++r) {
+                    const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                    const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+                    int v0 = r0[0];
+                    for (unsigned c = 0u; c < lw; c += 4u) {
+                        int v1 = r0[c + 1u], v2 = r0[c + 2u], v3 = r0[c + 3u], v4 = r0[c + 4u];
+                        sad += vp9v3_iabs((int)s[c + 0u] - ((v0 + v1 + 1) >> 1))
+                             + vp9v3_iabs((int)s[c + 1u] - ((v1 + v2 + 1) >> 1))
+                             + vp9v3_iabs((int)s[c + 2u] - ((v2 + v3 + 1) >> 1))
+                             + vp9v3_iabs((int)s[c + 3u] - ((v3 + v4 + 1) >> 1));
+                        v0 = v4;
+                    }
+                    if (sad >= limit) return sad;
+                }
+            } else {
+                const int qx3 = (qx == 3);
+                for (unsigned r = 0u; r < lh; ++r) {
+                    const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                    const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+                    int v0 = r0[0];
+                    for (unsigned c = 0u; c < lw; c += 2u) {
+                        int v1 = r0[c + 1u], v2 = r0[c + 2u];
+                        int p0 = ((qx3 ? v1 : v0) << 1) + v0 + v1 + 2;
+                        int p1 = ((qx3 ? v2 : v1) << 1) + v1 + v2 + 2;
+                        sad += vp9v3_iabs((int)s[c + 0u] - (p0 >> 2))
+                             + vp9v3_iabs((int)s[c + 1u] - (p1 >> 2));
+                        v0 = v2;
+                    }
+                    if (sad >= limit) return sad;
+                }
+            }
+            return sad;
+        }
+        if (qx == 0) {
+            if (qy == 2) {
+                for (unsigned r = 0u; r < lh; ++r) {
+                    const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                    const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx, *r1 = r0 + 104;
+                    for (unsigned c = 0u; c < lw; c += 4u) {
+                        sad += vp9v3_iabs((int)s[c + 0u] - (((int)r0[c + 0u] + (int)r1[c + 0u] + 1) >> 1))
+                             + vp9v3_iabs((int)s[c + 1u] - (((int)r0[c + 1u] + (int)r1[c + 1u] + 1) >> 1))
+                             + vp9v3_iabs((int)s[c + 2u] - (((int)r0[c + 2u] + (int)r1[c + 2u] + 1) >> 1))
+                             + vp9v3_iabs((int)s[c + 3u] - (((int)r0[c + 3u] + (int)r1[c + 3u] + 1) >> 1));
+                    }
+                    if (sad >= limit) return sad;
+                }
+            } else {
+                const int sw = (qy == 3) ? 1 : 0;
+                for (unsigned r = 0u; r < lh; ++r) {
+                    const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                    const uint8_t *ra = ref_y + (by + (int)r + sw) * 104 + bx;
+                    const uint8_t *rb = ref_y + (by + (int)r + (1 - sw)) * 104 + bx;
+                    for (unsigned c = 0u; c < lw; c += 4u) {
+                        int a0 = ra[c + 0u], a1 = ra[c + 1u], a2 = ra[c + 2u], a3 = ra[c + 3u];
+                        sad += vp9v3_iabs((int)s[c + 0u] - (((a0 << 1) + a0 + (int)rb[c + 0u] + 2) >> 2))
+                             + vp9v3_iabs((int)s[c + 1u] - (((a1 << 1) + a1 + (int)rb[c + 1u] + 2) >> 2))
+                             + vp9v3_iabs((int)s[c + 2u] - (((a2 << 1) + a2 + (int)rb[c + 2u] + 2) >> 2))
+                             + vp9v3_iabs((int)s[c + 3u] - (((a3 << 1) + a3 + (int)rb[c + 3u] + 2) >> 2));
+                    }
+                    if (sad >= limit) return sad;
+                }
+            }
+            return sad;
+        }
+        if (qx == 2 && qy == 2) {
             for (unsigned r = 0u; r < lh; ++r) {
                 const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
-                const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+                const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx, *r1 = r0 + 104;
+                int c0 = (int)r0[0] + (int)r1[0];
                 for (unsigned c = 0u; c < lw; c += 4u) {
-                    sad += vp9v3_iabs((int)s[c + 0u] - (((int)r0[c + 0u] + (int)r0[c + 1u] + 1) >> 1))
-                         + vp9v3_iabs((int)s[c + 1u] - (((int)r0[c + 1u] + (int)r0[c + 2u] + 1) >> 1))
-                         + vp9v3_iabs((int)s[c + 2u] - (((int)r0[c + 2u] + (int)r0[c + 3u] + 1) >> 1))
-                         + vp9v3_iabs((int)s[c + 3u] - (((int)r0[c + 3u] + (int)r0[c + 4u] + 1) >> 1));
+                    int c1 = (int)r0[c + 1u] + (int)r1[c + 1u];
+                    int c2 = (int)r0[c + 2u] + (int)r1[c + 2u];
+                    int c3 = (int)r0[c + 3u] + (int)r1[c + 3u];
+                    int c4 = (int)r0[c + 4u] + (int)r1[c + 4u];
+                    sad += vp9v3_iabs((int)s[c + 0u] - ((c0 + c1 + 2) >> 2))
+                         + vp9v3_iabs((int)s[c + 1u] - ((c1 + c2 + 2) >> 2))
+                         + vp9v3_iabs((int)s[c + 2u] - ((c2 + c3 + 2) >> 2))
+                         + vp9v3_iabs((int)s[c + 3u] - ((c3 + c4 + 2) >> 2));
+                    c0 = c4;
                 }
                 if (sad >= limit) return sad;
             }
             return sad;
         }
-        int w0 = 8 - fx, w1 = fx;
-        for (unsigned r = 0u; r < lh; ++r) {
-            const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
-            const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
-            for (unsigned c = 0u; c < lw; c += 4u) {
-                sad += vp9v3_iabs((int)s[c + 0u] - ((w0 * r0[c + 0u] + w1 * r0[c + 1u] + 4) >> 3))
-                     + vp9v3_iabs((int)s[c + 1u] - ((w0 * r0[c + 1u] + w1 * r0[c + 2u] + 4) >> 3))
-                     + vp9v3_iabs((int)s[c + 2u] - ((w0 * r0[c + 2u] + w1 * r0[c + 3u] + 4) >> 3))
-                     + vp9v3_iabs((int)s[c + 3u] - ((w0 * r0[c + 3u] + w1 * r0[c + 4u] + 4) >> 3));
-            }
-            if (sad >= limit) return sad;
-        }
-        return sad;
-    }
-    if (fx == 0) {
-        if (fy == 4) {
+        if (qx == 2) {
+            const int sw = (qy == 3) ? 1 : 0;
             for (unsigned r = 0u; r < lh; ++r) {
                 const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
-                const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
-                const uint8_t *r1 = r0 + 104;
+                const uint8_t *ra = ref_y + (by + (int)r + sw) * 104 + bx;
+                const uint8_t *rb = ref_y + (by + (int)r + (1 - sw)) * 104 + bx;
+                int t0 = ((int)ra[0] << 1) + (int)ra[0] + (int)rb[0];
                 for (unsigned c = 0u; c < lw; c += 4u) {
-                    sad += vp9v3_iabs((int)s[c + 0u] - (((int)r0[c + 0u] + (int)r1[c + 0u] + 1) >> 1))
-                         + vp9v3_iabs((int)s[c + 1u] - (((int)r0[c + 1u] + (int)r1[c + 1u] + 1) >> 1))
-                         + vp9v3_iabs((int)s[c + 2u] - (((int)r0[c + 2u] + (int)r1[c + 2u] + 1) >> 1))
-                         + vp9v3_iabs((int)s[c + 3u] - (((int)r0[c + 3u] + (int)r1[c + 3u] + 1) >> 1));
+                    int a1 = ra[c + 1u], a2 = ra[c + 2u], a3 = ra[c + 3u], a4 = ra[c + 4u];
+                    int t1 = (a1 << 1) + a1 + (int)rb[c + 1u];
+                    int t2 = (a2 << 1) + a2 + (int)rb[c + 2u];
+                    int t3 = (a3 << 1) + a3 + (int)rb[c + 3u];
+                    int t4 = (a4 << 1) + a4 + (int)rb[c + 4u];
+                    sad += vp9v3_iabs((int)s[c + 0u] - ((t0 + t1 + 4) >> 3))
+                         + vp9v3_iabs((int)s[c + 1u] - ((t1 + t2 + 4) >> 3))
+                         + vp9v3_iabs((int)s[c + 2u] - ((t2 + t3 + 4) >> 3))
+                         + vp9v3_iabs((int)s[c + 3u] - ((t3 + t4 + 4) >> 3));
+                    t0 = t4;
                 }
                 if (sad >= limit) return sad;
             }
             return sad;
         }
-        int w0 = 8 - fy, w1 = fy;
-        for (unsigned r = 0u; r < lh; ++r) {
-            const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
-            const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
-            const uint8_t *r1 = r0 + 104;
-            for (unsigned c = 0u; c < lw; c += 4u) {
-                sad += vp9v3_iabs((int)s[c + 0u] - ((w0 * r0[c + 0u] + w1 * r1[c + 0u] + 4) >> 3))
-                     + vp9v3_iabs((int)s[c + 1u] - ((w0 * r0[c + 1u] + w1 * r1[c + 1u] + 4) >> 3))
-                     + vp9v3_iabs((int)s[c + 2u] - ((w0 * r0[c + 2u] + w1 * r1[c + 2u] + 4) >> 3))
-                     + vp9v3_iabs((int)s[c + 3u] - ((w0 * r0[c + 3u] + w1 * r1[c + 3u] + 4) >> 3));
+        if (qy == 2) {
+            const int qx3 = (qx == 3);
+            for (unsigned r = 0u; r < lh; ++r) {
+                const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx, *r1 = r0 + 104;
+                int c0 = (int)r0[0] + (int)r1[0];
+                for (unsigned c = 0u; c < lw; c += 2u) {
+                    int c1 = (int)r0[c + 1u] + (int)r1[c + 1u];
+                    int c2 = (int)r0[c + 2u] + (int)r1[c + 2u];
+                    int p0 = ((qx3 ? c1 : c0) << 1) + c0 + c1 + 4;
+                    int p1 = ((qx3 ? c2 : c1) << 1) + c1 + c2 + 4;
+                    sad += vp9v3_iabs((int)s[c + 0u] - (p0 >> 3))
+                         + vp9v3_iabs((int)s[c + 1u] - (p1 >> 3));
+                    c0 = c2;
+                }
+                if (sad >= limit) return sad;
             }
-            if (sad >= limit) return sad;
+            return sad;
         }
-        return sad;
-    }
-    if (fx == 4 && fy == 4) {
+        const int sw = (qy == 3) ? 1 : 0;
+        const int qx3 = (qx == 3);
         for (unsigned r = 0u; r < lh; ++r) {
             const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
-            const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
-            const uint8_t *r1 = r0 + 104;
-            for (unsigned c = 0u; c < lw; c += 4u) {
-                sad += vp9v3_iabs((int)s[c + 0u] - (((int)r0[c + 0u] + (int)r0[c + 1u] + (int)r1[c + 0u] + (int)r1[c + 1u] + 2) >> 2))
-                     + vp9v3_iabs((int)s[c + 1u] - (((int)r0[c + 1u] + (int)r0[c + 2u] + (int)r1[c + 1u] + (int)r1[c + 2u] + 2) >> 2))
-                     + vp9v3_iabs((int)s[c + 2u] - (((int)r0[c + 2u] + (int)r0[c + 3u] + (int)r1[c + 2u] + (int)r1[c + 3u] + 2) >> 2))
-                     + vp9v3_iabs((int)s[c + 3u] - (((int)r0[c + 3u] + (int)r0[c + 4u] + (int)r1[c + 3u] + (int)r1[c + 4u] + 2) >> 2));
+            const uint8_t *ra = ref_y + (by + (int)r + sw) * 104 + bx;
+            const uint8_t *rb = ref_y + (by + (int)r + (1 - sw)) * 104 + bx;
+            int t0 = ((int)ra[0] << 1) + (int)ra[0] + (int)rb[0];
+            for (unsigned c = 0u; c < lw; c += 2u) {
+                int a1 = ra[c + 1u], a2 = ra[c + 2u];
+                int t1 = (a1 << 1) + a1 + (int)rb[c + 1u];
+                int t2 = (a2 << 1) + a2 + (int)rb[c + 2u];
+                int p0 = ((qx3 ? t1 : t0) << 1) + t0 + t1 + 8;
+                int p1 = ((qx3 ? t2 : t1) << 1) + t1 + t2 + 8;
+                sad += vp9v3_iabs((int)s[c + 0u] - (p0 >> 4))
+                     + vp9v3_iabs((int)s[c + 1u] - (p1 >> 4));
+                t0 = t2;
             }
             if (sad >= limit) return sad;
         }

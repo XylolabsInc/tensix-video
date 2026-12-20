@@ -273,8 +273,6 @@ struct alignas(64) LoopScratch {
     alignas(64) uint32_t hs_line[16];
     alignas(64) uint8_t buf_a[PAGE_BYTES];
     alignas(64) uint8_t dma_row[64][64];
-    alignas(64) uint8_t prev_bot[8][64];
-    alignas(64) uint8_t next_top[8][64];
     alignas(64) Av1V3Mi8 mi_tmp[8][8];
     union {
         struct {
@@ -283,9 +281,9 @@ struct alignas(64) LoopScratch {
             alignas(64) uint8_t row_c[4][960];
         } lfv;
         struct {
-            uint8_t col_meta[144][16];
-            alignas(64) uint8_t blk_y[80][64];
-            alignas(64) uint8_t blk_c[40][64];
+            uint8_t row_meta[3][256];
+            alignas(64) uint8_t row_y[22][1920];
+            alignas(64) uint8_t row_c[10][960];
         } lfh;
         struct {
             alignas(64) uint8_t sy[68][132];
@@ -486,6 +484,7 @@ static __attribute__((noinline, optimize("O2"))) void lf_pass_vertical(
     }
 }
 
+/* Row-wise contiguous horizontal LF across all mi8_rows (100% disjoint edges; requires src_acc != dst_acc!). */
 template <class RecAcc, class SrcAcc, class DstAcc>
 static __attribute__((noinline, optimize("O2"))) void lf_pass_horizontal(
     const RecAcc &rec_acc, const SrcAcc &src_acc, const DstAcc &dst_acc,
@@ -493,8 +492,8 @@ static __attribute__((noinline, optimize("O2"))) void lf_pass_horizontal(
     uint32_t rank, uint32_t num_workers, LoopScratch *ls)
 {
     const uint32_t sb_cols = ((width >> 4) + 3u) >> 2;
-    const uint32_t sb_rows = ((height >> 4) + 3u) >> 2;
     const uint32_t mi8_rows = height >> 3;
+    const uint32_t mi8_cols = width >> 3;
     const uint32_t y_stride = align_up(width, DMA_ALIGN);
     const uint32_t cw = width >> 1, ch = height >> 1;
     const uint32_t uv_stride = align_up(cw, DMA_ALIGN);
@@ -504,164 +503,151 @@ static __attribute__((noinline, optimize("O2"))) void lf_pass_horizontal(
     const int blimit = 2 * (limit + 2) + limit;
     const int thresh = static_cast<int>(lf_level >> 4);
 
-    const uint32_t pair_cols = (sb_cols + 1u) >> 1;
-    const uint32_t total_tasks = sb_cols + 2u * pair_cols;
-    for (uint32_t task = rank; task < total_tasks; task += num_workers) {
-        if (task < sb_cols) {
-            uint32_t sbx = task;
-            uint32_t col_off = sbx * 64u;
-            uint32_t vis_w = min_u32(64u, width - col_off);
-            uint8_t *mi_pages = reinterpret_cast<uint8_t *>(ls->dma_row);
-            for (uint32_t sby = 0u; sby < sb_rows; sby += 4u) {
-                uint32_t nb = min_u32(4u, sb_rows - sby);
-                for (uint32_t k = 0u; k < nb; ++k) {
-                    noc_async_read_page(((sby + k) * sb_cols + sbx) * SB_SLOT_PAGES, rec_acc,
-                                        l1_addr(mi_pages + k * PAGE_BYTES));
-                }
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                for (uint32_t k = 0u; k < nb; ++k) {
-                    const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(mi_pages + k * PAGE_BYTES);
-                    for (uint32_t lr = 0u; lr < 8u && (sby + k) * 8u + lr < mi8_rows; ++lr)
-                        for (uint32_t lc = 0u; lc < 8u; ++lc)
-                            ls->p.lfh.col_meta[(sby + k) * 8u + lr][lc] = pack_lf_meta(nr->mi[lr][lc]);
+    auto load_sb_row_meta = [&](uint32_t sby_t, bool fill0, uint32_t lr0,
+                                bool fill1, uint32_t lr1, bool fill2, uint32_t lr2) {
+        uint8_t *mi_pages = reinterpret_cast<uint8_t *>(ls->dma_row);
+        for (uint32_t sbx = 0u; sbx < sb_cols; sbx += 4u) {
+            uint32_t nb = min_u32(4u, sb_cols - sbx);
+            for (uint32_t k = 0u; k < nb; ++k) {
+                noc_async_read_page((sby_t * sb_cols + sbx + k) * SB_SLOT_PAGES, rec_acc,
+                                    l1_addr(mi_pages + k * PAGE_BYTES));
+            }
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            for (uint32_t k = 0u; k < nb; ++k) {
+                const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(mi_pages + k * PAGE_BYTES);
+                for (uint32_t lc = 0u; lc < 8u && (sbx + k) * 8u + lc < mi8_cols; ++lc) {
+                    uint32_t c8 = (sbx + k) * 8u + lc;
+                    if (fill0) ls->p.lfh.row_meta[0][c8] = pack_lf_meta(nr->mi[lr0][lc]);
+                    if (fill1) ls->p.lfh.row_meta[1][c8] = pack_lf_meta(nr->mi[lr1][lc]);
+                    if (fill2) ls->p.lfh.row_meta[2][c8] = pack_lf_meta(nr->mi[lr2][lc]);
                 }
             }
+        }
+    };
 
-            for (uint32_t sby = 0u; sby < sb_rows; ++sby) {
-                uint32_t y0 = sby * 64u;
-                uint32_t rows = min_u32(64u, height - y0);
-                if (sby > 0u) {
-                    for (uint32_t r = 0u; r < 8u; ++r) memcpy(ls->p.lfh.blk_y[r], ls->prev_bot[r], 64u);
-                }
-                for (uint32_t r = 0u; r < rows; ++r) {
-                    read_dram_bytes(src_acc, (y0 + r) * y_stride + col_off, ls->p.lfh.blk_y[8u + r], DMA_ALIGN);
-                }
-                noc_async_read_barrier();
-                invalidate_l1_cache();
+    for (uint32_t r8 = rank; r8 < mi8_rows; r8 += num_workers) {
+        const uint32_t sby = r8 >> 3, lr = r8 & 7u;
+        const bool has_top = (r8 > 0u);
+        const bool has_bot = (r8 + 1u < mi8_rows);
+        const bool top_same = has_top && (lr > 0u);
+        const bool bot_same = has_bot && (lr < 7u);
+        load_sb_row_meta(sby, top_same, lr - 1u, true, lr, bot_same, lr + 1u);
+        if (has_top && !top_same) load_sb_row_meta(sby - 1u, true, 7u, false, 0u, false, 0u);
+        if (has_bot && !bot_same) load_sb_row_meta(sby + 1u, false, 0u, false, 0u, true, 0u);
 
-                uint32_t start_r = (sby == 0u) ? 8u : 0u;
-                for (uint32_t r = start_r; r < rows; r += 8u) {
-                    uint32_t y = y0 + r;
-                    uint32_t r8 = y >> 3;
-                    for (uint32_t x = 0u; x < vis_w; x += 8u) {
-                        uint32_t lc = x >> 3;
-                        uint8_t mp = ls->p.lfh.col_meta[r8 - 1u][lc];
-                        uint8_t mq = ls->p.lfh.col_meta[r8][lc];
-                        uint32_t bsz_q = av1v3_mi_dim(mq >> 5) * 4u;
-                        uint32_t tx_p = av1v3_tx_dim((mp >> 2) & 7u) * 4u;
-                        uint32_t tx_q = av1v3_tx_dim((mq >> 2) & 7u) * 4u;
-                        bool is_blk = ((y & (bsz_q - 1u)) == 0u);
-                        if (!is_blk && (y & (tx_q - 1u)) != 0u) continue;
-                        if (!is_blk && ((mp & 3u) == 3u) && ((mq & 3u) == 3u)) continue;
-                        uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
-                        if (min_tx >= 16u) {
-                            for (uint32_t c = 0u; c < 8u; ++c)
-                                av1enc_lf_filter14_1d(&ls->p.lfh.blk_y[8u + r][x + c], 64, limit, blimit, thresh);
-                        } else {
-                            for (uint32_t c = 0u; c < 8u; ++c)
-                                av1enc_lf_filter8_1d(&ls->p.lfh.blk_y[8u + r][x + c], 64, limit, blimit, thresh);
-                        }
-                    }
-                }
-                fence_memory();
-                if (sby > 0u) {
-                    for (uint32_t r = 0u; r < 8u; ++r) {
-                        write_dram_bytes(dst_acc, (y0 - 8u + r) * y_stride + col_off, ls->p.lfh.blk_y[r], DMA_ALIGN);
-                    }
-                }
-                if (sby + 1u < sb_rows) {
-                    for (uint32_t r = 0u; r < rows - 8u; ++r) {
-                        write_dram_bytes(dst_acc, (y0 + r) * y_stride + col_off, ls->p.lfh.blk_y[8u + r], DMA_ALIGN);
-                    }
-                    for (uint32_t r = 0u; r < 8u; ++r) memcpy(ls->prev_bot[r], ls->p.lfh.blk_y[8u + rows - 8u + r], 64u);
+        const uint32_t y0 = r8 * 8u;
+        const uint32_t th_y = has_top ? 7u : 0u;
+        const uint32_t bh_y = has_bot ? min_u32(7u, height - (y0 + 8u)) : 0u;
+        for (uint32_t r = 7u - th_y; r < 15u + bh_y; ++r) {
+            uint32_t y = y0 + r - 7u;
+            read_dram_bytes(src_acc, y * y_stride, ls->p.lfh.row_y[r], y_stride);
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+
+        if (has_top) {
+            for (uint32_t x = 0u; x < width; x += 8u) {
+                uint32_t c8 = x >> 3;
+                uint8_t mp = ls->p.lfh.row_meta[0][c8];
+                uint8_t mq = ls->p.lfh.row_meta[1][c8];
+                uint32_t bsz_q = av1v3_mi_dim(mq >> 5) * 4u;
+                uint32_t tx_p = av1v3_tx_dim((mp >> 2) & 7u) * 4u;
+                uint32_t tx_q = av1v3_tx_dim((mq >> 2) & 7u) * 4u;
+                bool is_blk = ((y0 & (bsz_q - 1u)) == 0u);
+                if (!is_blk && (y0 & (tx_q - 1u)) != 0u) continue;
+                if (!is_blk && ((mp & 3u) == 3u) && ((mq & 3u) == 3u)) continue;
+                uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
+                if (min_tx >= 16u) {
+                    for (uint32_t c = 0u; c < 8u; ++c)
+                        av1enc_lf_filter14_1d(&ls->p.lfh.row_y[7][x + c], 1920, limit, blimit, thresh);
                 } else {
-                    for (uint32_t r = 0u; r < rows; ++r) {
-                        write_dram_bytes(dst_acc, (y0 + r) * y_stride + col_off, ls->p.lfh.blk_y[8u + r], DMA_ALIGN);
-                    }
-                }
-                noc_async_write_barrier();
-            }
-        } else {
-            uint32_t ct = task - sb_cols;
-            uint32_t pl = ct / pair_cols;
-            uint32_t pc = ct % pair_cols;
-            uint32_t sbx0 = pc * 2u;
-            uint32_t col_off = sbx0 * 32u;
-            uint32_t vis_w = min_u32(64u, cw - col_off);
-            uint8_t *mi_pages = reinterpret_cast<uint8_t *>(ls->dma_row);
-            for (uint32_t sby = 0u; sby < sb_rows; sby += 2u) {
-                uint32_t nb = min_u32(2u, sb_rows - sby);
-                uint32_t nh = (sbx0 + 1u < sb_cols) ? 2u : 1u;
-                for (uint32_t k = 0u; k < nb; ++k) {
-                    for (uint32_t h = 0u; h < nh; ++h) {
-                        noc_async_read_page(((sby + k) * sb_cols + sbx0 + h) * SB_SLOT_PAGES, rec_acc,
-                                            l1_addr(mi_pages + (k * 2u + h) * PAGE_BYTES));
-                    }
-                }
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                for (uint32_t k = 0u; k < nb; ++k) {
-                    for (uint32_t h = 0u; h < nh; ++h) {
-                        const auto *nr = reinterpret_cast<const Av1V3SbRecord *>(mi_pages + (k * 2u + h) * PAGE_BYTES);
-                        for (uint32_t lr = 0u; lr < 8u && (sby + k) * 8u + lr < mi8_rows; ++lr)
-                            for (uint32_t lc = 0u; lc < 8u; ++lc)
-                                ls->p.lfh.col_meta[(sby + k) * 8u + lr][h * 8u + lc] = pack_lf_meta(nr->mi[lr][lc]);
-                    }
+                    for (uint32_t c = 0u; c < 8u; ++c)
+                        av1enc_lf_filter8_1d(&ls->p.lfh.row_y[7][x + c], 1920, limit, blimit, thresh);
                 }
             }
+        }
+        if (has_bot) {
+            const uint32_t y_bot = y0 + 8u;
+            for (uint32_t x = 0u; x < width; x += 8u) {
+                uint32_t c8 = x >> 3;
+                uint8_t mp = ls->p.lfh.row_meta[1][c8];
+                uint8_t mq = ls->p.lfh.row_meta[2][c8];
+                uint32_t bsz_q = av1v3_mi_dim(mq >> 5) * 4u;
+                uint32_t tx_p = av1v3_tx_dim((mp >> 2) & 7u) * 4u;
+                uint32_t tx_q = av1v3_tx_dim((mq >> 2) & 7u) * 4u;
+                bool is_blk = ((y_bot & (bsz_q - 1u)) == 0u);
+                if (!is_blk && (y_bot & (tx_q - 1u)) != 0u) continue;
+                if (!is_blk && ((mp & 3u) == 3u) && ((mq & 3u) == 3u)) continue;
+                uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
+                if (min_tx >= 16u) {
+                    for (uint32_t c = 0u; c < 8u; ++c)
+                        av1enc_lf_filter14_1d(&ls->p.lfh.row_y[15][x + c], 1920, limit, blimit, thresh);
+                } else {
+                    for (uint32_t c = 0u; c < 8u; ++c)
+                        av1enc_lf_filter8_1d(&ls->p.lfh.row_y[15][x + c], 1920, limit, blimit, thresh);
+                }
+            }
+        }
+        fence_memory();
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            write_dram_bytes(dst_acc, (y0 + r) * y_stride, ls->p.lfh.row_y[7u + r], y_stride);
+        }
+        noc_async_write_barrier();
+
+        const uint32_t cy0 = r8 * 4u;
+        const uint32_t th_c = has_top ? 3u : 0u;
+        const uint32_t bh_c = has_bot ? min_u32(3u, ch - (cy0 + 4u)) : 0u;
+        for (uint32_t pl = 0u; pl < 2u; ++pl) {
             uint32_t p_off = pl ? v_off : u_off;
-            for (uint32_t sby = 0u; sby < sb_rows; ++sby) {
-                uint32_t y0 = sby * 32u;
-                uint32_t rows = min_u32(32u, ch - y0);
-                if (sby > 0u) {
-                    for (uint32_t r = 0u; r < 4u; ++r) memcpy(ls->p.lfh.blk_c[r], ls->prev_bot[r], 64u);
-                }
-                for (uint32_t r = 0u; r < rows; ++r) {
-                    read_dram_bytes(src_acc, p_off + (y0 + r) * uv_stride + col_off, ls->p.lfh.blk_c[4u + r], DMA_ALIGN);
-                }
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-
-                uint32_t start_r = (sby == 0u) ? 4u : 0u;
-                for (uint32_t r = start_r; r < rows; r += 4u) {
-                    uint32_t y = y0 + r;
-                    uint32_t r8 = y >> 2;
-                    for (uint32_t x = 0u; x < vis_w; x += 4u) {
-                        uint32_t lc = x >> 2;
-                        uint32_t bp = ls->p.lfh.col_meta[r8 - 1u][lc] >> 5;
-                        uint32_t bq = ls->p.lfh.col_meta[r8][lc] >> 5;
-                        uint32_t tx_p = 4u << bp;
-                        uint32_t tx_q = 4u << bq;
-                        if ((y & (tx_q - 1u)) != 0u) continue;
-                        uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
-                        if (min_tx <= 4u) {
-                            for (uint32_t c = 0u; c < 4u; ++c)
-                                av1v3_lf_filter4_1d(&ls->p.lfh.blk_c[4u + r][x + c], 64, limit, blimit, thresh);
-                        } else {
-                            for (uint32_t c = 0u; c < 4u; ++c)
-                                av1enc_lf_filter6_1d(&ls->p.lfh.blk_c[4u + r][x + c], 64, limit, blimit, thresh);
-                        }
-                    }
-                }
-                fence_memory();
-                if (sby > 0u) {
-                    for (uint32_t r = 0u; r < 4u; ++r) {
-                        write_dram_bytes(dst_acc, p_off + (y0 - 4u + r) * uv_stride + col_off, ls->p.lfh.blk_c[r], DMA_ALIGN);
-                    }
-                }
-                if (sby + 1u < sb_rows) {
-                    for (uint32_t r = 0u; r < rows - 4u; ++r) {
-                        write_dram_bytes(dst_acc, p_off + (y0 + r) * uv_stride + col_off, ls->p.lfh.blk_c[4u + r], DMA_ALIGN);
-                    }
-                    for (uint32_t r = 0u; r < 4u; ++r) memcpy(ls->prev_bot[r], ls->p.lfh.blk_c[4u + rows - 4u + r], 64u);
-                } else {
-                    for (uint32_t r = 0u; r < rows; ++r) {
-                        write_dram_bytes(dst_acc, p_off + (y0 + r) * uv_stride + col_off, ls->p.lfh.blk_c[4u + r], DMA_ALIGN);
-                    }
-                }
-                noc_async_write_barrier();
+            for (uint32_t r = 3u - th_c; r < 7u + bh_c; ++r) {
+                uint32_t y = cy0 + r - 3u;
+                read_dram_bytes(src_acc, p_off + y * uv_stride, ls->p.lfh.row_c[r], uv_stride);
             }
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            if (has_top) {
+                for (uint32_t x = 0u; x < cw; x += 4u) {
+                    uint32_t c8 = x >> 2;
+                    uint32_t bp = ls->p.lfh.row_meta[0][c8] >> 5;
+                    uint32_t bq = ls->p.lfh.row_meta[1][c8] >> 5;
+                    uint32_t tx_p = 4u << bp;
+                    uint32_t tx_q = 4u << bq;
+                    if ((cy0 & (tx_q - 1u)) != 0u) continue;
+                    uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
+                    if (min_tx <= 4u) {
+                        for (uint32_t c = 0u; c < 4u; ++c)
+                            av1v3_lf_filter4_1d(&ls->p.lfh.row_c[3][x + c], 960, limit, blimit, thresh);
+                    } else {
+                        for (uint32_t c = 0u; c < 4u; ++c)
+                            av1enc_lf_filter6_1d(&ls->p.lfh.row_c[3][x + c], 960, limit, blimit, thresh);
+                    }
+                }
+            }
+            if (has_bot) {
+                const uint32_t cy_bot = cy0 + 4u;
+                for (uint32_t x = 0u; x < cw; x += 4u) {
+                    uint32_t c8 = x >> 2;
+                    uint32_t bp = ls->p.lfh.row_meta[1][c8] >> 5;
+                    uint32_t bq = ls->p.lfh.row_meta[2][c8] >> 5;
+                    uint32_t tx_p = 4u << bp;
+                    uint32_t tx_q = 4u << bq;
+                    if ((cy_bot & (tx_q - 1u)) != 0u) continue;
+                    uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
+                    if (min_tx <= 4u) {
+                        for (uint32_t c = 0u; c < 4u; ++c)
+                            av1v3_lf_filter4_1d(&ls->p.lfh.row_c[7][x + c], 960, limit, blimit, thresh);
+                    } else {
+                        for (uint32_t c = 0u; c < 4u; ++c)
+                            av1enc_lf_filter6_1d(&ls->p.lfh.row_c[7][x + c], 960, limit, blimit, thresh);
+                    }
+                }
+            }
+            fence_memory();
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                write_dram_bytes(dst_acc, p_off + (cy0 + r) * uv_stride, ls->p.lfh.row_c[3u + r], uv_stride);
+            }
+            noc_async_write_barrier();
         }
     }
 }
@@ -676,22 +662,31 @@ static __attribute__((noinline, optimize("O2"))) void cdef_pass_parallel(
     const uint32_t sb_rows = ((height >> 4) + 3u) >> 2;
     const uint32_t pair_cols = (sb_cols + 1u) >> 1;
     const uint32_t total_pairs = sb_rows * pair_cols;
+    const uint32_t split_v = (total_pairs > num_workers) ? 2u : 1u;
+    const uint32_t total_tasks = total_pairs * split_v;
     const uint32_t y_stride = align_up(width, DMA_ALIGN);
     const uint32_t cw = width >> 1, ch = height >> 1;
     const uint32_t uv_stride = align_up(cw, DMA_ALIGN);
     const uint32_t u_off = y_stride * height;
     const uint32_t v_off = u_off + uv_stride * ch;
 
-    for (uint32_t idx = rank; idx < total_pairs; idx += num_workers) {
+    for (uint32_t task = rank; task < total_tasks; task += num_workers) {
+        uint32_t idx = (split_v == 2u) ? (task >> 1) : task;
+        uint32_t vhalf = (split_v == 2u) ? (task & 1u) : 0u;
         uint32_t sby = idx / pair_cols;
         uint32_t pc = idx % pair_cols;
         uint32_t sbx0 = pc * 2u;
         uint32_t n_sb = (sbx0 + 1u < sb_cols) ? 2u : 1u;
 
-        uint32_t x0 = sbx0 * 64u, y0 = sby * 64u;
+        uint32_t x0 = sbx0 * 64u;
+        uint32_t sb_y0 = sby * 64u;
+        uint32_t sb_ph = min_u32(64u, height - sb_y0);
+        uint32_t lr_off = (split_v == 2u) ? (vhalf * 4u) : 0u;
+        uint32_t y0 = sb_y0 + lr_off * 8u;
+        if (y0 >= height) continue;
         uint32_t pw = min_u32(n_sb * 64u, width - x0);
-        uint32_t ph = min_u32(64u, height - y0);
-        uint32_t cx0 = sbx0 * 32u, cy0 = sby * 32u;
+        uint32_t ph = min_u32((split_v == 2u) ? 32u : 64u, sb_ph - lr_off * 8u);
+        uint32_t cx0 = sbx0 * 32u, cy0 = y0 >> 1;
         uint32_t cpw = pw >> 1, cph = ph >> 1;
 
         for (uint32_t h = 0u; h < n_sb; ++h) {
@@ -775,7 +770,7 @@ static __attribute__((noinline, optimize("O2"))) void cdef_pass_parallel(
         }
 
         for (uint32_t by = 0u; by < ph; by += 8u) {
-            uint32_t lr = by >> 3;
+            uint32_t lr = lr_off + (by >> 3);
             for (uint32_t bx = 0u; bx < pw; bx += 8u) {
                 uint32_t h = bx >> 6;
                 uint32_t lc = (bx >> 3) & 7u;
@@ -901,7 +896,11 @@ static __attribute__((noinline, optimize("O2"))) void run_phaseb() {
 
     if (!timed_out) {
         if (best_lf > 0u) {
-            lf_pass_vertical(rec_acc, unfilt_acc, recon_acc, width, height, best_lf, rank, num_workers, ls);
+            if (cdef_on) {
+                lf_pass_vertical(rec_acc, unfilt_acc, recon_acc, width, height, best_lf, rank, num_workers, ls);
+            } else {
+                lf_pass_vertical(rec_acc, unfilt_acc, unfilt_acc, width, height, best_lf, rank, num_workers, ls);
+            }
             if (!barrier_workers(rec_acc, total_sbs, (tag << 4) | 2u, 2u,
                                  rank, num_workers, frame_start, wait_unit, ls)) {
                 timed_out = true;
@@ -911,7 +910,7 @@ static __attribute__((noinline, optimize("O2"))) void run_phaseb() {
             if (cdef_on) {
                 lf_pass_horizontal(rec_acc, recon_acc, unfilt_acc, width, height, best_lf, rank, num_workers, ls);
             } else {
-                lf_pass_horizontal(rec_acc, recon_acc, recon_acc, width, height, best_lf, rank, num_workers, ls);
+                lf_pass_horizontal(rec_acc, unfilt_acc, recon_acc, width, height, best_lf, rank, num_workers, ls);
             }
             if (cdef_on && !barrier_workers(rec_acc, total_sbs, (tag << 4) | 3u, 3u,
                                             rank, num_workers, frame_start, wait_unit, ls)) {

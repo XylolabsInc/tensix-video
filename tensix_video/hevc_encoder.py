@@ -22,7 +22,7 @@ STACK = 16384
 WORKER_SCRATCH = 245760
 DEBLOCK_SCRATCH = 81920
 MAX_SLICES = 15
-RUNTIME_SLOTS = 28
+RUNTIME_SLOTS = 32
 INCLUDE_RE = re.compile(r'^\s*#include\s+"([^"]+)"\s*$')
 
 
@@ -202,6 +202,25 @@ class HEVCEncoder:
         self._deblock_coords = all_coords[:min(total_cores, self._rows)]
         self.pass1_cores = len(self._worker_coords) + len(self._entropy_coords)
         self.pass2_cores = len(self._deblock_coords)
+        self._db_l1_sync = (
+            len(self._deblock_coords) >= self._rows
+            and hasattr(self._device, "worker_core_from_logical_core")
+        )
+        self._db_prev_noc: list[tuple[int, int]] = []
+        self._db_next_noc: list[tuple[int, int]] = []
+        for rank in range(len(self._deblock_coords)):
+            if self._db_l1_sync and rank > 0:
+                px, py = self._deblock_coords[rank - 1]
+                pc = self._device.worker_core_from_logical_core(ttnn.CoreCoord(px, py))
+                self._db_prev_noc.append((int(pc.x), int(pc.y)))
+            else:
+                self._db_prev_noc.append((0xFFFFFFFF, 0xFFFFFFFF))
+            if self._db_l1_sync and rank + 1 < self._rows:
+                nx, ny = self._deblock_coords[rank + 1]
+                nc = self._device.worker_core_from_logical_core(ttnn.CoreCoord(nx, ny))
+                self._db_next_noc.append((int(nc.x), int(nc.y)))
+            else:
+                self._db_next_noc.append((0xFFFFFFFF, 0xFFFFFFFF))
 
         if os.environ.get("TT_METAL_SIMULATOR"):
             self._wait_unit = max(1 << 26, self._cols * self._rows * 1048576) // 256
@@ -446,6 +465,10 @@ class HEVCEncoder:
         for rank, (x, y) in enumerate(self._deblock_coords):
             args = list(base_db)
             args[13] = rank
+            if db_pass == 2:
+                px, py = self._db_prev_noc[rank]
+                nx, ny = self._db_next_noc[rank]
+                args.extend([px, py, nx, ny])
             db_rt[x][y] = args + [0] * (RUNTIME_SLOTS - len(args))
         return [self._unfiltered, self._records, self._recon, self._completion,
                 self._code, self._ref, self._dmeta, self._rc]
@@ -481,6 +504,9 @@ class HEVCEncoder:
         is_p = (poc != 0)
         self._upload_source(mv)
         p1 = self._build_pass1(self._source, analyze=True, is_p=is_p, poc=poc)
+        if self._db_l1_sync:
+            db_fused = self._build_deblock(is_p=is_p, poc=poc, db_pass=2)
+            return (is_p, poc), p1, db_fused, None
         db_v = self._build_deblock(is_p=is_p, poc=poc, db_pass=0)
         db_h = self._build_deblock(is_p=is_p, poc=poc, db_pass=1)
         return (is_p, poc), p1, db_v, db_h
@@ -521,12 +547,13 @@ class HEVCEncoder:
     def encode(self, raw) -> HEVCEncodedFrame:
         mv = self._validate_frame(raw)
         try:
-            (is_p, poc), (p1_bufs, p1_desc), (db_v_bufs, db_v_desc), (db_h_bufs, db_h_desc) = self._prepare_frame(mv)
+            (is_p, poc), (p1_bufs, p1_desc), (db_v_bufs, db_v_desc), db_h = self._prepare_frame(mv)
             if self._can_fuse_deblock:
                 t0 = perf_counter()
                 self._tt.generic_op(p1_bufs, p1_desc)
                 self._tt.generic_op(db_v_bufs, db_v_desc)
-                self._tt.generic_op(db_h_bufs, db_h_desc)
+                if db_h is not None:
+                    self._tt.generic_op(db_h[0], db_h[1])
                 self._tt.synchronize_device(self._device)
                 dev_s = perf_counter() - t0
                 size, level, next_qp, used_qp, debt, dev_s = self._check_pass1(is_p, poc, dev_s)
@@ -535,7 +562,8 @@ class HEVCEncoder:
             size, level, next_qp, used_qp, debt, dev_s = self._check_pass1(is_p, poc, dev_s)
             t_db = perf_counter()
             self._tt.generic_op(db_v_bufs, db_v_desc)
-            self._tt.generic_op(db_h_bufs, db_h_desc)
+            if db_h is not None:
+                self._tt.generic_op(db_h[0], db_h[1])
             self._tt.synchronize_device(self._device)
             deblock_s = perf_counter() - t_db
             return self._finalize_frame(is_p, poc, size, level, next_qp, used_qp, debt, dev_s, deblock_s)

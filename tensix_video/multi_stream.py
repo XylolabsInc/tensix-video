@@ -509,20 +509,25 @@ class MultiStreamEncoder:
                     enc._failed = True
                 raise
 
-        # HEVC 3-pass (Pass 1 + vertical deblock + horizontal deblock)
+        # HEVC 2-pass (fused L1-to-L1 V+H deblock) or 3-pass fallback (Pass 1 + V + H)
         mvs = [enc._validate_frame(f) for enc, f in zip(self.encoders, frames)]
         try:
             if self._homogeneous:
+                all_fused = all(enc._db_l1_sync for enc in self.encoders)
                 e_rt, w_rt = tt.RuntimeArgs(), tt.RuntimeArgs()
-                db_v_rt, db_h_rt = tt.RuntimeArgs(), tt.RuntimeArgs()
+                db_v_rt = tt.RuntimeArgs()
+                db_h_rt = None if all_fused else tt.RuntimeArgs()
                 states, p1_bufs_l, db_v_bufs_l, db_h_bufs_l = [], [], [], []
                 for enc, mv in zip(self.encoders, mvs):
                     poc = enc._frame_idx % enc._gop
                     is_p = (poc != 0)
                     enc._upload_source(mv)
                     p1_bufs_l.append(enc._fill_pass1_rt(enc._source, analyze=True, is_p=is_p, poc=poc, e_rt=e_rt, w_rt=w_rt))
-                    db_v_bufs_l.append(enc._fill_deblock_rt(is_p=is_p, poc=poc, db_pass=0, db_rt=db_v_rt))
-                    db_h_bufs_l.append(enc._fill_deblock_rt(is_p=is_p, poc=poc, db_pass=1, db_rt=db_h_rt))
+                    if all_fused:
+                        db_v_bufs_l.append(enc._fill_deblock_rt(is_p=is_p, poc=poc, db_pass=2, db_rt=db_v_rt))
+                    else:
+                        db_v_bufs_l.append(enc._fill_deblock_rt(is_p=is_p, poc=poc, db_pass=0, db_rt=db_v_rt))
+                        db_h_bufs_l.append(enc._fill_deblock_rt(is_p=is_p, poc=poc, db_pass=1, db_rt=db_h_rt))
                     states.append((is_p, poc))
                 ct = e0._ct
                 all_p = all(st[0] for st in states)
@@ -545,14 +550,14 @@ class MultiStreamEncoder:
                     semaphores=[],
                     cbs=self._hevc_db_cbs,
                 )
-                db_h_desc = tt.ProgramDescriptor(
+                db_h_desc = None if all_fused else tt.ProgramDescriptor(
                     kernels=[e0._kernel(e0._deblock_reader_src, self._hevc_db_grid, ct, db_h_rt, tt.ReaderConfigDescriptor())],
                     semaphores=[],
                     cbs=self._hevc_db_cbs,
                 )
                 p1_bufs = _dedup_buffers(p1_bufs_l)
                 db_v_bufs = _dedup_buffers(db_v_bufs_l)
-                db_h_bufs = _dedup_buffers(db_h_bufs_l)
+                db_h_bufs = None if all_fused else _dedup_buffers(db_h_bufs_l)
             else:
                 states, p1_items, db_v_items, db_h_items = [], [], [], []
                 for enc, mv in zip(self.encoders, mvs):
@@ -560,16 +565,21 @@ class MultiStreamEncoder:
                     states.append(st)
                     p1_items.append(p1)
                     db_v_items.append(db_v)
-                    db_h_items.append(db_h)
+                    if db_h is not None:
+                        db_h_items.append(db_h)
                 p1_bufs, p1_desc = merge_program_descriptors(tt, p1_items)
                 db_v_bufs, db_v_desc = merge_program_descriptors(tt, db_v_items)
-                db_h_bufs, db_h_desc = merge_program_descriptors(tt, db_h_items)
+                if db_h_items:
+                    db_h_bufs, db_h_desc = merge_program_descriptors(tt, db_h_items)
+                else:
+                    db_h_bufs, db_h_desc = None, None
 
             if all(enc._can_fuse_deblock for enc in self.encoders):
                 t0 = perf_counter()
                 tt.generic_op(p1_bufs, p1_desc)
                 tt.generic_op(db_v_bufs, db_v_desc)
-                tt.generic_op(db_h_bufs, db_h_desc)
+                if db_h_desc is not None:
+                    tt.generic_op(db_h_bufs, db_h_desc)
                 tt.synchronize_device(self.device)
                 dev_s = perf_counter() - t0
                 self.last_device_s = dev_s
@@ -589,7 +599,8 @@ class MultiStreamEncoder:
             ]
             t_db = perf_counter()
             tt.generic_op(db_v_bufs, db_v_desc)
-            tt.generic_op(db_h_bufs, db_h_desc)
+            if db_h_desc is not None:
+                tt.generic_op(db_h_bufs, db_h_desc)
             tt.synchronize_device(self.device)
             db_s = perf_counter() - t_db
             self.last_device_s = p1_s + db_s

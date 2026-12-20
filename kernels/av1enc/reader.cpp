@@ -1157,7 +1157,7 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b8_v3(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void commit_big_skip(
+static __attribute__((noinline, optimize("O2"))) void commit_big_skip(
     WorkerScratch *ws, Av1V3SbRecord *rec, int lx0, int ly0, int bsize, const Av1V3Mi8 *info)
 {
     int N = (bsize == AV1V3_B64) ? 64 : 32, cN = N >> 1, d8 = N >> 3;
@@ -1190,7 +1190,7 @@ static __attribute__((noinline, optimize("Os"))) void commit_big_skip(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void commit_b16(
+static __attribute__((noinline, optimize("O2"))) void commit_b16(
     Av1V3SbRecord *rec, Av1V3NbWin *nb, int br, int bc, const Av1V3Cand16 *b16)
 {
     int lx0 = bc * 16, ly0 = br * 16, clx0 = bc * 8, cly0 = br * 8;
@@ -1208,7 +1208,7 @@ static __attribute__((noinline, optimize("Os"))) void commit_b16(
     }
 }
 
-static __attribute__((noinline, optimize("Os"))) void commit_b8(
+static __attribute__((noinline, optimize("O2"))) void commit_b8(
     Av1V3SbRecord *rec, Av1V3NbWin *nb, int r8, int c8, const Av1V3Cand8 *b8)
 {
     rec->mi[r8][c8] = b8->info;

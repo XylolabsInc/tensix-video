@@ -123,19 +123,20 @@ static inline void vp9v3_predict_nxn(
     const uint8_t *top, const uint8_t *left, uint8_t tl, uint8_t *pred)
 {
     if (mode == VP9_DC_PRED) {
+        const unsigned sh = 31u - (unsigned)__builtin_clz(n);
         uint32_t dc;
         if (have_above && have_left) {
             uint32_t sum = n;
             for (unsigned i = 0; i < n; ++i) sum += top[i] + left[i];
-            dc = sum / (2u * n);
+            dc = sum >> (sh + 1u);
         } else if (have_above) {
             uint32_t sum = n >> 1;
             for (unsigned i = 0; i < n; ++i) sum += top[i];
-            dc = sum / n;
+            dc = sum >> sh;
         } else if (have_left) {
             uint32_t sum = n >> 1;
             for (unsigned i = 0; i < n; ++i) sum += left[i];
-            dc = sum / n;
+            dc = sum >> sh;
         } else {
             dc = 128u;
         }
@@ -153,9 +154,11 @@ static inline void vp9v3_predict_nxn(
         int tlv = have_above && have_left ? (int)tl : (!have_above ? 127 : 129);
         for (unsigned r = 0; r < n; ++r) {
             int lv = have_left ? (int)left[r] : 129;
+            int base = lv - tlv;
+            uint8_t *pr = pred + r * n;
             for (unsigned c = 0; c < n; ++c) {
                 int av = have_above ? (int)top[c] : 127;
-                pred[r * n + c] = vp9enc_clip8(lv + av - tlv);
+                pr[c] = vp9enc_clip8(base + av);
             }
         }
     }

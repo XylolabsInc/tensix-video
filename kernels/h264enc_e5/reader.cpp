@@ -13,7 +13,6 @@ void load_row_source_strip(const Access &src, const Picture &p, unsigned y, Work
     uint8_t *dsts[3] = {ws.src_y, ws.src_u, ws.src_v};
     for (unsigned plane = 0; plane < 3; ++plane) {
         const unsigned span = p.span(plane);
-        const unsigned vw = p.visible_width(plane);
         const unsigned vh = p.visible_height(plane);
         const unsigned stride = p.stride(plane);
         const unsigned base_off = p.offset(plane);
@@ -26,9 +25,16 @@ void load_row_source_strip(const Access &src, const Picture &p, unsigned y, Work
                 prev_sy = sy;
             }
         }
-        noc_async_read_barrier();
-        invalidate_l1_cache();
-        prev_sy = ~0u;
+    }
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    for (unsigned plane = 0; plane < 3; ++plane) {
+        const unsigned span = p.span(plane);
+        const unsigned vw = p.visible_width(plane);
+        const unsigned vh = p.visible_height(plane);
+        const unsigned stride = p.stride(plane);
+        uint8_t *dst = dsts[plane];
+        unsigned prev_sy = ~0u;
         for (unsigned r = 0; r < span; ++r) {
             const unsigned sy = minimum(y * span + r, vh - 1);
             uint8_t *row_dst = dst + r * stride;
@@ -72,13 +78,11 @@ inline void copy_mb_source_from_strip(const Picture &p, unsigned x, WorkerScratc
 }
 
 template<class Access>
-void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
-                          int oy, unsigned win_h, unsigned lpad, unsigned rpad,
-                          uint8_t *dst, unsigned dst_stride) {
-    const int pw = int(p.mb_width(plane)), ph = int(p.mb_height(plane));
+void issue_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
+                           int oy, unsigned win_h, uint8_t *dst, unsigned dst_stride) {
+    const int ph = int(p.mb_height(plane));
     const unsigned dram_stride = p.mb_stride(plane), base_off = p.mb_offset(plane);
     int prev_sy = -1;
-    // Issue all unique DRAM row reads asynchronously, ONE barrier per plane!
     for (unsigned r = 0; r < win_h; ++r) {
         const int sy = clamp_int(oy + int(r), 0, ph - 1);
         if (sy != prev_sy) {
@@ -86,9 +90,12 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
             prev_sy = sy;
         }
     }
-    noc_async_read_barrier();
-    invalidate_l1_cache();
-    prev_sy = -1;
+}
+
+void pad_ref_plane_strip(const Picture &p, unsigned plane, int oy, unsigned win_h,
+                         unsigned lpad, unsigned rpad, uint8_t *dst, unsigned dst_stride) {
+    const int pw = int(p.mb_width(plane)), ph = int(p.mb_height(plane));
+    int prev_sy = -1;
     for (unsigned r = 0; r < win_h; ++r) {
         const int sy = clamp_int(oy + int(r), 0, ph - 1);
         uint8_t *row_dst = dst + r * dst_stride;
@@ -111,12 +118,16 @@ void load_row_ref_strip(const Access &ref, const Picture &p, unsigned y,
                         WorkerScratch &ws, unsigned &ry_stride, unsigned &ruv_stride) {
     ry_stride = p.mb_stride(0) + 2 * ref_pad;
     ruv_stride = p.mb_stride(1) + 2 * ref_pad;
-    load_ref_plane_strip(ref, p, 0, int(y * 16) - int(ref_luma_origin), ref_luma_span,
-                         18, 20, ws.ref_y, ry_stride);
-    load_ref_plane_strip(ref, p, 1, int(y * 8) - int(ref_chroma_origin), ref_chroma_span,
-                         8, 10, ws.ref_u, ruv_stride);
-    load_ref_plane_strip(ref, p, 2, int(y * 8) - int(ref_chroma_origin), ref_chroma_span,
-                         8, 10, ws.ref_v, ruv_stride);
+    const int oy_y = int(y * 16) - int(ref_luma_origin);
+    const int oy_c = int(y * 8) - int(ref_chroma_origin);
+    issue_ref_plane_strip(ref, p, 0, oy_y, ref_luma_span, ws.ref_y, ry_stride);
+    issue_ref_plane_strip(ref, p, 1, oy_c, ref_chroma_span, ws.ref_u, ruv_stride);
+    issue_ref_plane_strip(ref, p, 2, oy_c, ref_chroma_span, ws.ref_v, ruv_stride);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    pad_ref_plane_strip(p, 0, oy_y, ref_luma_span, 18, 20, ws.ref_y, ry_stride);
+    pad_ref_plane_strip(p, 1, oy_c, ref_chroma_span, 8, 10, ws.ref_u, ruv_stride);
+    pad_ref_plane_strip(p, 2, oy_c, ref_chroma_span, 8, 10, ws.ref_v, ruv_stride);
 }
 }  // namespace
 
@@ -136,11 +147,12 @@ extern "C" void h264enc_thread() {
     unsigned y0 = 0, y1 = p.rows();
     slice_row_bounds(p.rows(), arg(slice_id), arg(num_slices), y0, y1);
 
-    alignas(dma_alignment) uint32_t ready[dma_alignment / sizeof(uint32_t)];
-    Edges left{};
+    Edges left{}, cur_above_edge{}, next_above_edge{};
     MotionInfo left_mv{}, mv_b{}, mv_c{}, mv_d{};
     TileMath math;
     bool aborted = false;
+    const unsigned dep_bytes = p.is_p ? (3 * dma_alignment) : (2 * dma_alignment);
+    const unsigned cols = p.cols();
 
     for (unsigned y = y0 + arg(worker); y < y1 && !aborted; y += arg(workers)) {
         const uint32_t row_token = (p.tag << 12) | (y + 1u);
@@ -158,7 +170,7 @@ extern "C" void h264enc_thread() {
 
         uint8_t prev_above_tl[3] = {128, 128, 128};
         uint8_t cur_tl[3] = {128, 128, 128};
-        for (unsigned x = 0; x < p.cols(); ++x) {
+        for (unsigned x = 0; x < cols; ++x) {
             const Edges *above_ptr = nullptr;
             const uint8_t *tl_ptr = nullptr;
             const MotionInfo *mv_a_ptr = x ? &left_mv : nullptr;
@@ -167,50 +179,74 @@ extern "C" void h264enc_thread() {
             const MotionInfo *mv_d_ptr = nullptr;
 
             if (y > y0) {
-                if (x > 0) {
+                const unsigned previous = (y - 1) * cols;
+                if (x == 0) {
+                    const unsigned dependency = previous + (cols > 1 ? 1u : 0u);
+                    if (!wait_record_bytes(slots, dependency, p.tag, ws.dep_buf, dep_bytes, start_wall, budget)) {
+                        cb_reserve_back(record_cb, 1);
+                        auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
+                        *reinterpret_cast<volatile uint32_t *>(&slot.ready) = ready_abort;
+                        asm volatile("fence" ::: "memory");
+                        cb_push_back(record_cb, 1);
+                        aborted = true;
+                        break;
+                    }
+                    if (cols > 1) {
+                        next_above_edge = *reinterpret_cast<const Edges *>(ws.dep_buf + dma_alignment);
+                        if (p.is_p) {
+                            mv_c = *reinterpret_cast<const MotionInfo *>(ws.dep_buf + 2 * dma_alignment);
+                            mv_c_ptr = &mv_c;
+                        }
+                        read_bytes(slots, previous * slot_size + dma_alignment, ws.above_buf,
+                                   p.is_p ? (2 * dma_alignment) : dma_alignment);
+                        noc_async_read_barrier();
+                        invalidate_l1_cache();
+                        cur_above_edge = *reinterpret_cast<const Edges *>(ws.above_buf);
+                        if (p.is_p) {
+                            mv_b = *reinterpret_cast<const MotionInfo *>(ws.above_buf + dma_alignment);
+                            mv_b_ptr = &mv_b;
+                        }
+                    } else {
+                        cur_above_edge = *reinterpret_cast<const Edges *>(ws.dep_buf + dma_alignment);
+                        if (p.is_p) {
+                            mv_b = *reinterpret_cast<const MotionInfo *>(ws.dep_buf + 2 * dma_alignment);
+                            mv_b_ptr = &mv_b;
+                        }
+                    }
+                } else {
                     cur_tl[0] = prev_above_tl[0];
                     cur_tl[1] = prev_above_tl[1];
                     cur_tl[2] = prev_above_tl[2];
                     tl_ptr = cur_tl;
-                }
-                const unsigned previous = (y - 1) * p.cols();
-                const unsigned dependency = previous + x + (x + 1 < p.cols());
-                if (!wait_record(slots, dependency, p.tag, ready, start_wall, budget)) {
-                    cb_reserve_back(record_cb, 1);
-                    auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
-                    *reinterpret_cast<volatile uint32_t *>(&slot.ready) = ready_abort;
-                    asm volatile("fence" ::: "memory");
-                    cb_push_back(record_cb, 1);
-                    aborted = true;
-                    break;
-                }
-                read_bytes(slots, (previous + x) * slot_size + dma_alignment, ws.above_buf, dma_alignment);
-                if (p.is_p) {
-                    read_bytes(slots, (previous + x) * slot_size + 2 * dma_alignment,
-                               ws.above_buf + dma_alignment, dma_alignment);
-                    if (x + 1 < p.cols()) {
-                        read_bytes(slots, (previous + x + 1) * slot_size + 2 * dma_alignment,
-                                   ws.mvc_buf, dma_alignment);
-                    }
-                }
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                above_ptr = reinterpret_cast<const Edges *>(ws.above_buf);
-                prev_above_tl[0] = above_ptr->bottom[15];
-                prev_above_tl[1] = above_ptr->bottom[23];
-                prev_above_tl[2] = above_ptr->bottom[31];
-                if (p.is_p) {
-                    if (x) {
+                    cur_above_edge = next_above_edge;
+                    if (p.is_p) {
                         mv_d = mv_b;
                         mv_d_ptr = &mv_d;
+                        mv_b = mv_c;
+                        mv_b_ptr = &mv_b;
                     }
-                    mv_b = *reinterpret_cast<const MotionInfo *>(ws.above_buf + dma_alignment);
-                    mv_b_ptr = &mv_b;
-                    if (x + 1 < p.cols()) {
-                        mv_c = *reinterpret_cast<const MotionInfo *>(ws.mvc_buf);
-                        mv_c_ptr = &mv_c;
+                    if (x + 1 < cols) {
+                        const unsigned dependency = previous + x + 1;
+                        if (!wait_record_bytes(slots, dependency, p.tag, ws.dep_buf, dep_bytes, start_wall, budget)) {
+                            cb_reserve_back(record_cb, 1);
+                            auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
+                            *reinterpret_cast<volatile uint32_t *>(&slot.ready) = ready_abort;
+                            asm volatile("fence" ::: "memory");
+                            cb_push_back(record_cb, 1);
+                            aborted = true;
+                            break;
+                        }
+                        next_above_edge = *reinterpret_cast<const Edges *>(ws.dep_buf + dma_alignment);
+                        if (p.is_p) {
+                            mv_c = *reinterpret_cast<const MotionInfo *>(ws.dep_buf + 2 * dma_alignment);
+                            mv_c_ptr = &mv_c;
+                        }
                     }
                 }
+                above_ptr = &cur_above_edge;
+                prev_above_tl[0] = cur_above_edge.bottom[15];
+                prev_above_tl[1] = cur_above_edge.bottom[23];
+                prev_above_tl[2] = cur_above_edge.bottom[31];
             }
 
             copy_mb_source_from_strip(p, x, ws);

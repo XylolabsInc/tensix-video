@@ -10,6 +10,16 @@ namespace h264enc {
 
 class TileMath {
     int32_t *tile[3];
+    int cached_ac_qp = -1;
+    int cached_inter_qp = -1;
+    int cached_chroma_qp = -1;
+    RdoqLumaParams cached_ac_lp{};
+    RdoqLumaParams cached_inter_lp{};
+    unsigned cached_s_chroma = 0;
+    int cached_cm_c[3]{};
+    int cached_cd_c[3]{};
+    int cached_c_thr = 0;
+    uint32_t cached_c_span = 0;
 
     static inline unsigned lane_base(unsigned lane) {
         return ((lane >> 3) << 4) + ((lane & 7u) << 1);
@@ -131,20 +141,27 @@ class TileMath {
         }
     }
 
-    static __attribute__((noinline)) void scale_chroma_blocks(Record &record, int blocks[24][16], int chroma) {
-        const unsigned s_chroma = 15u + unsigned(chroma) / 6u;
-        const int rem = chroma % 6;
-        const int chroma_fac = 1 << (chroma / 6);
-        const int cm0 = multiplier[rem][0], cm1 = multiplier[rem][1], cm2 = multiplier[rem][2];
-        const int cd0 = inverse_multiplier[rem][0] * chroma_fac;
-        const int cd1 = inverse_multiplier[rem][1] * chroma_fac;
-        const int cd2 = inverse_multiplier[rem][2] * chroma_fac;
-        const int cm_c[3] = {cm0, cm1, cm2};
-        const int cd_c[3] = {cd0, cd1, cd2};
-        const uint32_t c_bias = 341u << (s_chroma - 10u);
-        const uint32_t c_min = ((1u << s_chroma) - c_bias + uint32_t(cm0) - 1u) / uint32_t(cm0);
-        const int c_thr = int(c_min) - 1;
-        const uint32_t c_span = uint32_t(c_thr) << 1;
+    __attribute__((noinline)) void scale_chroma_blocks(Record &record, int blocks[24][16], int chroma) {
+        if (chroma != cached_chroma_qp) {
+            cached_chroma_qp = chroma;
+            const unsigned s_chroma = 15u + unsigned(chroma) / 6u;
+            const int rem = chroma % 6;
+            const int chroma_fac = 1 << (chroma / 6);
+            cached_s_chroma = s_chroma;
+            cached_cm_c[0] = multiplier[rem][0];
+            cached_cm_c[1] = multiplier[rem][1];
+            cached_cm_c[2] = multiplier[rem][2];
+            cached_cd_c[0] = inverse_multiplier[rem][0] * chroma_fac;
+            cached_cd_c[1] = inverse_multiplier[rem][1] * chroma_fac;
+            cached_cd_c[2] = inverse_multiplier[rem][2] * chroma_fac;
+            const uint32_t c_bias = 341u << (s_chroma - 10u);
+            const uint32_t c_min = ((1u << s_chroma) - c_bias + uint32_t(cached_cm_c[0]) - 1u) / uint32_t(cached_cm_c[0]);
+            cached_c_thr = int(c_min) - 1;
+            cached_c_span = uint32_t(cached_c_thr) << 1;
+        }
+        const unsigned s_chroma = cached_s_chroma;
+        const int c_thr = cached_c_thr;
+        const uint32_t c_span = cached_c_span;
 
         for (unsigned b = 16; b < 24; ++b) {
             int * __restrict__ blk = blocks[b];
@@ -160,10 +177,10 @@ class TileMath {
                 }
                 const unsigned p0 = i & 1u, p1 = (i >> 2) & 1u;
                 const unsigned c = (p0 ^ p1) ? 2u : p0;
-                const int level = quantize(v, cm_c[c], s_chroma);
+                const int level = quantize(v, cached_cm_c[c], s_chroma);
                 ac[i] = int16_t(level);
                 nz += (level != 0);
-                blk[i] = level * cd_c[c];
+                blk[i] = level * cached_cd_c[c];
             }
             record.nz[b] = uint8_t(nz);
         }
@@ -194,16 +211,22 @@ public:
     }
 
     void scale_ac(Record &record, int blocks[24][16], int luma, int chroma) {
-        const RdoqLumaParams lp = make_rdoq_luma_params(luma, 341u);
+        if (luma != cached_ac_qp) {
+            cached_ac_qp = luma;
+            cached_ac_lp = make_rdoq_luma_params(luma, 341u);
+        }
         for (unsigned b = 0; b < 16; ++b)
-            rdoq_block_luma_fast(record.ac[b], blocks[b], record.nz[b], 1, lp);
+            rdoq_block_luma_fast(record.ac[b], blocks[b], record.nz[b], 1, cached_ac_lp);
         scale_chroma_blocks(record, blocks, chroma);
     }
 
     void scale_inter(Record &record, int blocks[24][16], int luma, int chroma) {
-        const RdoqLumaParams lp = make_rdoq_luma_params(luma, 256u);
+        if (luma != cached_inter_qp) {
+            cached_inter_qp = luma;
+            cached_inter_lp = make_rdoq_luma_params(luma, 256u);
+        }
         for (unsigned b = 0; b < 16; ++b)
-            rdoq_block_luma_fast(record.ac[b], blocks[b], record.nz[b], 0, lp);
+            rdoq_block_luma_fast(record.ac[b], blocks[b], record.nz[b], 0, cached_inter_lp);
         scale_chroma_blocks(record, blocks, chroma);
     }
 

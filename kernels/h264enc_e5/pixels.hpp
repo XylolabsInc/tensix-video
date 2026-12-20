@@ -293,7 +293,7 @@ inline unsigned decimate_score_block(const int16_t *c, unsigned start) {
 }
 
 struct RdoqLumaParams {
-    uint32_t lam, bias, qs2_c[3], ac_span[3];
+    uint32_t lam_d1, lam_d3, lam_d4, lam_d5, bias, qs2_c[3], ac_span[3];
     int m_c[3], im_c[3], ac_bias[3];
     unsigned shift, fshift;
 };
@@ -301,18 +301,31 @@ struct RdoqLumaParams {
 inline RdoqLumaParams make_rdoq_luma_params(int qp, unsigned dz_1024) {
     static constexpr uint32_t e_num[3] = {64, 25, 40};
     RdoqLumaParams p;
-    p.lam = h264_rdo_lambda[clamp_int(qp, 0, 51)];
+    const uint32_t lam = h264_rdo_lambda[clamp_int(qp, 0, 51)];
+    p.lam_d1 = lam << 8;
+    p.lam_d3 = (lam * 3u) << 8;
+    p.lam_d4 = (lam * 4u) << 8;
+    p.lam_d5 = (lam * 5u) << 8;
     p.shift = 15u + unsigned(qp / 6);
     p.fshift = p.shift - 8u;
     p.bias = dz_1024 << (p.shift - 10u);
     const int power = 1 << (qp / 6);
     const int qm = qp % 6;
-    const uint32_t thr = (1u << p.shift) - p.bias;
+    const uint32_t thr1 = (1u << p.shift) - p.bias;
+    const uint32_t thr2 = (2u << p.shift) - p.bias;
     for (unsigned c = 0; c < 3; ++c) {
         p.m_c[c] = multiplier[qm][c];
         p.im_c[c] = inverse_multiplier[qm][c] * power;
-        p.qs2_c[c] = (((uint32_t(p.im_c[c]) * uint32_t(p.im_c[c])) >> 8) * e_num[c]) >> 6;
-        const uint32_t ac_min = (thr + uint32_t(p.m_c[c]) - 1u) / uint32_t(p.m_c[c]);
+        const uint32_t qs2 = (((uint32_t(p.im_c[c]) * uint32_t(p.im_c[c])) >> 8) * e_num[c]) >> 6;
+        p.qs2_c[c] = qs2;
+        uint32_t eff = thr2;
+        if (qs2 > 0u) {
+            const uint32_t f256_min = (p.lam_d3 / qs2 + 258u) >> 1;
+            const uint32_t p1 = f256_min << p.fshift;
+            if (p1 < eff) eff = p1;
+        }
+        if (eff < thr1) eff = thr1;
+        const uint32_t ac_min = (eff + uint32_t(p.m_c[c]) - 1u) / uint32_t(p.m_c[c]);
         const int ab = int(ac_min) - 1;
         p.ac_bias[c] = ab;
         p.ac_span[c] = uint32_t(ab) << 1;
@@ -342,10 +355,10 @@ inline void rdoq_block_luma_fast(int16_t * __restrict__ ac, int * __restrict__ b
         if (lv > 0) {
             const int f256 = int(prod >> p.fshift);
             const int diff256 = (f256 << 1) - ((2 * lv - 1) << 8);
-            uint32_t d_bits = 1u;
-            if (lv == 1)
-                d_bits = (last_zz < 0) ? (3u + unsigned(zz > 3 ? 2u : 1u)) : 3u;
-            if (diff256 <= 0 || uint32_t(diff256) * p.qs2_c[pos] <= ((p.lam * d_bits) << 8))
+            const uint32_t lam_thr = (lv == 1)
+                ? ((last_zz < 0) ? (zz > 3 ? p.lam_d5 : p.lam_d4) : p.lam_d3)
+                : p.lam_d1;
+            if (diff256 <= 0 || uint32_t(diff256) * p.qs2_c[pos] <= lam_thr)
                 --lv;
         }
         if (lv > 0) {

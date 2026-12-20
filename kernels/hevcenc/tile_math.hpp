@@ -9,6 +9,14 @@
 namespace hevcenc {
 
 struct TileMath {
+    mutable HevcRdoqCache rdoq_cache{};
+
+    const HevcRdoqParams &rdoq8_params(int qp, bool is_inter) const {
+        return rdoq_cache.get8(qp, is_inter);
+    }
+    uint32_t chroma_inter_ac_min(int qpc) const {
+        return rdoq_cache.get_chroma_inter_ac_min(qpc);
+    }
     int32_t *reserve_input() const {
         cb_reserve_back(0, 1);
         return reinterpret_cast<int32_t *>(get_write_ptr(0));
@@ -124,6 +132,9 @@ struct TileMath {
         }
         const int32_t *__restrict__ o1 = run_op(op_fwd_dct8_2d);
 
+        const HevcRdoqParams &rp = rdoq8_params(qp, is_inter);
+        const int ab = rp.ac_bias;
+        const uint32_t as = rp.ac_span;
         int32_t deq[4][64];
         int coeff_q[64];
         unsigned any_nz = 0, any_ac = 0;
@@ -135,15 +146,26 @@ struct TileMath {
             const unsigned qb = gb_out_of(q);
             int16_t *__restrict__ lq = lv[q];
             int32_t *__restrict__ dq = deq[q];
+            unsigned has_cand = 0;
             for (unsigned r = 0; r < 8; ++r) {
                 const unsigned co_r = coff8_of(r) + qb;
                 int *__restrict__ cr = coeff_q + r * 8;
-                cr[0] = int(o1[co_r + 0]);  cr[1] = int(o1[co_r + 16]);
-                cr[2] = int(o1[co_r + 4]);  cr[3] = int(o1[co_r + 20]);
-                cr[4] = int(o1[co_r + 8]);  cr[5] = int(o1[co_r + 24]);
-                cr[6] = int(o1[co_r + 12]); cr[7] = int(o1[co_r + 28]);
+                const int c0 = int(o1[co_r + 0]),  c1 = int(o1[co_r + 16]);
+                const int c2 = int(o1[co_r + 4]),  c3 = int(o1[co_r + 20]);
+                const int c4 = int(o1[co_r + 8]),  c5 = int(o1[co_r + 24]);
+                const int c6 = int(o1[co_r + 12]), c7 = int(o1[co_r + 28]);
+                cr[0] = c0; cr[1] = c1; cr[2] = c2; cr[3] = c3;
+                cr[4] = c4; cr[5] = c5; cr[6] = c6; cr[7] = c7;
+                has_cand |= (uint32_t(c0 + ab) > as) | (uint32_t(c1 + ab) > as) |
+                            (uint32_t(c2 + ab) > as) | (uint32_t(c3 + ab) > as) |
+                            (uint32_t(c4 + ab) > as) | (uint32_t(c5 + ab) > as) |
+                            (uint32_t(c6 + ab) > as) | (uint32_t(c7 + ab) > as);
             }
-            const unsigned cnz = hevc_rdoq_quant_dequant(coeff_q, lq, dq, 8, qp, is_inter, true, false);
+            if (!has_cand) {
+                nz[q] = 0;
+                continue;
+            }
+            const unsigned cnz = hevc_rdoq_quant_dequant_fast(coeff_q, lq, dq, 8, rp);
             nz[q] = cnz;
             any_nz |= cnz;
             if (cnz > 1 || (cnz == 1 && lq[0] == 0))

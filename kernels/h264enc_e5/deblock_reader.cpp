@@ -98,12 +98,11 @@ inline bool wait_and_load_top_mb_l1(unsigned tag, DeblockScratch &ds, unsigned m
     return true;
 }
 
-// Direct L1-to-L1 NoC producer: pushes 128B pixels + 64B 64-bit magic tag directly to core (rank+1)'s L1.
+// Direct L1-to-L1 NoC producer: ping-pong sync_pkt[buf_idx] cuts write barriers from 2 to 1 per MB.
 inline void publish_bottom_mb_l1(uint32_t next_noc_x, uint32_t next_noc_y, unsigned tag,
-                                 DeblockScratch &ds, unsigned mb_x,
+                                 DeblockScratch &ds, unsigned mb_x, unsigned buf_idx,
                                  unsigned sy, unsigned su, unsigned sv) {
-    noc_async_write_barrier();
-    uint8_t *pkt = ds.sync_pkt[1];
+    uint8_t *pkt = ds.sync_pkt[buf_idx];
     uint8_t *pix = pkt + dma_alignment;
     pack_bottom_mb_pixels(pix, ds, mb_x, sy, su, sv);
     const uint64_t dst_noc = get_noc_addr(next_noc_x, next_noc_y, local(ds.sync_ring[mb_x]));
@@ -158,90 +157,143 @@ void publish_bottom_mb(const Access &sync, unsigned slot_idx, unsigned tag,
     write_bytes(sync, base_off, pkt, dma_alignment);
 }
 
-inline void filter_mb_in_band(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,
-                              unsigned sy, unsigned su, unsigned sv, int qp,
-                              const DeblockMeta *cur_meta, const DeblockMeta *prev_meta) {
-    const int l_alpha = deblock_alpha[qp];
-    const int l_beta = deblock_beta[qp];
+struct DeblockQpParams {
+    int qp, uv_qp;
+    int l_alpha, l_beta, c_alpha, c_beta;
+};
+
+inline DeblockQpParams make_deblock_qp_params(int qp) {
     const int uv_qp = chroma_qp(qp);
-    const int c_alpha = deblock_alpha[uv_qp];
-    const int c_beta = deblock_beta[uv_qp];
-    if (!l_alpha && !c_alpha) return;
+    return {qp, uv_qp, deblock_alpha[qp], deblock_beta[qp],
+            deblock_alpha[uv_qp], deblock_beta[uv_qp]};
+}
 
+// Left-MB vertical boundary (luma e=0 + chroma ce=0): zero dependency on top row, finalizes (mb_x - 1).
+inline void filter_mb_v_left(DeblockScratch &ds, unsigned mb_x,
+                             unsigned sy, unsigned su, unsigned sv,
+                             const DeblockQpParams &q, const DeblockMeta *cur_meta) {
+    if (mb_x == 0 || (!q.l_alpha && !q.c_alpha)) return;
+    const DeblockMeta &mp = cur_meta[mb_x - 1];
     const DeblockMeta &mq = cur_meta[mb_x];
-    const bool has_inner = mq.is_intra || mq.nz_mask_lo || mq.nz_mask_hi || mq.part_mode;
-    const unsigned e_limit = has_inner ? 4u : 1u;
-    uint8_t bs_v[4][4]{};
-    uint8_t bs_h[4][4]{};
-    unsigned cv_mask = 0, ch_mask = 0;
-
-    uint8_t *y_cur = ds.band_y + 4 * sy;
-    uint8_t *u_cur = ds.band_u + 4 * su;
-    uint8_t *v_cur = ds.band_v + 4 * sv;
-
-    for (unsigned e = 0; e < e_limit; ++e) {
-        if (e == 0 && mb_x == 0) continue;
-        const DeblockMeta &mp = (e == 0) ? cur_meta[mb_x - 1] : mq;
-        const unsigned pbx = (e == 0) ? 3u : e - 1;
-        for (unsigned seg = 0; seg < 4; ++seg) {
-            const unsigned bs = derive_bs(mp, mq, pbx, seg, e, seg, e == 0);
-            bs_v[e][seg] = uint8_t(bs);
-            if (!bs) continue;
-            if ((e & 1u) == 0u) cv_mask |= (1u << (e >> 1));
-            const int tc0 = bs < 4 ? deblock_tc0[bs - 1][qp] : 0;
-            uint8_t *q0 = y_cur + (seg * 4) * sy + (mb_x * 16 + e * 4);
-            filter_sample_luma(q0, 1, bs, l_alpha, l_beta, tc0); q0 += sy;
-            filter_sample_luma(q0, 1, bs, l_alpha, l_beta, tc0); q0 += sy;
-            filter_sample_luma(q0, 1, bs, l_alpha, l_beta, tc0); q0 += sy;
-            filter_sample_luma(q0, 1, bs, l_alpha, l_beta, tc0);
+    if (!mp.is_intra && !mq.is_intra && !mp.part_mode && !mq.part_mode) {
+        const uint16_t mpnz = uint16_t(mp.nz_mask_lo) | (uint16_t(mp.nz_mask_hi) << 8);
+        const uint16_t mqnz = uint16_t(mq.nz_mask_lo) | (uint16_t(mq.nz_mask_hi) << 8);
+        if (!((mpnz & 0x8888u) | (mqnz & 0x1111u)) &&
+            magnitude(int(mp.mv_x[0]) - int(mq.mv_x[0])) < 4 &&
+            magnitude(int(mp.mv_y[0]) - int(mq.mv_y[0])) < 4)
+            return;
+    }
+    uint8_t *y_cur = ds.band_y + 4 * sy + mb_x * 16;
+    uint8_t *u_cur = ds.band_u + 4 * su + mb_x * 8;
+    uint8_t *v_cur = ds.band_v + 4 * sv + mb_x * 8;
+    for (unsigned seg = 0; seg < 4; ++seg) {
+        const unsigned bs = derive_bs(mp, mq, 3u, seg, 0u, seg, true);
+        if (!bs) continue;
+        if (q.l_alpha) {
+            const int tc0 = bs < 4 ? deblock_tc0[bs - 1][q.qp] : 0;
+            uint8_t *q0 = y_cur + (seg * 4) * sy;
+            filter_sample_luma(q0, 1, bs, q.l_alpha, q.l_beta, tc0); q0 += sy;
+            filter_sample_luma(q0, 1, bs, q.l_alpha, q.l_beta, tc0); q0 += sy;
+            filter_sample_luma(q0, 1, bs, q.l_alpha, q.l_beta, tc0); q0 += sy;
+            filter_sample_luma(q0, 1, bs, q.l_alpha, q.l_beta, tc0);
+        }
+        if (q.c_alpha) {
+            const int tc0 = bs < 4 ? deblock_tc0[bs - 1][q.uv_qp] : 0;
+            uint8_t *qu = u_cur + (seg * 2) * su;
+            filter_sample_chroma(qu, 1, bs, q.c_alpha, q.c_beta, tc0);
+            filter_sample_chroma(qu + su, 1, bs, q.c_alpha, q.c_beta, tc0);
+            uint8_t *qv = v_cur + (seg * 2) * sv;
+            filter_sample_chroma(qv, 1, bs, q.c_alpha, q.c_beta, tc0);
+            filter_sample_chroma(qv + sv, 1, bs, q.c_alpha, q.c_beta, tc0);
         }
     }
+}
+
+// Internal vertical edges (luma e=1..3 + chroma ce=1): zero dependency on top row, overlapped with row above.
+inline void filter_mb_v_inner(DeblockScratch &ds, unsigned mb_x,
+                              unsigned sy, unsigned su, unsigned sv,
+                              const DeblockQpParams &q, const DeblockMeta &mq) {
+    if (!q.l_alpha && !q.c_alpha) return;
+    const bool has_nz = (mq.nz_mask_lo | mq.nz_mask_hi) != 0u;
+    if (!mq.is_intra && !has_nz && mq.part_mode != 2u) return;
+    uint8_t *y_cur = ds.band_y + 4 * sy + mb_x * 16;
+    uint8_t *u_cur = ds.band_u + 4 * su + mb_x * 8 + 4;
+    uint8_t *v_cur = ds.band_v + 4 * sv + mb_x * 8 + 4;
+    for (unsigned e = 1; e < 4; ++e) {
+        if ((e & 1u) && !mq.is_intra && !has_nz) continue;
+        for (unsigned seg = 0; seg < 4; ++seg) {
+            const unsigned bs = derive_bs(mq, mq, e - 1u, seg, e, seg, false);
+            if (!bs) continue;
+            if (q.l_alpha) {
+                const int tc0 = bs < 4 ? deblock_tc0[bs - 1][q.qp] : 0;
+                uint8_t *q0 = y_cur + (seg * 4) * sy + e * 4;
+                filter_sample_luma(q0, 1, bs, q.l_alpha, q.l_beta, tc0); q0 += sy;
+                filter_sample_luma(q0, 1, bs, q.l_alpha, q.l_beta, tc0); q0 += sy;
+                filter_sample_luma(q0, 1, bs, q.l_alpha, q.l_beta, tc0); q0 += sy;
+                filter_sample_luma(q0, 1, bs, q.l_alpha, q.l_beta, tc0);
+            }
+            if (e == 2 && q.c_alpha) {
+                const int tc0 = bs < 4 ? deblock_tc0[bs - 1][q.uv_qp] : 0;
+                uint8_t *qu = u_cur + (seg * 2) * su;
+                filter_sample_chroma(qu, 1, bs, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma(qu + su, 1, bs, q.c_alpha, q.c_beta, tc0);
+                uint8_t *qv = v_cur + (seg * 2) * sv;
+                filter_sample_chroma(qv, 1, bs, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma(qv + sv, 1, bs, q.c_alpha, q.c_beta, tc0);
+            }
+        }
+    }
+}
+
+// Horizontal edges (luma e=0..3 + chroma ce=0..1): runs after top row's bottom 4 lines arrive.
+inline void filter_mb_h(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,
+                        unsigned sy, unsigned su, unsigned sv,
+                        const DeblockQpParams &q, const DeblockMeta *cur_meta,
+                        const DeblockMeta *prev_meta) {
+    if (!q.l_alpha && !q.c_alpha) return;
+    const DeblockMeta &mq = cur_meta[mb_x];
+    const bool has_nz = (mq.nz_mask_lo | mq.nz_mask_hi) != 0u;
+    const unsigned e_limit = (mq.is_intra || has_nz || mq.part_mode == 1u) ? 4u : 1u;
+    uint8_t *y_cur = ds.band_y + 4 * sy + mb_x * 16;
+    uint8_t *u_cur = ds.band_u + 4 * su + mb_x * 8;
+    uint8_t *v_cur = ds.band_v + 4 * sv + mb_x * 8;
 
     for (unsigned e = 0; e < e_limit; ++e) {
-        if (e == 0 && mb_y == 0) continue;
+        if (e == 0) {
+            if (mb_y == 0) continue;
+            const DeblockMeta &mp = prev_meta[mb_x];
+            if (!mp.is_intra && !mq.is_intra && !mp.part_mode && !mq.part_mode) {
+                if (!((mp.nz_mask_hi & 0xf0u) | (mq.nz_mask_lo & 0x0fu)) &&
+                    magnitude(int(mp.mv_x[0]) - int(mq.mv_x[0])) < 4 &&
+                    magnitude(int(mp.mv_y[0]) - int(mq.mv_y[0])) < 4)
+                    continue;
+            }
+        } else if ((e & 1u) && !mq.is_intra && !has_nz) {
+            continue;
+        }
         const DeblockMeta &mp = (e == 0) ? prev_meta[mb_x] : mq;
-        const unsigned pby = (e == 0) ? 3u : e - 1;
+        const unsigned pby = (e == 0) ? 3u : e - 1u;
+        const bool do_c = ((e & 1u) == 0u) && (q.c_alpha != 0);
+        const unsigned ce = e >> 1;
         for (unsigned seg = 0; seg < 4; ++seg) {
             const unsigned bs = derive_bs(mp, mq, seg, pby, seg, e, e == 0);
-            bs_h[e][seg] = uint8_t(bs);
             if (!bs) continue;
-            if ((e & 1u) == 0u) ch_mask |= (1u << (e >> 1));
-            const int tc0 = bs < 4 ? deblock_tc0[bs - 1][qp] : 0;
-            uint8_t *q0 = y_cur + (e * 4) * sy + (mb_x * 16 + seg * 4);
-            filter_sample_luma(q0 + 0, int(sy), bs, l_alpha, l_beta, tc0);
-            filter_sample_luma(q0 + 1, int(sy), bs, l_alpha, l_beta, tc0);
-            filter_sample_luma(q0 + 2, int(sy), bs, l_alpha, l_beta, tc0);
-            filter_sample_luma(q0 + 3, int(sy), bs, l_alpha, l_beta, tc0);
-        }
-    }
-
-    if (cv_mask | ch_mask) {
-        for (unsigned plane = 0; plane < 2; ++plane) {
-            uint8_t *c_cur = plane ? v_cur : u_cur;
-            const unsigned sc = plane ? sv : su;
-            for (unsigned ce = 0; ce < 2; ++ce) {
-                if (!(cv_mask & (1u << ce))) continue;
-                const unsigned le = ce * 2;
-                for (unsigned seg = 0; seg < 4; ++seg) {
-                    const unsigned bs = bs_v[le][seg];
-                    if (!bs) continue;
-                    const int tc0 = bs < 4 ? deblock_tc0[bs - 1][uv_qp] : 0;
-                    uint8_t *q0 = c_cur + (seg * 2) * sc + (mb_x * 8 + ce * 4);
-                    filter_sample_chroma(q0, 1, bs, c_alpha, c_beta, tc0);
-                    filter_sample_chroma(q0 + sc, 1, bs, c_alpha, c_beta, tc0);
-                }
+            if (q.l_alpha) {
+                const int tc0 = bs < 4 ? deblock_tc0[bs - 1][q.qp] : 0;
+                uint8_t *q0 = y_cur + (e * 4) * sy + seg * 4;
+                filter_sample_luma(q0 + 0, int(sy), bs, q.l_alpha, q.l_beta, tc0);
+                filter_sample_luma(q0 + 1, int(sy), bs, q.l_alpha, q.l_beta, tc0);
+                filter_sample_luma(q0 + 2, int(sy), bs, q.l_alpha, q.l_beta, tc0);
+                filter_sample_luma(q0 + 3, int(sy), bs, q.l_alpha, q.l_beta, tc0);
             }
-            for (unsigned ce = 0; ce < 2; ++ce) {
-                if (!(ch_mask & (1u << ce))) continue;
-                const unsigned le = ce * 2;
-                for (unsigned seg = 0; seg < 4; ++seg) {
-                    const unsigned bs = bs_h[le][seg];
-                    if (!bs) continue;
-                    const int tc0 = bs < 4 ? deblock_tc0[bs - 1][uv_qp] : 0;
-                    uint8_t *q0 = c_cur + (ce * 4) * sc + (mb_x * 8 + seg * 2);
-                    filter_sample_chroma(q0, int(sc), bs, c_alpha, c_beta, tc0);
-                    filter_sample_chroma(q0 + 1, int(sc), bs, c_alpha, c_beta, tc0);
-                }
+            if (do_c) {
+                const int tc0 = bs < 4 ? deblock_tc0[bs - 1][q.uv_qp] : 0;
+                uint8_t *qu = u_cur + (ce * 4) * su + seg * 2;
+                filter_sample_chroma(qu, int(su), bs, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma(qu + 1, int(su), bs, q.c_alpha, q.c_beta, tc0);
+                uint8_t *qv = v_cur + (ce * 4) * sv + seg * 2;
+                filter_sample_chroma(qv, int(sv), bs, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma(qv + 1, int(sv), bs, q.c_alpha, q.c_beta, tc0);
             }
         }
     }
@@ -264,6 +316,7 @@ extern "C" void h264enc_thread() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     p.qp = ds.rc.last_qp;
+    const DeblockQpParams qp_params = make_deblock_qp_params(int(p.qp));
 
     const unsigned cols = p.cols(), rows = p.rows();
     const unsigned sy = p.mb_stride(0), su = p.mb_stride(1), sv = p.mb_stride(2);
@@ -285,6 +338,21 @@ extern "C" void h264enc_thread() {
         const bool has_next_row = (mb_y + 1 < rows);
         const bool l1_push = use_l1_sync && has_next_row && (next_noc_x != 0xffffffffu);
         for (unsigned mb_x = 0; mb_x < cols; ++mb_x) {
+            // 1. Filter left vertical boundary (e=0): zero top-row dep, finalizes (mb_x - 1).
+            filter_mb_v_left(ds, mb_x, sy, su, sv, qp_params, ds.meta_row[0]);
+
+            // 2. Immediately publish finalized (mb_x - 1) bottom 4 rows to row (mb_y + 1).
+            if (has_next_row && mb_x > 0) {
+                if (l1_push)
+                    publish_bottom_mb_l1(next_noc_x, next_noc_y, p.tag, ds, mb_x - 1, (mb_x - 1) & 1u, sy, su, sv);
+                else
+                    publish_bottom_mb(sync, mb_y * cols + (mb_x - 1), p.tag, ds, mb_x - 1, sy, su, sv);
+            }
+
+            // 3. Filter internal vertical edges (e=1..3) overlapped with row (mb_y - 1).
+            filter_mb_v_inner(ds, mb_x, sy, su, sv, qp_params, ds.meta_row[0][mb_x]);
+
+            // 4. Wait for top MB's bottom 4 rows only when needed for horizontal edges.
             if (mb_y > 0) {
                 const bool ok = use_l1_sync
                     ? wait_and_load_top_mb_l1(p.tag, ds, mb_x, sy, su, sv, start_wall, budget)
@@ -296,18 +364,12 @@ extern "C" void h264enc_thread() {
                 }
             }
 
-            filter_mb_in_band(ds, mb_x, mb_y, sy, su, sv, int(p.qp),
-                              ds.meta_row[0], ds.meta_row[1]);
+            // 5. Filter all horizontal edges (e=0..3).
+            filter_mb_h(ds, mb_x, mb_y, sy, su, sv, qp_params, ds.meta_row[0], ds.meta_row[1]);
 
-            if (has_next_row && mb_x > 0) {
-                if (l1_push)
-                    publish_bottom_mb_l1(next_noc_x, next_noc_y, p.tag, ds, mb_x - 1, sy, su, sv);
-                else
-                    publish_bottom_mb(sync, mb_y * cols + (mb_x - 1), p.tag, ds, mb_x - 1, sy, su, sv);
-            }
             if (has_next_row && mb_x + 1 == cols) {
                 if (l1_push)
-                    publish_bottom_mb_l1(next_noc_x, next_noc_y, p.tag, ds, mb_x, sy, su, sv);
+                    publish_bottom_mb_l1(next_noc_x, next_noc_y, p.tag, ds, mb_x, mb_x & 1u, sy, su, sv);
                 else
                     publish_bottom_mb(sync, mb_y * cols + mb_x, p.tag, ds, mb_x, sy, su, sv);
             }

@@ -9,11 +9,11 @@ namespace {
 using namespace hevcenc;
 
 template<class Access>
+__attribute__((noinline, optimize("Os")))
 void load_row_source_strip(const Access &src, const Picture &p, unsigned y, WorkerScratch &ws) {
     uint8_t *dsts[3] = {ws.src_y, ws.src_u, ws.src_v};
     for (unsigned plane = 0; plane < 3; ++plane) {
         const unsigned span = p.span(plane);
-        const unsigned vw = p.visible_width(plane);
         const unsigned vh = p.visible_height(plane);
         const unsigned stride = p.stride(plane);
         const unsigned base_off = p.offset(plane);
@@ -21,19 +21,32 @@ void load_row_source_strip(const Access &src, const Picture &p, unsigned y, Work
         unsigned prev_sy = ~0u;
         for (unsigned r = 0; r < span; ++r) {
             const unsigned sy = unsigned(minimum(int(y * span + r), int(vh) - 1));
-            uint8_t *row_dst = dst + r * stride;
-            if (sy == prev_sy) {
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                const uint8_t *prev = dst + (r - 1) * stride;
-                for (unsigned c = 0; c < stride; ++c) row_dst[c] = prev[c];
-            } else {
-                read_range(src, base_off + sy * stride, row_dst, stride);
+            if (sy != prev_sy) {
+                read_range(src, base_off + sy * stride, dst + r * stride, stride);
                 prev_sy = sy;
             }
         }
-        noc_async_read_barrier();
-        invalidate_l1_cache();
+    }
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    for (unsigned plane = 0; plane < 3; ++plane) {
+        const unsigned span = p.span(plane);
+        const unsigned vw = p.visible_width(plane);
+        const unsigned vh = p.visible_height(plane);
+        const unsigned stride = p.stride(plane);
+        uint8_t *dst = dsts[plane];
+        unsigned prev_sy = ~0u;
+        for (unsigned r = 0; r < span; ++r) {
+            const unsigned sy = unsigned(minimum(int(y * span + r), int(vh) - 1));
+            uint8_t *row_dst = dst + r * stride;
+            if (sy == prev_sy) {
+                const uint32_t *prev_w = reinterpret_cast<const uint32_t *>(dst + (r - 1) * stride);
+                uint32_t *cur_w = reinterpret_cast<uint32_t *>(row_dst);
+                for (unsigned c = 0; c < stride / 4; ++c) cur_w[c] = prev_w[c];
+            } else {
+                prev_sy = sy;
+            }
+        }
         const unsigned ctu_w = p.ctu_width(plane);
         if (vw < ctu_w) {
             for (unsigned r = 0; r < span; ++r) {
@@ -66,12 +79,11 @@ inline void copy_ctu_source_from_strip(const Picture &p, unsigned x, WorkerScrat
 }
 
 template<class Access>
-void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
-                          int oy, unsigned win_h, unsigned lpad, unsigned rpad,
-                          uint8_t *dst, unsigned dst_stride) {
-    const int pw = int(p.ctu_width(plane)), ph = int(p.ctu_height(plane));
+__attribute__((optimize("Os")))
+void issue_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
+                           int oy, unsigned win_h, uint8_t *dst, unsigned dst_stride) {
+    const int ph = int(p.ctu_height(plane));
     const unsigned dram_stride = p.ctu_stride(plane), base_off = p.ctu_offset(plane);
-    // Batch unique DRAM row reads for this plane behind a single read barrier.
     int prev_sy = -1;
     for (unsigned r = 0; r < win_h; ++r) {
         const int sy = clamp_int(oy + int(r), 0, ph - 1);
@@ -80,9 +92,13 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
             prev_sy = sy;
         }
     }
-    noc_async_read_barrier();
-    invalidate_l1_cache();
-    prev_sy = -1;
+}
+
+__attribute__((noinline, optimize("Os")))
+void pad_ref_plane_strip(const Picture &p, unsigned plane, int oy, unsigned win_h,
+                         unsigned lpad, unsigned rpad, uint8_t *dst, unsigned dst_stride) {
+    const int pw = int(p.ctu_width(plane)), ph = int(p.ctu_height(plane));
+    int prev_sy = -1;
     for (unsigned r = 0; r < win_h; ++r) {
         const int sy = clamp_int(oy + int(r), 0, ph - 1);
         uint8_t *row_dst = dst + r * dst_stride;
@@ -101,17 +117,25 @@ void load_ref_plane_strip(const Access &ref, const Picture &p, unsigned plane,
 }
 
 template<class Access>
+__attribute__((noinline, optimize("Os")))
 void load_row_ref_strip(const Access &ref, const Picture &p, unsigned y,
                         WorkerScratch &ws, unsigned &ry_stride, unsigned &ruv_stride) {
     ry_stride = p.ctu_stride(0) + 2 * ref_pad;
     ruv_stride = p.ctu_stride(1) + 2 * ref_pad;
-    load_ref_plane_strip(ref, p, 0, int(y) * 16 - 20, 56, 20, 24, ws.ref_y, ry_stride);
-    load_ref_plane_strip(ref, p, 1, int(y) * 8 - 10, 28, 10, 12, ws.ref_u, ruv_stride);
-    load_ref_plane_strip(ref, p, 2, int(y) * 8 - 10, 28, 10, 12, ws.ref_v, ruv_stride);
+    const int oy_y = int(y) * 16 - 20;
+    const int oy_c = int(y) * 8 - 10;
+    issue_ref_plane_strip(ref, p, 0, oy_y, 56, ws.ref_y, ry_stride);
+    issue_ref_plane_strip(ref, p, 1, oy_c, 28, ws.ref_u, ruv_stride);
+    issue_ref_plane_strip(ref, p, 2, oy_c, 28, ws.ref_v, ruv_stride);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    pad_ref_plane_strip(p, 0, oy_y, 56, 20, 24, ws.ref_y, ry_stride);
+    pad_ref_plane_strip(p, 1, oy_c, 28, 10, 12, ws.ref_u, ruv_stride);
+    pad_ref_plane_strip(p, 2, oy_c, 28, 10, 12, ws.ref_v, ruv_stride);
 }
 }  // namespace
 
-extern "C" void hevcenc_thread() {
+extern "C" __attribute__((optimize("Os"))) void hevcenc_thread() {
     Picture p = picture_args();
     const auto source = dram(stream_buffer);
     const auto slots = dram(record_buffer);
@@ -127,6 +151,8 @@ extern "C" void hevcenc_thread() {
 
     TileMath math;
     const unsigned row0 = arg(slice_row0), row1 = arg(slice_row1);
+    const unsigned cols = p.cols();
+    const unsigned dep_bytes = p.is_p ? (3 * dma_alignment) : (2 * dma_alignment);
     bool aborted = false;
 
     for (unsigned y = row0 + arg(worker_id); y < row1 && !aborted; y += arg(worker_count)) {
@@ -147,12 +173,13 @@ extern "C" void hevcenc_thread() {
         uint8_t prev_above_tl_y = 128, prev_above_tl_u = 128, prev_above_tl_v = 128;
         uint8_t left_y[16]{}, left_u[8]{}, left_v[8]{};
         uint8_t left_luma_mode[2] = {mode_dc, mode_dc};
-        MotionInfo left_mv{}, prev_above_mv{};
+        MotionInfo left_mv{}, prev_above_mv{}, cur_above_mv{}, next_above_mv{};
+        Edges cur_above_edge{}, next_above_edge{};
 
-        for (unsigned x = 0; x < p.cols(); ++x) {
+        for (unsigned x = 0; x < cols; ++x) {
             ws.nb.has_left = (x > 0);
             ws.nb.has_above = (y > row0);
-            ws.nb.has_above_right = (y > row0 && x + 1 < p.cols());
+            ws.nb.has_above_right = (y > row0 && x + 1 < cols);
             ws.nb.has_above_left = (x > 0 && y > row0);
             ws.nb.left_luma_mode[0] = (x > 0) ? left_luma_mode[0] : mode_dc;
             ws.nb.left_luma_mode[1] = (x > 0) ? left_luma_mode[1] : mode_dc;
@@ -167,38 +194,52 @@ extern "C" void hevcenc_thread() {
             }
 
             if (y > row0) {
-                const unsigned prev_row = (y - 1) * p.cols();
-                const unsigned dep = prev_row + x + (x + 1 < p.cols() ? 1u : 0u);
-                if (!wait_record(slots, dep, p.tag, ws.ready, start_wall, budget)) {
-                    cb_reserve_back(record_cb, 1);
-                    auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
-                    *reinterpret_cast<volatile uint32_t *>(&slot.ready) = ready_abort;
-                    asm volatile("fence" ::: "memory");
-                    cb_push_back(record_cb, 1);
-                    aborted = true;
-                    break;
+                const unsigned prev_row = (y - 1) * cols;
+                if (x > 0) {
+                    cur_above_edge = next_above_edge;
+                    if (p.is_p) cur_above_mv = next_above_mv;
                 }
-                read_bytes(slots, (prev_row + x) * slot_size + dma_alignment, &ws.above_buf, dma_alignment);
-                if (ws.nb.has_above_right)
-                    read_bytes(slots, (prev_row + x + 1) * slot_size + dma_alignment, &ws.above_right_buf, dma_alignment);
-                if (p.is_p) {
-                    read_bytes(slots, (prev_row + x) * slot_size + 2 * dma_alignment, &ws.above_mv_buf, dma_alignment);
-                    if (ws.nb.has_above_right)
-                        read_bytes(slots, (prev_row + x + 1) * slot_size + 2 * dma_alignment, &ws.above_right_mv_buf, dma_alignment);
+                if (x == 0 || x + 1 < cols) {
+                    const unsigned dep = prev_row + x + (x + 1 < cols ? 1u : 0u);
+                    if (!wait_record_bytes(slots, dep, p.tag, ws.dep_buf, dep_bytes, start_wall, budget)) {
+                        cb_reserve_back(record_cb, 1);
+                        auto &slot = *reinterpret_cast<Slot *>(aligned_slot(get_write_ptr(record_cb)));
+                        *reinterpret_cast<volatile uint32_t *>(&slot.ready) = ready_abort;
+                        asm volatile("fence" ::: "memory");
+                        cb_push_back(record_cb, 1);
+                        aborted = true;
+                        break;
+                    }
+                    if (x + 1 < cols) {
+                        next_above_edge = *reinterpret_cast<const Edges *>(ws.dep_buf + dma_alignment);
+                        if (p.is_p)
+                            next_above_mv = *reinterpret_cast<const MotionInfo *>(ws.dep_buf + 2 * dma_alignment);
+                    } else {
+                        cur_above_edge = *reinterpret_cast<const Edges *>(ws.dep_buf + dma_alignment);
+                        if (p.is_p)
+                            cur_above_mv = *reinterpret_cast<const MotionInfo *>(ws.dep_buf + 2 * dma_alignment);
+                    }
+                    if (x == 0 && cols > 1) {
+                        read_bytes(slots, prev_row * slot_size + dma_alignment, ws.above_pair,
+                                   p.is_p ? (2 * dma_alignment) : dma_alignment);
+                        noc_async_read_barrier();
+                        invalidate_l1_cache();
+                        cur_above_edge = *reinterpret_cast<const Edges *>(ws.above_pair);
+                        if (p.is_p)
+                            cur_above_mv = *reinterpret_cast<const MotionInfo *>(ws.above_pair + dma_alignment);
+                    }
                 }
-                noc_async_read_barrier();
-                invalidate_l1_cache();
 
-                for (int i = 0; i < 16; ++i) ws.nb.above_y[i] = ws.above_buf.y[i];
+                for (int i = 0; i < 16; ++i) ws.nb.above_y[i] = cur_above_edge.y[i];
                 for (int i = 0; i < 8; ++i) {
-                    ws.nb.above_u[i] = ws.above_buf.u[i];
-                    ws.nb.above_v[i] = ws.above_buf.v[i];
+                    ws.nb.above_u[i] = cur_above_edge.u[i];
+                    ws.nb.above_v[i] = cur_above_edge.v[i];
                 }
                 if (ws.nb.has_above_right) {
-                    for (int i = 0; i < 16; ++i) ws.nb.above_right_y[i] = ws.above_right_buf.y[i];
+                    for (int i = 0; i < 16; ++i) ws.nb.above_right_y[i] = next_above_edge.y[i];
                     for (int i = 0; i < 8; ++i) {
-                        ws.nb.above_right_u[i] = ws.above_right_buf.u[i];
-                        ws.nb.above_right_v[i] = ws.above_right_buf.v[i];
+                        ws.nb.above_right_u[i] = next_above_edge.u[i];
+                        ws.nb.above_right_v[i] = next_above_edge.v[i];
                     }
                 }
                 if (ws.nb.has_above_left) {
@@ -206,15 +247,15 @@ extern "C" void hevcenc_thread() {
                     ws.nb.tl_u = prev_above_tl_u;
                     ws.nb.tl_v = prev_above_tl_v;
                 }
-                prev_above_tl_y = ws.above_buf.y[15];
-                prev_above_tl_u = ws.above_buf.u[7];
-                prev_above_tl_v = ws.above_buf.v[7];
+                prev_above_tl_y = cur_above_edge.y[15];
+                prev_above_tl_u = cur_above_edge.u[7];
+                prev_above_tl_v = cur_above_edge.v[7];
 
                 if (p.is_p) {
-                    ws.nb.mv_b1 = ws.above_mv_buf;
-                    if (ws.nb.has_above_right) ws.nb.mv_b0 = ws.above_right_mv_buf;
+                    ws.nb.mv_b1 = cur_above_mv;
+                    if (ws.nb.has_above_right) ws.nb.mv_b0 = next_above_mv;
                     if (ws.nb.has_above_left) ws.nb.mv_b2 = prev_above_mv;
-                    prev_above_mv = ws.above_mv_buf;
+                    prev_above_mv = cur_above_mv;
                 }
             }
 

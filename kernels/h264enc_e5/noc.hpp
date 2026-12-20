@@ -96,18 +96,39 @@ inline void write_range(const Access &a, unsigned offset, const void *src, unsig
 }
 
 template<class Access>
-inline bool wait_record(const Access &a, unsigned index, unsigned tag, void *scratch,
-                        uint32_t start_wall, uint32_t budget_units) {
+inline bool wait_record_bytes(const Access &a, unsigned index, unsigned tag, void *scratch,
+                              unsigned bytes, uint32_t start_wall, uint32_t budget_units) {
     const auto *ready = reinterpret_cast<const volatile tt_l1_ptr uint32_t *>(scratch);
+    const unsigned base = index * slot_size;
+    read_bytes(a, base, scratch, bytes);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    if (*ready == tag)
+        return true;
     for (;;) {
-        read_bytes(a, index * slot_size, scratch, dma_alignment);
-        noc_async_read_barrier();
-        invalidate_l1_cache();
-        if (*ready == tag)
-            return true;
         if (wall_units() - start_wall >= budget_units)
             return false;
+        for (unsigned k = 0; k < 16u; ++k) asm volatile("nop");
+        read_bytes(a, base, scratch, dma_alignment);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        if (*ready == tag) {
+            if (bytes > dma_alignment) {
+                read_bytes(a, base + dma_alignment,
+                           reinterpret_cast<uint8_t *>(scratch) + dma_alignment,
+                           bytes - dma_alignment);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+            }
+            return true;
+        }
     }
+}
+
+template<class Access>
+inline bool wait_record(const Access &a, unsigned index, unsigned tag, void *scratch,
+                        uint32_t start_wall, uint32_t budget_units) {
+    return wait_record_bytes(a, index, tag, scratch, dma_alignment, start_wall, budget_units);
 }
 
 inline constexpr unsigned record_cb = 8;

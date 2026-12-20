@@ -86,29 +86,59 @@ inline int32_t hevc_dequant_8x8(int lv, int ds, int q_div) {
     return clip_s16((((lv * is) << q_div) + 2) >> 2);
 }
 
+struct HevcRdoqParams {
+    int q_div, qbits, qs, ds, ac_bias;
+    unsigned fshift;
+    uint32_t qoff, ac_min, ac_span, qstep2;
+    uint32_t lam1, lam2, lam3, lam5, lam6;
+    bool do_rdoq;
+};
+
+__attribute__((noinline, optimize("Os")))
+inline HevcRdoqParams make_hevc_rdoq_params(unsigned side, int qp, bool is_inter, bool do_rdoq) {
+    HevcRdoqParams p;
+    p.q_div = qp / 6;
+    const int q_rem = qp % 6;
+    p.qbits = (side == 8 ? 18 : 19) + p.q_div;
+    p.fshift = unsigned(p.qbits - 8);
+    p.qs = fwd_scale[q_rem];
+    p.ds = 16 * inv_scale[q_rem];
+    const int dz = do_rdoq ? (is_inter ? 140 : 210) : (is_inter ? 85 : 171);
+    p.qoff = uint32_t(dz) << (p.qbits - 9);
+    const uint32_t is2 = uint32_t(inv_scale[q_rem]) * uint32_t(inv_scale[q_rem]);
+    p.qstep2 = (2 * p.q_div >= 12) ? (is2 << (2 * p.q_div - 12)) : (is2 >> (12 - 2 * p.q_div));
+    const uint32_t lam = rdo_lambda[clamp_int(qp, 0, 51)];
+    p.lam1 = lam << 8;
+    p.lam2 = (lam * 2u) << 8;
+    p.lam3 = (lam * 3u) << 8;
+    p.lam5 = (lam * 5u) << 8;
+    p.lam6 = (lam * 6u) << 8;
+    p.do_rdoq = do_rdoq;
+    const uint32_t thr1 = (1u << p.qbits) - p.qoff;
+    uint32_t eff = thr1;
+    if (do_rdoq) {
+        eff = (2u << p.qbits) - p.qoff;
+        if (p.qstep2 > 0u) {
+            const uint32_t f256_min = (p.lam3 / p.qstep2 + 258u) >> 1;
+            const uint32_t p1 = f256_min << p.fshift;
+            if (p1 < eff) eff = p1;
+        }
+        if (eff < thr1) eff = thr1;
+    }
+    p.ac_min = (eff + uint32_t(p.qs) - 1u) / uint32_t(p.qs);
+    p.ac_bias = int(p.ac_min) - 1;
+    p.ac_span = uint32_t(p.ac_bias) << 1;
+    return p;
+}
+
 // Pure 32-bit Parseval trellis RDOQ for HEVC 4x4 and 8x8 luma transform blocks.
 __attribute__((noinline))
-inline unsigned hevc_rdoq_quant_dequant(const int *coeff, int16_t *level, int32_t *deq,
-                                        unsigned side, int qp, bool is_inter, bool do_rdoq,
-                                        bool) {
+inline unsigned hevc_rdoq_quant_dequant_fast(const int *coeff, int16_t *level, int32_t *deq,
+                                             unsigned side, const HevcRdoqParams &p) {
     static constexpr uint8_t diag4[16] = {
         0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15
     };
     static constexpr uint8_t cg_order[4] = {0, 2, 1, 3};
-    const int q_div = qp / 6;
-    const int q_rem = qp % 6;
-    const int qbits = (side == 8 ? 18 : 19) + q_div;
-    const unsigned fshift = unsigned(qbits - 8);
-    const int qs = fwd_scale[q_rem];
-    const int ds = 16 * inv_scale[q_rem];
-    const int dz = do_rdoq ? (is_inter ? 140 : 210) : (is_inter ? 85 : 171);
-    const uint32_t qoff = uint32_t(dz) << (qbits - 9);
-    const uint32_t ac_min = ((1u << qbits) - qoff + uint32_t(qs) - 1u) / uint32_t(qs);
-    const int ac_bias = int(ac_min) - 1;
-    const uint32_t ac_span = uint32_t(ac_bias) << 1;
-    const uint32_t is2 = uint32_t(inv_scale[q_rem]) * uint32_t(inv_scale[q_rem]);
-    const uint32_t qstep2 = (2 * q_div >= 12) ? (is2 << (2 * q_div - 12)) : (is2 >> (12 - 2 * q_div));
-    const uint32_t lam = rdo_lambda[clamp_int(qp, 0, 51)];
 
     unsigned nz = 0;
     int last_pos_rank = -1;
@@ -121,33 +151,32 @@ inline unsigned hevc_rdoq_quant_dequant(const int *coeff, int16_t *level, int32_
             const unsigned sx = gx + (d & 3u), sy = gy + (d >> 2u);
             const unsigned idx = sy * side + sx;
             const int c = coeff[idx];
-            if (uint32_t(c + ac_bias) <= ac_span) {
+            if (uint32_t(c + p.ac_bias) <= p.ac_span) {
                 level[idx] = 0;
                 deq[idx] = 0;
                 continue;
             }
             const uint32_t ac = uint32_t(c < 0 ? -c : c);
-            const uint32_t prod = ac * uint32_t(qs);
-            int lv = int((prod + qoff) >> qbits);
+            const uint32_t prod = ac * uint32_t(p.qs);
+            int lv = int((prod + p.qoff) >> p.qbits);
             if (lv > 32767) lv = 32767;
-            if (do_rdoq && lv > 0) {
-                const int f256 = int(prod >> fshift);
+            if (p.do_rdoq && lv > 0) {
+                const int f256 = int(prod >> p.fshift);
                 const int diff256 = (f256 << 1) - ((2 * lv - 1) << 8);
-                uint32_t d_bits = 1u;
-                if (lv == 1) {
-                    const unsigned pos_w = (sx + sy >= 4u) ? 5u : 4u;
-                    d_bits = (last_pos_rank < 0) ? (pos_w + 1u) : 3u;
-                } else if (lv == 2) {
-                    d_bits = 2u;
-                }
-                if (diff256 <= 0 || uint32_t(diff256) * qstep2 <= ((lam * d_bits) << 8))
+                uint32_t lam_thr = p.lam1;
+                if (lv == 1)
+                    lam_thr = (last_pos_rank < 0) ? ((sx + sy >= 4u) ? p.lam6 : p.lam5) : p.lam3;
+                else if (lv == 2)
+                    lam_thr = p.lam2;
+                if (diff256 <= 0 || uint32_t(diff256) * p.qstep2 <= lam_thr)
                     --lv;
             }
             if (lv > 0) {
                 if (last_pos_rank < 0) last_pos_rank = int(sx + sy);
                 const int slv = c < 0 ? -lv : lv;
                 level[idx] = int16_t(slv);
-                deq[idx] = (side == 8) ? hevc_dequant_8x8(slv, ds, q_div) : hevc_dequant_4x4(slv, ds, q_div);
+                deq[idx] = (side == 8) ? hevc_dequant_8x8(slv, p.ds, p.q_div)
+                                       : hevc_dequant_4x4(slv, p.ds, p.q_div);
                 ++nz;
             } else {
                 level[idx] = 0;
@@ -158,7 +187,51 @@ inline unsigned hevc_rdoq_quant_dequant(const int *coeff, int16_t *level, int32_
     return nz;
 }
 
+inline unsigned hevc_rdoq_quant_dequant(const int *coeff, int16_t *level, int32_t *deq,
+                                        unsigned side, int qp, bool is_inter, bool do_rdoq,
+                                        bool) {
+    const HevcRdoqParams rp = make_hevc_rdoq_params(side, qp, is_inter, do_rdoq);
+    return hevc_rdoq_quant_dequant_fast(coeff, level, deq, side, rp);
+}
+
+struct HevcRdoqCache {
+    int qp8[2] = {-1, -1};
+    HevcRdoqParams p8[2]{};
+    int qpc_inter = -1;
+    uint32_t c_ac_min_inter = 0;
+
+    __attribute__((noinline, optimize("Os")))
+    const HevcRdoqParams &get8(int qp, bool is_inter) {
+        const unsigned idx = is_inter ? 1u : 0u;
+        if (qp8[idx] != qp) {
+            qp8[idx] = qp;
+            p8[idx] = make_hevc_rdoq_params(8, qp, is_inter, true);
+        }
+        return p8[idx];
+    }
+
+    __attribute__((noinline, optimize("Os")))
+    uint32_t get_chroma_inter_ac_min(int qpc) {
+        if (qpc_inter != qpc) {
+            qpc_inter = qpc;
+            const int c_qbits = 19 + qpc / 6;
+            const uint32_t c_qoff = 145u << (c_qbits - 9);
+            const uint32_t fs = uint32_t(fwd_scale[qpc % 6]);
+            c_ac_min_inter = ((1u << c_qbits) - c_qoff + fs - 1u) / fs;
+        }
+        return c_ac_min_inter;
+    }
+};
+
 struct ScalarMath {
+    mutable HevcRdoqCache rdoq_cache{};
+
+    const HevcRdoqParams &rdoq8_params(int qp, bool is_inter) const {
+        return rdoq_cache.get8(qp, is_inter);
+    }
+    uint32_t chroma_inter_ac_min(int qpc) const {
+        return rdoq_cache.get_chroma_inter_ac_min(qpc);
+    }
     __attribute__((noinline, optimize("Os")))
     unsigned tx_quant_inv_4x4(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_dst, bool is_inter = false) const {

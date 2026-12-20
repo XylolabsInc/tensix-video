@@ -21,7 +21,7 @@ struct alignas(dma_alignment) WorkerScratch {
     alignas(dma_alignment) uint8_t ref_u[ref_chroma_span * strip_uv_max_stride];
     alignas(dma_alignment) uint8_t ref_v[ref_chroma_span * strip_uv_max_stride];
     alignas(dma_alignment) uint8_t above_buf[2 * dma_alignment];
-    alignas(dma_alignment) uint8_t mvc_buf[dma_alignment];
+    alignas(dma_alignment) uint8_t dep_buf[3 * dma_alignment];
     alignas(dma_alignment) RateControlState rc;
     // Dual-core NCRISC/BRISC lookahead ME handoff (disjoint cache-line ownership).
     alignas(dma_alignment) volatile uint32_t me_row_seq;

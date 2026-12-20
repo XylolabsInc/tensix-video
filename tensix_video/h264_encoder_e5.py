@@ -265,7 +265,7 @@ class H264Encoder:
             self._rc = self._upload_bytes(rc_init)
             self._completion = self._upload_bytes(bytes(PAGE))
             self._db_completion = self._upload_bytes(bytes(PAGE))
-            default_cap = max(256 * 1024, self._cols * self._rows * 512)
+            default_cap = min(512 * 1024, max(256 * 1024, self._cols * self._rows * 64))
             raw_cap = default_cap if output_capacity is None else output_capacity
             cap = aligned(max(raw_cap, self._num_slices * PAGE), self._num_slices * PAGE)
             self._output = self._allocate(cap)
@@ -336,7 +336,7 @@ class H264Encoder:
 
     def _download_prefix(self, tensor, byte_size: int, total_pages: int) -> bytes:
         need_pages = max(1, pages(byte_size, PAGE))
-        if total_pages > 64 and need_pages * 2 < total_pages:
+        if total_pages > 512 and need_pages * 2 < total_pages:
             sliced = self._tt.slice(tensor, [0, 0], [need_pages, PAGE // 4], [1, 1])
             try:
                 return self._download(sliced)[:byte_size]

@@ -260,9 +260,7 @@ static inline uint32_t vp9v3_est_mv_comp_bits(int diff, int allow_hp)
     uint32_t m = (mag - 1u) >> 3;
     uint32_t hb = allow_hp ? 1u : 0u;
     if (m < 2u) return 5u + hb;
-    uint32_t cls = 0u, t = m;
-    while (t >= 2u) { t >>= 1; ++cls; }
-    return 6u + hb + 2u * cls;
+    return 6u + hb + 2u * (31u - (uint32_t)__builtin_clz(m));
 }
 
 static inline uint32_t vp9v3_est_mv_diff_bits(Vp9V3Mv mv, Vp9V3Mv pred, int allow_hp)

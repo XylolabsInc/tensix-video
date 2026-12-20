@@ -580,9 +580,7 @@ static inline uint32_t av1v3_est_mv_diff_bits(Av1V3Mv mv, Av1V3Mv pred, int allo
         uint32_t whole = mag >> 3;
         b += 4u + (allow_hp ? 1u : 0u);
         if (whole >= 2u) {
-            uint32_t cls = 1u;
-            while ((2u << cls) <= whole) ++cls;
-            b += 2u * cls;
+            b += 2u * (31u - (uint32_t)__builtin_clz(whole));
         }
     }
     return b;
@@ -762,7 +760,7 @@ static inline void av1v3_lf_filter4_1d(uint8_t *q, int step, int limit, int blim
     av1enc_lf_narrow4(q, step, p1, p0, q0, q1, thresh);
 }
 
-static inline unsigned av1v3_cdef_log2(unsigned v) { unsigned r = 0; while (v > 1u) { v >>= 1; ++r; } return r; }
+static inline unsigned av1v3_cdef_log2(unsigned v) { return v > 1u ? (31u - (unsigned)__builtin_clz(v)) : 0u; }
 static inline int av1v3_cdef_constrain(int diff, unsigned str, unsigned sh) {
     int a = diff < 0 ? -diff : diff;
     int v = (int)str - (a >> sh);

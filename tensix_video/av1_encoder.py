@@ -87,7 +87,7 @@ def _read_u32(tensor):
 
 def _read_prefix_bytes(tensor, byte_size: int, total_pages: int) -> bytes:
     need_pages = max(1, _ceil_pages(byte_size))
-    if total_pages > 64 and need_pages * 2 < total_pages:
+    if total_pages > 512 and need_pages * 2 < total_pages:
         sliced = ttnn.slice(tensor, [0, 0], [need_pages, PAGE_BYTES // 4], [1, 1])
         try:
             return _read_u32(sliced).tobytes()[:byte_size]

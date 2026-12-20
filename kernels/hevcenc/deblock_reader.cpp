@@ -20,29 +20,24 @@ struct alignas(dma_alignment) DeblockScratch {
 static_assert(sizeof(DeblockScratch) <= 81920);
 
 template<class Access>
-void load_meta_row(const Access &dmeta, const Picture &p, unsigned cy,
-                   DeblockMeta *dst) {
+void load_meta_row_async(const Access &dmeta, const Picture &p, unsigned cy,
+                         DeblockMeta *dst) {
     const unsigned row_stride = p.dmeta_row_stride();
     read_range(dmeta, cy * row_stride, dst, row_stride);
-    noc_async_read_barrier();
-    invalidate_l1_cache();
 }
 
 template<class Access>
-void read_plane_rows(const Access &src, const Picture &p, unsigned plane,
-                     unsigned first_row, unsigned count, uint8_t *dst) {
+void read_plane_rows_async(const Access &src, const Picture &p, unsigned plane,
+                           unsigned first_row, unsigned count, uint8_t *dst) {
     const unsigned stride = p.ctu_stride(plane), base_off = p.ctu_offset(plane);
     read_range(src, base_off + first_row * stride, dst, count * stride);
-    noc_async_read_barrier();
-    invalidate_l1_cache();
 }
 
 template<class Access>
-void write_plane_rows(const Access &dst, const Picture &p, unsigned plane,
-                      unsigned first_row, unsigned count, const uint8_t *src) {
+void write_plane_rows_async(const Access &dst, const Picture &p, unsigned plane,
+                            unsigned first_row, unsigned count, const uint8_t *src) {
     const unsigned stride = p.ctu_stride(plane), base_off = p.ctu_offset(plane);
     write_range(dst, base_off + first_row * stride, src, count * stride);
-    noc_async_write_barrier();
 }
 
 }  // namespace
@@ -64,17 +59,22 @@ extern "C" void hevcenc_thread() {
     const unsigned cols = p.cols(), rows = p.rows();
     const int sy = int(p.ctu_stride(0)), su = int(p.ctu_stride(1)), sv = int(p.ctu_stride(2));
     const int qp = int(ds.rc.last_qp);
+    const bool do_luma = hevc_beta_tbl[clamp_int(qp, 0, 51)] != 0;
+    const bool do_chroma = hevc_tc_tbl[clamp_int(chroma_qp(qp) + 2, 0, 53)] != 0;
 
     if (pass == 0) {
-        // Pass 2A: All vertical 8x8 edges across all CTU rows in parallel (strictly independent, zero waits).
+        if (!do_luma && !do_chroma) return;
+        // Pass 2A: All vertical 8x8 edges across all CTU rows in parallel (1 read barrier + 1 write barrier/row).
         uint8_t *cur_y = ds.band_y;
         uint8_t *cur_u = ds.band_u;
         uint8_t *cur_v = ds.band_v;
         for (unsigned cy = wid; cy < rows; cy += wcnt) {
-            load_meta_row(dmeta, p, cy, ds.meta_row[0]);
-            read_plane_rows(unfilt, p, 0, cy * 16, 16, cur_y);
-            read_plane_rows(unfilt, p, 1, cy * 8, 8, cur_u);
-            read_plane_rows(unfilt, p, 2, cy * 8, 8, cur_v);
+            load_meta_row_async(dmeta, p, cy, ds.meta_row[0]);
+            read_plane_rows_async(unfilt, p, 0, cy * 16, 16, cur_y);
+            read_plane_rows_async(unfilt, p, 1, cy * 8, 8, cur_u);
+            read_plane_rows_async(unfilt, p, 2, cy * 8, 8, cur_v);
+            noc_async_read_barrier();
+            invalidate_l1_cache();
 
             for (unsigned cx = 0; cx < cols; ++cx) {
                 const DeblockMeta &cur = ds.meta_row[0][cx];
@@ -82,100 +82,137 @@ extern "C" void hevcenc_thread() {
                     const DeblockMeta &left = ds.meta_row[0][cx - 1];
                     const unsigned bs_top = hevc_bs_edge(left, 1, cur, 0, true);
                     const unsigned bs_bot = hevc_bs_edge(left, 3, cur, 2, true);
-                    deblock_luma_4(cur_y + 0 * sy + int(cx) * 16, 1, sy, qp, bs_top);
-                    deblock_luma_4(cur_y + 4 * sy + int(cx) * 16, 1, sy, qp, bs_top);
-                    deblock_luma_4(cur_y + 8 * sy + int(cx) * 16, 1, sy, qp, bs_bot);
-                    deblock_luma_4(cur_y + 12 * sy + int(cx) * 16, 1, sy, qp, bs_bot);
-                    deblock_chroma_4(cur_u + 0 * su + int(cx) * 8, 1, su, qp, bs_top);
-                    deblock_chroma_4(cur_u + 4 * su + int(cx) * 8, 1, su, qp, bs_bot);
-                    deblock_chroma_4(cur_v + 0 * sv + int(cx) * 8, 1, sv, qp, bs_top);
-                    deblock_chroma_4(cur_v + 4 * sv + int(cx) * 8, 1, sv, qp, bs_bot);
+                    if (bs_top) {
+                        deblock_luma_4(cur_y + 0 * sy + int(cx) * 16, 1, sy, qp, bs_top);
+                        deblock_luma_4(cur_y + 4 * sy + int(cx) * 16, 1, sy, qp, bs_top);
+                        if (bs_top == 2u && do_chroma) {
+                            deblock_chroma_4(cur_u + 0 * su + int(cx) * 8, 1, su, qp, 2u);
+                            deblock_chroma_4(cur_v + 0 * sv + int(cx) * 8, 1, sv, qp, 2u);
+                        }
+                    }
+                    if (bs_bot) {
+                        deblock_luma_4(cur_y + 8 * sy + int(cx) * 16, 1, sy, qp, bs_bot);
+                        deblock_luma_4(cur_y + 12 * sy + int(cx) * 16, 1, sy, qp, bs_bot);
+                        if (bs_bot == 2u && do_chroma) {
+                            deblock_chroma_4(cur_u + 4 * su + int(cx) * 8, 1, su, qp, 2u);
+                            deblock_chroma_4(cur_v + 4 * sv + int(cx) * 8, 1, sv, qp, 2u);
+                        }
+                    }
                 }
-                {
+                if (do_luma && (cur.is_intra || cur.cbf_y_quad || cur.part_mode == 2u)) {
                     const bool v_pu = (cur.part_mode == 2u);
                     const unsigned bs_top = hevc_bs_edge(cur, 0, cur, 1, v_pu);
                     const unsigned bs_bot = hevc_bs_edge(cur, 2, cur, 3, v_pu);
-                    deblock_luma_4(cur_y + 0 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_top);
-                    deblock_luma_4(cur_y + 4 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_top);
-                    deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_bot);
-                    deblock_luma_4(cur_y + 12 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_bot);
+                    if (bs_top) {
+                        deblock_luma_4(cur_y + 0 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_top);
+                        deblock_luma_4(cur_y + 4 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_top);
+                    }
+                    if (bs_bot) {
+                        deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_bot);
+                        deblock_luma_4(cur_y + 12 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_bot);
+                    }
                 }
             }
 
-            write_plane_rows(unfilt, p, 0, cy * 16, 16, cur_y);
-            write_plane_rows(unfilt, p, 1, cy * 8, 8, cur_u);
-            write_plane_rows(unfilt, p, 2, cy * 8, 8, cur_v);
+            write_plane_rows_async(unfilt, p, 0, cy * 16, 16, cur_y);
+            write_plane_rows_async(unfilt, p, 1, cy * 8, 8, cur_u);
+            write_plane_rows_async(unfilt, p, 2, cy * 8, 8, cur_v);
+            noc_async_write_barrier();
         }
         return;
     }
 
-    // Pass 2B: All horizontal 8x8 edges across all CTU rows in parallel (strictly disjoint, zero waits).
-    // Each CTU row cy reads vertically-filtered rows [cy*16-4 .. cy*16+19] (Y) and [cy*8-2 .. cy*8+9] (U/V)
-    // read-only from unfilt, filters top (y=cy*16), mid (y=cy*16+8), and bottom (y=(cy+1)*16) edges,
-    // and writes ONLY its own finalized rows [cy*16 .. cy*16+15] (Y) and [cy*8 .. cy*8+7] (U/V) to recon.
+    // Pass 2B: All horizontal 8x8 edges across all CTU rows in parallel (1 read barrier + 1 write barrier/row).
     uint8_t *cur_y = ds.band_y + 4 * sy;
     uint8_t *cur_u = ds.band_u + 2 * su;
     uint8_t *cur_v = ds.band_v + 2 * sv;
 
     for (unsigned cy = wid; cy < rows; cy += wcnt) {
-        if (cy > 0) load_meta_row(dmeta, p, cy - 1, ds.meta_row[0]);
-        load_meta_row(dmeta, p, cy, ds.meta_row[1]);
-        if (cy + 1 < rows) load_meta_row(dmeta, p, cy + 1, ds.meta_row[2]);
+        if (do_luma || do_chroma) {
+            if (cy > 0) load_meta_row_async(dmeta, p, cy - 1, ds.meta_row[0]);
+            load_meta_row_async(dmeta, p, cy, ds.meta_row[1]);
+            if (cy + 1 < rows) load_meta_row_async(dmeta, p, cy + 1, ds.meta_row[2]);
+        }
 
         const unsigned y_first = cy > 0 ? (cy * 16 - 4) : 0u;
         const unsigned y_count = 16u + (cy > 0 ? 4u : 0u) + (cy + 1 < rows ? 4u : 0u);
         uint8_t *y_dst = cy > 0 ? ds.band_y : cur_y;
-        read_plane_rows(unfilt, p, 0, y_first, y_count, y_dst);
+        read_plane_rows_async(unfilt, p, 0, y_first, y_count, y_dst);
 
         const unsigned uv_first = cy > 0 ? (cy * 8 - 2) : 0u;
         const unsigned uv_count = 8u + (cy > 0 ? 2u : 0u) + (cy + 1 < rows ? 2u : 0u);
         uint8_t *u_dst = cy > 0 ? ds.band_u : cur_u;
         uint8_t *v_dst = cy > 0 ? ds.band_v : cur_v;
-        read_plane_rows(unfilt, p, 1, uv_first, uv_count, u_dst);
-        read_plane_rows(unfilt, p, 2, uv_first, uv_count, v_dst);
+        read_plane_rows_async(unfilt, p, 1, uv_first, uv_count, u_dst);
+        read_plane_rows_async(unfilt, p, 2, uv_first, uv_count, v_dst);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
 
-        for (unsigned cx = 0; cx < cols; ++cx) {
-            const DeblockMeta &cur = ds.meta_row[1][cx];
-            if (cy > 0) {
-                const DeblockMeta &above = ds.meta_row[0][cx];
-                const unsigned bs_l = hevc_bs_edge(above, 2, cur, 0, true);
-                const unsigned bs_r = hevc_bs_edge(above, 3, cur, 1, true);
-                deblock_luma_4(cur_y + int(cx) * 16 + 0, sy, 1, qp, bs_l);
-                deblock_luma_4(cur_y + int(cx) * 16 + 4, sy, 1, qp, bs_l);
-                deblock_luma_4(cur_y + int(cx) * 16 + 8, sy, 1, qp, bs_r);
-                deblock_luma_4(cur_y + int(cx) * 16 + 12, sy, 1, qp, bs_r);
-                deblock_chroma_4(cur_u + int(cx) * 8 + 0, su, 1, qp, bs_l);
-                deblock_chroma_4(cur_u + int(cx) * 8 + 4, su, 1, qp, bs_r);
-                deblock_chroma_4(cur_v + int(cx) * 8 + 0, sv, 1, qp, bs_l);
-                deblock_chroma_4(cur_v + int(cx) * 8 + 4, sv, 1, qp, bs_r);
-            }
-            {
-                const bool h_pu = (cur.part_mode == 1u);
-                const unsigned bs_l = hevc_bs_edge(cur, 0, cur, 2, h_pu);
-                const unsigned bs_r = hevc_bs_edge(cur, 1, cur, 3, h_pu);
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 0, sy, 1, qp, bs_l);
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 4, sy, 1, qp, bs_l);
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 8, sy, 1, qp, bs_r);
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 12, sy, 1, qp, bs_r);
-            }
-            if (cy + 1 < rows) {
-                const DeblockMeta &below = ds.meta_row[2][cx];
-                const unsigned bs_l = hevc_bs_edge(cur, 2, below, 0, true);
-                const unsigned bs_r = hevc_bs_edge(cur, 3, below, 1, true);
-                deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 0, sy, 1, qp, bs_l);
-                deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 4, sy, 1, qp, bs_l);
-                deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 8, sy, 1, qp, bs_r);
-                deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 12, sy, 1, qp, bs_r);
-                deblock_chroma_4(cur_u + 8 * su + int(cx) * 8 + 0, su, 1, qp, bs_l);
-                deblock_chroma_4(cur_u + 8 * su + int(cx) * 8 + 4, su, 1, qp, bs_r);
-                deblock_chroma_4(cur_v + 8 * sv + int(cx) * 8 + 0, sv, 1, qp, bs_l);
-                deblock_chroma_4(cur_v + 8 * sv + int(cx) * 8 + 4, sv, 1, qp, bs_r);
+        if (do_luma || do_chroma) {
+            for (unsigned cx = 0; cx < cols; ++cx) {
+                const DeblockMeta &cur = ds.meta_row[1][cx];
+                if (cy > 0) {
+                    const DeblockMeta &above = ds.meta_row[0][cx];
+                    const unsigned bs_l = hevc_bs_edge(above, 2, cur, 0, true);
+                    const unsigned bs_r = hevc_bs_edge(above, 3, cur, 1, true);
+                    if (bs_l) {
+                        deblock_luma_4(cur_y + int(cx) * 16 + 0, sy, 1, qp, bs_l);
+                        deblock_luma_4(cur_y + int(cx) * 16 + 4, sy, 1, qp, bs_l);
+                        if (bs_l == 2u && do_chroma) {
+                            deblock_chroma_4(cur_u + int(cx) * 8 + 0, su, 1, qp, 2u);
+                            deblock_chroma_4(cur_v + int(cx) * 8 + 0, sv, 1, qp, 2u);
+                        }
+                    }
+                    if (bs_r) {
+                        deblock_luma_4(cur_y + int(cx) * 16 + 8, sy, 1, qp, bs_r);
+                        deblock_luma_4(cur_y + int(cx) * 16 + 12, sy, 1, qp, bs_r);
+                        if (bs_r == 2u && do_chroma) {
+                            deblock_chroma_4(cur_u + int(cx) * 8 + 4, su, 1, qp, 2u);
+                            deblock_chroma_4(cur_v + int(cx) * 8 + 4, sv, 1, qp, 2u);
+                        }
+                    }
+                }
+                if (do_luma && (cur.is_intra || cur.cbf_y_quad || cur.part_mode == 1u)) {
+                    const bool h_pu = (cur.part_mode == 1u);
+                    const unsigned bs_l = hevc_bs_edge(cur, 0, cur, 2, h_pu);
+                    const unsigned bs_r = hevc_bs_edge(cur, 1, cur, 3, h_pu);
+                    if (bs_l) {
+                        deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 0, sy, 1, qp, bs_l);
+                        deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 4, sy, 1, qp, bs_l);
+                    }
+                    if (bs_r) {
+                        deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 8, sy, 1, qp, bs_r);
+                        deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 12, sy, 1, qp, bs_r);
+                    }
+                }
+                if (cy + 1 < rows) {
+                    const DeblockMeta &below = ds.meta_row[2][cx];
+                    const unsigned bs_l = hevc_bs_edge(cur, 2, below, 0, true);
+                    const unsigned bs_r = hevc_bs_edge(cur, 3, below, 1, true);
+                    if (bs_l) {
+                        deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 0, sy, 1, qp, bs_l);
+                        deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 4, sy, 1, qp, bs_l);
+                        if (bs_l == 2u && do_chroma) {
+                            deblock_chroma_4(cur_u + 8 * su + int(cx) * 8 + 0, su, 1, qp, 2u);
+                            deblock_chroma_4(cur_v + 8 * sv + int(cx) * 8 + 0, sv, 1, qp, 2u);
+                        }
+                    }
+                    if (bs_r) {
+                        deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 8, sy, 1, qp, bs_r);
+                        deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 12, sy, 1, qp, bs_r);
+                        if (bs_r == 2u && do_chroma) {
+                            deblock_chroma_4(cur_u + 8 * su + int(cx) * 8 + 4, su, 1, qp, 2u);
+                            deblock_chroma_4(cur_v + 8 * sv + int(cx) * 8 + 4, sv, 1, qp, 2u);
+                        }
+                    }
+                }
             }
         }
 
-        write_plane_rows(recon, p, 0, cy * 16, 16, cur_y);
-        write_plane_rows(recon, p, 1, cy * 8, 8, cur_u);
-        write_plane_rows(recon, p, 2, cy * 8, 8, cur_v);
+        write_plane_rows_async(recon, p, 0, cy * 16, 16, cur_y);
+        write_plane_rows_async(recon, p, 1, cy * 8, 8, cur_u);
+        write_plane_rows_async(recon, p, 2, cy * 8, 8, cur_v);
+        noc_async_write_barrier();
     }
 }
 

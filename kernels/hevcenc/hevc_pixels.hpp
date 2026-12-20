@@ -1627,6 +1627,7 @@ uint32_t encode_tb_8x8_intra(const uint8_t *src_plane, uint8_t *rec_plane,
 }
 
 template<class Math>
+__attribute__((noinline))
 uint32_t encode_inter_residual(const CtuPixels &px, const uint8_t *pred_y,
                                const uint8_t *pred_u, const uint8_t *pred_v,
                                int qp, const Math &math,
@@ -1644,9 +1645,7 @@ uint32_t encode_inter_residual(const CtuPixels &px, const uint8_t *pred_y,
     const uint8_t *src_v = px.source + 320;
     const int qpc = chroma_qp(qp);
 
-    const int y_qbits = 18 + qp / 6;
-    const uint32_t y_qoff = 140u << (y_qbits - 9);
-    const uint32_t y_ac_min = ((1u << y_qbits) - y_qoff + uint32_t(fwd_scale[qp % 6]) - 1u) / uint32_t(fwd_scale[qp % 6]);
+    const uint32_t y_ac_min = math.rdoq8_params(qp, true).ac_min;
     int16_t res_y[4][64], lv_y[4][64], rr_y[4][64];
     unsigned nzy[4]{};
     unsigned y_active = 0;
@@ -1666,9 +1665,7 @@ uint32_t encode_inter_residual(const CtuPixels &px, const uint8_t *pred_y,
     if (y_active)
         math.tx_quant_inv_8x8_quad(res_y, lv_y, rr_y, nzy, qp, true, y_active);
 
-    const int c_qbits = 19 + qpc / 6;
-    const uint32_t c_qoff = 145u << (c_qbits - 9);
-    const uint32_t c_ac_min = ((1u << c_qbits) - c_qoff + uint32_t(fwd_scale[qpc % 6]) - 1u) / uint32_t(fwd_scale[qpc % 6]);
+    const uint32_t c_ac_min = math.chroma_inter_ac_min(qpc);
     int16_t res_c[8][16], lv_c[8][16], rr_c[8][16];
     unsigned nzc[8]{};
     bool c_active = false;
@@ -1691,22 +1688,24 @@ uint32_t encode_inter_residual(const CtuPixels &px, const uint8_t *pred_y,
     if (c_active)
         math.tx_quant_inv_4x4_batch8(res_c, lv_c, rr_c, nzc, qpc, true);
 
+    const uint32_t lam_q = rdo_lambda[clamp_int(qp, 0, 51)];
     uint32_t sse = 0, z_sse = 0, bits = 0;
     out_any_nz = false;
     for (int q = 0; q < 4; ++q) {
         const int bx = qx_y[q], by = qy_y[q];
         if (nzy[q]) {
-            const uint32_t lam_q = rdo_lambda[clamp_int(qp, 0, 51)];
             const uint32_t tb_bits = approx_coeff_bits(lv_y[q], 64);
             uint32_t sse_coded = 0, sse_zero = 0;
             for (int y = 0; y < 8; ++y) {
                 const int off = (by + y) * 16 + bx;
+                const int16_t *ryq = res_y[q] + y * 8;
+                const int16_t *rrq = rr_y[q] + y * 8;
                 for (int x = 0; x < 8; ++x) {
-                    const uint8_t p0 = pred_y[off + x];
-                    const uint8_t r = clip_u8(int(p0) + int(rr_y[q][y * 8 + x]));
+                    const int p0 = int(pred_y[off + x]);
+                    const uint8_t r = clip_u8(p0 + int(rrq[x]));
                     rec_y[off + x] = r;
                     const int dc = int(src_y[off + x]) - int(r);
-                    const int dz = int(src_y[off + x]) - int(p0);
+                    const int dz = int(ryq[x]);
                     sse_coded += uint32_t(dc * dc);
                     sse_zero += uint32_t(dz * dz);
                 }
@@ -1719,12 +1718,12 @@ uint32_t encode_inter_residual(const CtuPixels &px, const uint8_t *pred_y,
                 for (int i = 0; i < 64; ++i) yc[q * 64 + i] = 0;
                 for (int y = 0; y < 8; ++y) {
                     const int off = (by + y) * 16 + bx;
-                    for (int x = 0; x < 8; ++x) rec_y[off + x] = pred_y[off + x];
+                    __builtin_memcpy(rec_y + off, pred_y + off, 8);
                 }
             } else {
                 cy[q] = 1;
                 out_any_nz = true;
-                for (int i = 0; i < 64; ++i) yc[q * 64 + i] = lv_y[q][i];
+                __builtin_memcpy(yc + q * 64, lv_y[q], 64 * sizeof(int16_t));
                 bits += tb_bits;
                 sse += sse_coded;
             }
@@ -1732,14 +1731,14 @@ uint32_t encode_inter_residual(const CtuPixels &px, const uint8_t *pred_y,
             cy[q] = 0;
             bits += 1u;
             uint32_t sse_zero = 0;
+            const int16_t *ryq = res_y[q];
+            for (int i = 0; i < 64; i += 4) {
+                const int d0 = ryq[i], d1 = ryq[i + 1], d2 = ryq[i + 2], d3 = ryq[i + 3];
+                sse_zero += uint32_t(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
+            }
             for (int y = 0; y < 8; ++y) {
                 const int off = (by + y) * 16 + bx;
-                for (int x = 0; x < 8; ++x) {
-                    const uint8_t r = pred_y[off + x];
-                    rec_y[off + x] = r;
-                    const int d = int(src_y[off + x]) - int(r);
-                    sse_zero += uint32_t(d * d);
-                }
+                __builtin_memcpy(rec_y + off, pred_y + off, 8);
             }
             sse += sse_zero;
             z_sse += sse_zero;
@@ -1749,35 +1748,52 @@ uint32_t encode_inter_residual(const CtuPixels &px, const uint8_t *pred_y,
         const bool hu = nzc[q] != 0, hv = nzc[4 + q] != 0;
         cu[q] = hu ? 1 : 0;
         cv[q] = hv ? 1 : 0;
-        if (hu) {
-            out_any_nz = true;
-            for (int i = 0; i < 16; ++i) uc[q * 16 + i] = lv_c[q][i];
-            bits += approx_coeff_bits(lv_c[q], 16);
+        if (!hu && !hv) {
+            bits += 2u;
+            uint32_t csse = 0;
+            const int16_t *ruq = res_c[q], *rvq = res_c[4 + q];
+            for (int i = 0; i < 16; ++i) {
+                const int du = ruq[i], dv = rvq[i];
+                csse += uint32_t(du * du + dv * dv);
+            }
+            for (int y = 0; y < 4; ++y) {
+                const int off = (bcy + y) * 8 + bcx;
+                __builtin_memcpy(rec_u + off, pred_u + off, 4);
+                __builtin_memcpy(rec_v + off, pred_v + off, 4);
+            }
+            sse += csse;
+            z_sse += csse;
         } else {
-            bits += 1u;
-        }
-        if (hv) {
-            out_any_nz = true;
-            for (int i = 0; i < 16; ++i) vc[q * 16 + i] = lv_c[4 + q][i];
-            bits += approx_coeff_bits(lv_c[4 + q], 16);
-        } else {
-            bits += 1u;
-        }
-        for (int y = 0; y < 4; ++y) {
-            const int off = (bcy + y) * 8 + bcx;
-            for (int x = 0; x < 4; ++x) {
-                const uint8_t pu0 = pred_u[off + x], pv0 = pred_v[off + x];
-                const uint8_t r_u = hu ? clip_u8(int(pu0) + int(rr_c[q][y * 4 + x])) : pu0;
-                const uint8_t r_v = hv ? clip_u8(int(pv0) + int(rr_c[4 + q][y * 4 + x])) : pv0;
-                rec_u[off + x] = r_u;
-                rec_v[off + x] = r_v;
-                const int du = int(src_u[off + x]) - int(r_u);
-                const int dv = int(src_v[off + x]) - int(r_v);
-                sse += uint32_t(du * du + dv * dv);
-                if (out_zero_sse) {
-                    const int dzu = hu ? (int(src_u[off + x]) - int(pu0)) : du;
-                    const int dzv = hv ? (int(src_v[off + x]) - int(pv0)) : dv;
-                    z_sse += uint32_t(dzu * dzu + dzv * dzv);
+            if (hu) {
+                out_any_nz = true;
+                __builtin_memcpy(uc + q * 16, lv_c[q], 16 * sizeof(int16_t));
+                bits += approx_coeff_bits(lv_c[q], 16);
+            } else {
+                bits += 1u;
+            }
+            if (hv) {
+                out_any_nz = true;
+                __builtin_memcpy(vc + q * 16, lv_c[4 + q], 16 * sizeof(int16_t));
+                bits += approx_coeff_bits(lv_c[4 + q], 16);
+            } else {
+                bits += 1u;
+            }
+            for (int y = 0; y < 4; ++y) {
+                const int off = (bcy + y) * 8 + bcx;
+                for (int x = 0; x < 4; ++x) {
+                    const uint8_t pu0 = pred_u[off + x], pv0 = pred_v[off + x];
+                    const uint8_t r_u = hu ? clip_u8(int(pu0) + int(rr_c[q][y * 4 + x])) : pu0;
+                    const uint8_t r_v = hv ? clip_u8(int(pv0) + int(rr_c[4 + q][y * 4 + x])) : pv0;
+                    rec_u[off + x] = r_u;
+                    rec_v[off + x] = r_v;
+                    const int du = int(src_u[off + x]) - int(r_u);
+                    const int dv = int(src_v[off + x]) - int(r_v);
+                    sse += uint32_t(du * du + dv * dv);
+                    if (out_zero_sse) {
+                        const int dzu = int(res_c[q][y * 4 + x]);
+                        const int dzv = int(res_c[4 + q][y * 4 + x]);
+                        z_sse += uint32_t(dzu * dzu + dzv * dzv);
+                    }
                 }
             }
         }
@@ -1842,7 +1858,7 @@ inline uint8_t pick_luma_mode_8x8(const uint8_t *src_y, const uint8_t *rec_y,
     return best_m;
 }
 
-__attribute__((noinline))
+__attribute__((noinline, optimize("Os")))
 inline uint8_t pick_luma_mode_16x16(const uint8_t *src_y, const CtuNeighbors &nb,
                                     uint32_t *out_sad = nullptr,
                                     uint8_t cand_a = mode_dc, int qp = 26,

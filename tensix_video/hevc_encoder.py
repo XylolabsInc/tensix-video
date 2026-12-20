@@ -241,7 +241,7 @@ class HEVCEncoder:
             self._dmeta_row_stride = aligned(self._cols * 16, DMA_ALIGNMENT)
             self._dmeta = self._allocate(max(PAGE, self._rows * self._dmeta_row_stride))
             self._completion = self._upload_bytes(bytes(PAGE))
-            total_init_pages = pages(max(16384, self._visible_bytes // 2), PAGE)
+            total_init_pages = min(512, pages(max(65536, self._visible_bytes // 4), PAGE))
             self._slice_cap_pages = max(8, (total_init_pages + self._slice_count - 1) // self._slice_count)
             self._output_pages = self._slice_cap_pages * self._slice_count
             self._output = self._allocate(self._output_pages * PAGE)
@@ -311,7 +311,7 @@ class HEVCEncoder:
 
     def _download_prefix(self, tensor, byte_size: int, total_pages: int) -> bytes:
         need_pages = max(1, pages(byte_size, PAGE))
-        if total_pages > 64 and need_pages * 2 < total_pages:
+        if total_pages > 512 and need_pages * 2 < total_pages:
             sliced = self._tt.slice(tensor, [0, 0], [need_pages, PAGE // 4], [1, 1])
             try:
                 return self._download(sliced)[:byte_size]

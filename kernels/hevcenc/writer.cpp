@@ -74,12 +74,13 @@ extern "C" void hevcenc_thread() {
             *reinterpret_cast<volatile uint32_t *>(&slot->ready) = p.tag;
             asm volatile("fence" ::: "memory");
             write_bytes(slots, base * page_size, slot, dma_alignment);
-            noc_async_write_barrier();
 
             const unsigned index = x % group;
             visible.append(p, slot->record, index);
             if (index + 1 == group || x + 1 == cols)
                 visible.flush(recon, p, x - index, y);
+            else
+                noc_async_write_barrier();
             cb_pop_front(record_cb, 1);
             ++flushed_x;
         };

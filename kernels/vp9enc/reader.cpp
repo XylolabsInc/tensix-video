@@ -1124,21 +1124,26 @@ static __attribute__((noinline, optimize("Os"))) void encode_sb_v3(
                     for (unsigned hx = 0u; hx < 2u; ++hx) {
                         unsigned by = qy * 4u + hy * 2u, bx = qx * 4u + hx * 2u;
                         if (sby * 8u + by >= mi_rows || sbx * 8u + bx >= mi_cols) continue;
-                        eval_b16_v3(ws, rec, abv_mi, lft_mi, al_mi, prev_mi, is_key, use_prev_mvs, allow_hp, enable_subpel,
-                                    mi_rows, mi_cols, t_sbx0, t_sbx1, sbx, sby, bx, by, ac_q, lambda, &ws->u.enc.c16);
-                        int use_b8 = 0;
+                        int fit16 = (sby * 8u + by + 1u < mi_rows) && (sbx * 8u + bx + 1u < mi_cols);
+                        int use_b8 = !fit16;
                         uint64_t c8_tot = ~0ULL;
-                        if (ws->u.enc.c16.cost > static_cast<uint64_t>(lambda) * static_cast<uint64_t>(VP9V3_PART8_TH)) {
-                            c8_tot = static_cast<uint64_t>(lambda) * 4ULL;
+                        if (fit16) {
+                            eval_b16_v3(ws, rec, abv_mi, lft_mi, al_mi, prev_mi, is_key, use_prev_mvs, allow_hp, enable_subpel,
+                                        mi_rows, mi_cols, t_sbx0, t_sbx1, sbx, sby, bx, by, ac_q, lambda, &ws->u.enc.c16);
+                        }
+                        if (!fit16 || ws->u.enc.c16.cost > static_cast<uint64_t>(lambda) * static_cast<uint64_t>(VP9V3_PART8_TH)) {
+                            c8_tot = fit16 ? static_cast<uint64_t>(lambda) * 4ULL : 0ULL;
                             for (unsigned dy = 0u; dy < 2u; ++dy) {
+                                if (sby * 8u + by + dy >= mi_rows) continue;
                                 for (unsigned dx = 0u; dx < 2u; ++dx) {
+                                    if (sbx * 8u + bx + dx >= mi_cols) continue;
                                     eval_b8_v3(ws, rec, abv_mi, lft_mi, al_mi, prev_mi, is_key, use_prev_mvs, allow_hp, enable_subpel,
                                                mi_rows, mi_cols, t_sbx0, t_sbx1, sbx, sby, bx + dx, by + dy, dc_q, ac_q, dc_rec, ac_rec, lambda, &ws->u.enc.c8);
                                     commit_b8_v3(rec, &ws->u.enc.c8, bx + dx, by + dy);
                                     c8_tot += ws->u.enc.c8.cost;
                                 }
                             }
-                            if (c8_tot < ws->u.enc.c16.cost) use_b8 = 1;
+                            if (!fit16 || c8_tot < ws->u.enc.c16.cost) use_b8 = 1;
                         }
                         if (use_b8) {
                             q32_split += c8_tot;

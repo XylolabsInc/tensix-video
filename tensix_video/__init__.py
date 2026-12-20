@@ -7,6 +7,7 @@ from importlib import import_module
 
 _EXPORTS = {
     "AV1Decoder": (".av1_decoder", "AV1Decoder"),
+    "AV1DramDecoder": (".av1_dram_decoder", "AV1DramDecoder"),
     "AV1Encoder": (".av1_encoder", "AV1Encoder"),
     "EncodedFrame": (".encoder", "EncodedFrame"),
     "Frame": (".decoder", "Frame"),

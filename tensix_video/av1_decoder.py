@@ -102,9 +102,9 @@ def _slot_pages_for(width: int, height: int) -> int:
 def _ref_slots_for(slot_pages: int, l1_limit_bytes: int) -> int:
     fixed = 1 + SB_DIR_PAGES + 1 + MAILBOX_PAGES + slot_pages + SCRATCH_PAGES + 1 + 1
     max_pages = l1_limit_bytes // PAGE_BYTES
-    avail = min(L1_RECON_TARGET_PAGES, max_pages) - fixed
+    avail = max_pages - fixed
     if avail < slot_pages:
-        avail = max_pages - fixed
+        avail = min(L1_RECON_TARGET_PAGES, max_pages) - fixed
     slots = avail // slot_pages
     return max(1, min(8, slots))
 

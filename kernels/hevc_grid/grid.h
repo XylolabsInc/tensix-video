@@ -53,6 +53,7 @@ static bool rendezvous(unsigned rank, unsigned phase) {
         return drain_atomics();
     }
     notify(1, Arrivals);
+    if (!drain_atomics()) return false;
     return wait_signal(WaveReady, phase, WAVE_WAIT_TICKS);
 }
 

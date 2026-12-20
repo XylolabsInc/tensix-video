@@ -51,7 +51,7 @@ enum {
     AV1V3_LAM_SH   = 10,
     AV1V3_MAX_TILE_SB_COLS = 8,
     AV1V3_MAX_TILE_MI4_W   = 128,
-    AV1V3_MAX_TILE_MI4_H   = 128,
+    AV1V3_MAX_TILE_MI4_H   = 160,
     AV1V3_CDF_DRAM_BYTES   = 6144, /* 6 * 1024 B */
 };
 

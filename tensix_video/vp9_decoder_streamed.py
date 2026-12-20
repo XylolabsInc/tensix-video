@@ -179,14 +179,14 @@ class VP9DecoderStreamed:
         self.nx, self.ny = int(grid.x), int(grid.y)
         if self.nx * self.ny < 1:
             raise RuntimeError(f"Invalid device grid {self.nx}x{self.ny}")
-        self.workers = min(max(1, self.sb_count), self.nx * self.ny)
+        max_tile_cols = 1
+        while cols >= 8 * max_tile_cols and max_tile_cols < 16:
+            max_tile_cols *= 2
+        self.workers = min(max(1, self.sb_count), max(1, rows * max_tile_cols), self.nx * self.ny)
         if self.workers > MAX_GRID_CORES:
             raise ValueError(
                 f"VP9 streamed worker count {self.workers} exceeds kernel limit {MAX_GRID_CORES}"
             )
-        max_tile_cols = 1
-        while cols >= 8 * max_tile_cols and max_tile_cols < 16:
-            max_tile_cols *= 2
         self.parsers = min(self.workers, max_tile_cols)
         tile_sb_cap = min(cols, 64)
         self.row_slots = max(min(cols, 64), 2 * _ceil_pages(cols, 16), 8)

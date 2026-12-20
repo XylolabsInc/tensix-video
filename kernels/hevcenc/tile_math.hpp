@@ -116,17 +116,22 @@ struct TileMath {
         release_result();
     }
 
-    // 32-wide SFPU batch for 4x 8x8 luma blocks with direct transpose and DC-only inverse shortcut.
+    // 32-wide SFPU batch for 4x 8x8 luma blocks using in-DST hardware transpose_dest (2 handshakes, 0 RV32 transposes).
     __attribute__((noinline))
     void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
                                unsigned nz[4], int qp, bool is_inter = false) const {
         static constexpr uint16_t coff8[8] = {0, 1, 64, 65, 128, 129, 192, 193};
+        // Four 8-row lane groups invariant under 16x16 face transpose (G0->G0, G1<->G2, G3->G3).
+        static constexpr uint16_t g0_lb[8] = {0, 16, 4, 20, 8, 24, 12, 28};
+        static constexpr uint16_t gb_in[4] = {0, 32, 2, 34};
+        static constexpr uint16_t gb_out[4] = {0, 2, 32, 34};
+
         int32_t *__restrict__ t0 = reserve_input();
         for (unsigned q = 0; q < 4; ++q) {
-            const unsigned qb = q * 16;
+            const unsigned qb = gb_in[q];
             const int16_t *__restrict__ rq = res[q];
             for (unsigned r = 0; r < 8; ++r) {
-                const unsigned lb = qb + r * 2;
+                const unsigned lb = qb + g0_lb[r];
                 const int16_t *__restrict__ rr = rq + r * 8;
                 t0[lb + 0] = rr[0];   t0[lb + 1] = rr[1];
                 t0[lb + 64] = rr[2];  t0[lb + 65] = rr[3];
@@ -134,38 +139,22 @@ struct TileMath {
                 t0[lb + 192] = rr[6]; t0[lb + 193] = rr[7];
             }
         }
-        const int32_t *__restrict__ o0 = run_op(op_fwd_dct8_h);
-        // Direct transpose o0 -> t1 into the next SFPU input tile.
-        int32_t *__restrict__ t1 = reserve_input();
-        for (unsigned q = 0; q < 4; ++q) {
-            const unsigned qb = q * 16;
-            for (unsigned r = 0; r < 8; ++r) {
-                const unsigned lb_r = qb + r * 2;
-                const unsigned co_r = coff8[r];
-                t1[co_r + qb + 0]  = o0[lb_r + 0];
-                t1[co_r + qb + 2]  = o0[lb_r + 1];
-                t1[co_r + qb + 4]  = o0[lb_r + 64];
-                t1[co_r + qb + 6]  = o0[lb_r + 65];
-                t1[co_r + qb + 8]  = o0[lb_r + 128];
-                t1[co_r + qb + 10] = o0[lb_r + 129];
-                t1[co_r + qb + 12] = o0[lb_r + 192];
-                t1[co_r + qb + 14] = o0[lb_r + 193];
-            }
-        }
-        release_result();
-        const int32_t *__restrict__ o1 = run_op(op_fwd_dct8_v);
+        const int32_t *__restrict__ o1 = run_op(op_fwd_dct8_2d);
 
         int32_t deq[4][64];
         int coeff_q[64];
         unsigned any_nz = 0, any_ac = 0;
         for (unsigned q = 0; q < 4; ++q) {
-            const unsigned qb = q * 16;
+            const unsigned qb = gb_out[q];
             int16_t *__restrict__ lq = lv[q];
             int32_t *__restrict__ dq = deq[q];
             for (unsigned r = 0; r < 8; ++r) {
                 const unsigned co_r = coff8[r] + qb;
-                for (unsigned c = 0; c < 8; ++c)
-                    coeff_q[r * 8 + c] = int(o1[co_r + c * 2]);
+                int *__restrict__ cr = coeff_q + r * 8;
+                cr[0] = int(o1[co_r + 0]);  cr[1] = int(o1[co_r + 16]);
+                cr[2] = int(o1[co_r + 4]);  cr[3] = int(o1[co_r + 20]);
+                cr[4] = int(o1[co_r + 8]);  cr[5] = int(o1[co_r + 24]);
+                cr[6] = int(o1[co_r + 12]); cr[7] = int(o1[co_r + 28]);
             }
             const unsigned cnz = hevc_rdoq_quant_dequant(coeff_q, lq, dq, 8, qp, is_inter, true, false);
             nz[q] = cnz;
@@ -189,42 +178,24 @@ struct TileMath {
 
         int32_t *__restrict__ t2 = reserve_input();
         for (unsigned q = 0; q < 4; ++q) {
-            const unsigned qb = q * 16;
+            const unsigned qb = gb_in[q];
             const int32_t *__restrict__ dq = deq[q];
             for (unsigned r = 0; r < 8; ++r) {
                 const unsigned co_r = coff8[r] + qb;
                 const int32_t *__restrict__ dr = dq + r * 8;
-                t2[co_r + 0] = dr[0];  t2[co_r + 2] = dr[1];
-                t2[co_r + 4] = dr[2];  t2[co_r + 6] = dr[3];
-                t2[co_r + 8] = dr[4];  t2[co_r + 10] = dr[5];
-                t2[co_r + 12] = dr[6]; t2[co_r + 14] = dr[7];
+                t2[co_r + 0]  = dr[0]; t2[co_r + 16] = dr[1];
+                t2[co_r + 4]  = dr[2]; t2[co_r + 20] = dr[3];
+                t2[co_r + 8]  = dr[4]; t2[co_r + 24] = dr[5];
+                t2[co_r + 12] = dr[6]; t2[co_r + 28] = dr[7];
             }
         }
-        const int32_t *__restrict__ o2 = run_op(op_inv_dct8_v);
-        int32_t *__restrict__ t3 = reserve_input();
-        for (unsigned q = 0; q < 4; ++q) {
-            const unsigned qb = q * 16;
-            for (unsigned r = 0; r < 8; ++r) {
-                const unsigned lb_r = qb + r * 2;
-                const unsigned co_r = coff8[r] + qb;
-                t3[lb_r + 0]   = o2[co_r + 0];
-                t3[lb_r + 1]   = o2[co_r + 2];
-                t3[lb_r + 64]  = o2[co_r + 4];
-                t3[lb_r + 65]  = o2[co_r + 6];
-                t3[lb_r + 128] = o2[co_r + 8];
-                t3[lb_r + 129] = o2[co_r + 10];
-                t3[lb_r + 192] = o2[co_r + 12];
-                t3[lb_r + 193] = o2[co_r + 14];
-            }
-        }
-        release_result();
-        const int32_t *__restrict__ o3 = run_op(op_inv_dct8_h);
+        const int32_t *__restrict__ o3 = run_op(op_inv_dct8_2d);
         for (unsigned q = 0; q < 4; ++q) {
             if (nz[q]) {
-                const unsigned qb = q * 16;
+                const unsigned qb = gb_out[q];
                 int16_t *__restrict__ rcq = rec[q];
                 for (unsigned r = 0; r < 8; ++r) {
-                    const unsigned lb = qb + r * 2;
+                    const unsigned lb = qb + g0_lb[r];
                     int16_t *__restrict__ dr = rcq + r * 8;
                     dr[0] = int16_t(o3[lb + 0]);   dr[1] = int16_t(o3[lb + 1]);
                     dr[2] = int16_t(o3[lb + 64]);  dr[3] = int16_t(o3[lb + 65]);

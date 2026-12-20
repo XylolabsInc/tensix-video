@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-"""Build 8-entry 4-pass 1D 8-point VP9 VP9 DCT8/ADST8 + RDOQ-DZ + dequant + IDCT8/IADST8 + recon SFPU images.
+"""Build 8-entry fused 2D 8x8 VP9 DCT8/ADST8 + RDOQ-DZ + dequant + IDCT8/IADST8 + recon SFPU images.
 
-Processes up to 4 complete 8x8 blocks in parallel (8 lanes per 8x8 block, 1 row/col per lane):
-- Entry 0 (FDCT8_ROW):       INPUT 0..7=src, 8..15=pred -> (src-pred)<<3 -> FDCT8 -> (v+2)>>2 -> OUTPUT 64..71
-- Entry 1 (FADST8_ROW):      INPUT 0..7=src, 8..15=pred -> (src-pred)<<3 -> FADST8 -> (v+2)>>2 -> OUTPUT 64..71
-- Entry 2 (FDCT8_COL_Q_DQ):  INPUT 0..7=col -> FDCT8 -> recip24 DZ + level-1 RDOQ + dq -> OUTPUT 64..71=lvl, 72..79=dq
-- Entry 3 (FADST8_COL_Q_DQ): INPUT 0..7=col -> FADST8 -> recip24 DZ + level-1 RDOQ + dq -> OUTPUT 64..71=lvl, 72..79=dq
-- Entry 4 (IDCT8_ROW):       INPUT 0..7=dq -> IDCT8 -> OUTPUT 64..71
-- Entry 5 (IADST8_ROW):      INPUT 0..7=dq -> IADST8 -> OUTPUT 64..71
-- Entry 6 (IDCT8_COL_RECON): INPUT 0..7=col, 8..15=pred_T -> IDCT8 -> (v+16)>>5 + pred_T + clip8 -> OUTPUT 64..71
-- Entry 7 (IADST8_COL_RECON):INPUT 0..7=col, 8..15=pred_T -> IADST8 -> (v+16)>>5 + pred_T + clip8 -> OUTPUT 64..71
+Processes up to 4 complete 8x8 blocks in parallel in ONE CB handshake using in-DST transpose_dest:
+- Entry 0/1 (FDCT8/FADST8_ROW):       INPUT 0..7=src, 8..15=pred -> (src-pred)<<3 -> TX -> (v+2)>>2 -> INPUT 0..7
+- Entry 2/3 (FDCT8/FADST8_COL_Q_DQ):  INPUT 0..7=col -> TX -> recip24 DZ + level-1 RDOQ + dq -> OUTPUT 64..71=lvl, INPUT 0..7=dq
+- Entry 4/5 (IDCT8/IADST8_ROW):       INPUT 0..7=dq -> ITX -> INPUT 0..7
+- Entry 6/7 (IDCT8/IADST8_COL_RECON): INPUT 0..7=col, 8..15=pred_T -> ITX -> (v+16)>>5 + pred_T + clip8 -> OUTPUT 72..79
 """
 from functools import lru_cache
 
@@ -254,7 +250,7 @@ class Vp9V3SFPU(InstructionStream):
             self.load(0, x[i])
             self.offset(0, 0, 2)
             self.shift(0, 0, -2, signed=True)
-            self.store(0, OUTPUT + i)
+            self.store(0, INPUT + i)
 
     def _build_fwd_col_q_dq(self, is_adst):
         x = [TEMP + i for i in range(8)]
@@ -311,7 +307,7 @@ class Vp9V3SFPU(InstructionStream):
             self.add(2, 3)
             self.shift(2, 2, 23, signed=False)
             self.add(5, 2)
-            self.store(5, OUTPUT + 8 + i)
+            self.store(5, INPUT + i)
 
     def _build_inv_row(self, is_adst):
         x = [TEMP + i for i in range(8)]
@@ -324,7 +320,7 @@ class Vp9V3SFPU(InstructionStream):
             order = (0, 4, 2, 6, 1, 5, 3, 7)
             for i in range(8):
                 self.load(0, x[order[i]])
-                self.store(0, OUTPUT + i)
+                self.store(0, INPUT + i)
         else:
             self.iadst8_inplace(x)
             order = (7, 3, 1, 5, 2, 6, 4, 0)
@@ -332,7 +328,7 @@ class Vp9V3SFPU(InstructionStream):
                 self.load(0, x[order[i]])
                 if i & 1:
                     self.subtract_from(0, ZERO)
-                self.store(0, OUTPUT + i)
+                self.store(0, INPUT + i)
 
     def _build_inv_col_recon(self, is_adst):
         x = [TEMP + i for i in range(8)]
@@ -362,7 +358,7 @@ class Vp9V3SFPU(InstructionStream):
             self.subtract_from(1, 0)
             self.offset(1, 1, 255)
             self.shift(1, 1, -1, signed=True)
-            self.store(1, OUTPUT + i)
+            self.store(1, OUTPUT + 8 + i)
 
     def build_fdct8_row(self):      self._build_fwd_row(False)
     def build_fadst8_row(self):     self._build_fwd_row(True)

@@ -3,6 +3,7 @@
 
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/transpose_dest.h"
 #include "internal/tt-1xx/cache.h"
 #ifdef TRISC_MATH
 #include "llk_math_eltwise_unary_sfpu_params.h"
@@ -17,6 +18,13 @@ static inline void issue(const volatile uint32_t* image, uint32_t entry) {
     }
     while (count--) ckernel::instrn_buffer[0] = *code++;
 }
+static inline void run_sfpu(const volatile uint32_t* image, uint32_t entry) {
+    ckernel::addr_mod_t{}.set(ckernel::ADDR_MOD_7);
+    ckernel::math::reset_counters(p_setrwc::SET_ABD_F);
+    _llk_math_eltwise_sfpu_start_(0);
+    issue(image, entry);
+    _llk_math_eltwise_sfpu_done_();
+}
 #endif
 #include "codec_state.h"
 
@@ -24,6 +32,7 @@ void kernel_main() {
     constexpr uint32_t code_pages = get_compile_time_arg_val(0);
     compute_kernel_hw_startup(0, 16);
     copy_init(0);
+    bool copy_ready = true;
     MATH((codec_vector_init()));
     cb_wait_front(2, code_pages);
     cb_wait_front(1, 1);
@@ -39,14 +48,22 @@ void kernel_main() {
         if (command == 0xffffffffu) break;
         cb_wait_front(0, 1);
         cb_reserve_back(16, 1);
+        if (!copy_ready) {
+            copy_init(0);
+            copy_ready = true;
+        }
         tile_regs_acquire();
         copy_tile(0, 0, 0);
         copy_tile(1, 0, 1);
-#ifdef TRISC_MATH
-        _llk_math_eltwise_sfpu_start_(0);
-        issue(image, 2u * (command & 3u));
-        _llk_math_eltwise_sfpu_done_();
-#endif
+        MATH((run_sfpu(image, 0u)));
+        transpose_dest_init<true, false>();
+        transpose_dest<true, false>(0);
+        copy_ready = false;
+        MATH((run_sfpu(image, 2u)));
+        transpose_dest<true, false>(0);
+        MATH((run_sfpu(image, 4u)));
+        transpose_dest<true, false>(0);
+        MATH((run_sfpu(image, 6u)));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(2, 16);

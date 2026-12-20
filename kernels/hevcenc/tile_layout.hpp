@@ -17,6 +17,8 @@ enum Operation : unsigned {
     op_inv_dst4 = 5,
     op_fwd_dct4 = 6,
     op_inv_dct4 = 7,
+    op_fwd_dct8_2d = 8,
+    op_inv_dct8_2d = 9,
 };
 
 inline constexpr unsigned control_cb = 4;

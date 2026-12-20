@@ -175,7 +175,7 @@ static inline void load_sfpu_code_and_quant(uint32_t base_q_idx) {
     int32_t * __restrict qtile = produce_tile(1);
     for (uint32_t v = 0u; v < 8u; ++v) {
         for (uint32_t lane = 0u; lane < 32u; ++lane) {
-            bool is_dc = (v == 0u) && ((lane & 7u) == 0u);
+            bool is_dc = (v == 0u) && ((lane & 14u) == 0u);
             qtile[sfpu_word(v, lane)] = static_cast<int32_t>(is_dc ? dc_q : ac_q);
             qtile[sfpu_word(8u + v, lane)] = static_cast<int32_t>(is_dc ? dc_bias : ac_bias);
             qtile[sfpu_word(16u + v, lane)] = static_cast<int32_t>(is_dc ? dc_recip : ac_recip);
@@ -185,7 +185,7 @@ static inline void load_sfpu_code_and_quant(uint32_t base_q_idx) {
     cb_push_back(1, 1);
 }
 
-/* Fast unrolled 4-pass 8x8 SFPU batcher (1..4 blocks in parallel) + BLK_ZERO=1 gate (100% bit-exact with av1v3_host_tx8). */
+/* 1-handshake fused 2D 8x8 SFPU batch using in-DST transpose_dest (1..4 blocks, 100% bit-exact). */
 static __attribute__((noinline, optimize("Os"))) void sfpu_tx8_batch(
     uint32_t nblks,
     const uint8_t *const src_ptrs[4],
@@ -196,18 +196,20 @@ static __attribute__((noinline, optimize("Os"))) void sfpu_tx8_batch(
     uint32_t nz_out[4])
 {
     static const AV1ENC_ROM uint16_t kOff[8] = { 0u, 1u, 64u, 65u, 128u, 129u, 192u, 193u };
+    static const AV1ENC_ROM uint16_t g0_lb[8] = { 0u, 16u, 4u, 20u, 8u, 24u, 12u, 28u };
+    static const AV1ENC_ROM uint16_t gb_in[4] = { 0u, 32u, 2u, 34u };
+    static const AV1ENC_ROM uint16_t gb_out[4] = { 0u, 2u, 32u, 34u };
     uint32_t sse_skip[4] = {0u, 0u, 0u, 0u};
 
-    /* Pass 0: FDCT8_ROW */
     {
         int32_t * __restrict in0 = produce_tile(0);
         for (uint32_t b = 0u; b < nblks; ++b) {
             const uint8_t * __restrict sp = src_ptrs[b];
             const uint8_t * __restrict pp = pred_ptrs[b];
-            uint32_t b16 = 16u * b;
+            const uint32_t bo = gb_in[b];
             uint32_t ss = 0u;
             for (uint32_t r = 0u; r < 8u; ++r) {
-                int32_t * __restrict ds = in0 + b16 + 2u * r;
+                int32_t * __restrict ds = in0 + bo + g0_lb[r];
                 int32_t * __restrict dp = ds + 256u;
                 for (uint32_t c = 0u; c < 8u; ++c) {
                     int32_t d = static_cast<int32_t>(sp[c]) - static_cast<int32_t>(pp[c]);
@@ -226,39 +228,17 @@ static __attribute__((noinline, optimize("Os"))) void sfpu_tx8_batch(
         send_cmd(0u);
     }
 
-    /* Pass 1: FDCT8_COL_Q_DQ */
     {
-        const int32_t * __restrict out0 = consume_tile(16);
-        int32_t * __restrict in1 = produce_tile(0);
-        for (uint32_t b = 0u; b < nblks; ++b) {
-            uint32_t b16 = 16u * b;
-            for (uint32_t c = 0u; c < 8u; ++c) {
-                int32_t * __restrict dst = in1 + b16 + 2u * c;
-                const int32_t * __restrict src = out0 + kOff[c] + b16;
-                dst[0]   = src[0];  dst[1]   = src[2];  dst[64]  = src[4];  dst[65]  = src[6];
-                dst[128] = src[8];  dst[129] = src[10]; dst[192] = src[12]; dst[193] = src[14];
-            }
-        }
-        cb_pop_front(16, 1);
-        fence_memory();
-        cb_push_back(0, 1);
-        send_cmd(1u);
-    }
-
-    uint32_t nz_b[4] = {0u, 0u, 0u, 0u};
-    uint32_t nz_bits[4] = {0u, 0u, 0u, 0u};
-    {
-        const int32_t * __restrict out1 = consume_tile(16);
-        uint32_t any_nz = 0u;
+        const int32_t * __restrict out = consume_tile(16);
         for (uint32_t b = 0u; b < nblks; ++b) {
             int16_t * __restrict lp = lvl_ptrs[b];
-            uint32_t b16 = 16u * b;
+            const uint32_t bo = gb_out[b];
             uint32_t nz = 0u, nb = 0u;
             for (uint32_t r = 0u; r < 8u; ++r) {
-                const int32_t * __restrict sr = out1 + kOff[r] + b16;
+                const int32_t * __restrict sr = out + kOff[r] + bo;
                 int16_t * __restrict lr = lp + r * 8u;
                 for (uint32_t c = 0u; c < 8u; ++c) {
-                    int32_t v = sr[2u * c];
+                    int32_t v = sr[g0_lb[c]];
                     lr[c] = static_cast<int16_t>(v);
                     if (v != 0) {
                         ++nz;
@@ -267,93 +247,32 @@ static __attribute__((noinline, optimize("Os"))) void sfpu_tx8_batch(
                     }
                 }
             }
-            nz_b[b] = nz;
-            nz_bits[b] = nb;
-            any_nz |= nz;
-        }
-        if (any_nz == 0u) {
-            cb_pop_front(16, 1);
-            for (uint32_t b = 0u; b < nblks; ++b) {
-                memcpy(rec_ptrs[b], pred_ptrs[b], 64u);
-                nz_out[b] = 0u;
-            }
-            return;
-        }
-        int32_t * __restrict in2 = produce_tile(0);
-        for (uint32_t b = 0u; b < nblks; ++b) {
-            uint32_t b16 = 16u * b;
-            for (uint32_t r = 0u; r < 8u; ++r) {
-                const int32_t * __restrict sr = out1 + kOff[r] + b16 + 256u;
-                int32_t * __restrict dst = in2 + b16 + 2u * r;
-                dst[0]   = sr[0];  dst[1]   = sr[2];  dst[64]  = sr[4];  dst[65]  = sr[6];
-                dst[128] = sr[8];  dst[129] = sr[10]; dst[192] = sr[12]; dst[193] = sr[14];
-            }
-        }
-        cb_pop_front(16, 1);
-        fence_memory();
-        cb_push_back(0, 1);
-        send_cmd(2u);
-    }
-
-    /* Pass 3: IDCT8_COL_RECON */
-    {
-        const int32_t * __restrict out2 = consume_tile(16);
-        int32_t * __restrict in3 = produce_tile(0);
-        for (uint32_t b = 0u; b < nblks; ++b) {
-            const uint8_t * __restrict pp = pred_ptrs[b];
-            uint32_t b16 = 16u * b;
-            for (uint32_t c = 0u; c < 8u; ++c) {
-                const int32_t * __restrict sr = out2 + kOff[c] + b16;
-                int32_t * __restrict dst = in3 + b16 + 2u * c;
-                int32_t * __restrict dp = dst + 256u;
-                const uint8_t * __restrict pc = pp + c;
-                dst[0]   = sr[0];  dp[0]   = pc[0];
-                dst[1]   = sr[2];  dp[1]   = pc[8];
-                dst[64]  = sr[4];  dp[64]  = pc[16];
-                dst[65]  = sr[6];  dp[65]  = pc[24];
-                dst[128] = sr[8];  dp[128] = pc[32];
-                dst[129] = sr[10]; dp[129] = pc[40];
-                dst[192] = sr[12]; dp[192] = pc[48];
-                dst[193] = sr[14]; dp[193] = pc[56];
-            }
-        }
-        cb_pop_front(16, 1);
-        fence_memory();
-        cb_push_back(0, 1);
-        send_cmd(3u);
-    }
-
-    /* Unpack recon + BLK_ZERO=1 gate */
-    {
-        const int32_t * __restrict out3 = consume_tile(16);
-        for (uint32_t b = 0u; b < nblks; ++b) {
-            if (nz_b[b] == 0u) {
+            if (nz == 0u) {
                 memcpy(rec_ptrs[b], pred_ptrs[b], 64u);
                 nz_out[b] = 0u;
                 continue;
             }
             const uint8_t * __restrict sb = src_ptrs[b];
             uint8_t * __restrict rb = rec_ptrs[b];
-            uint32_t b16 = 16u * b;
             uint32_t sse_coded = 0u;
             for (uint32_t r = 0u; r < 8u; ++r) {
-                const int32_t * __restrict sr = out3 + kOff[r] + b16;
+                const int32_t * __restrict rr_in = out + 256u + kOff[r] + bo;
                 uint8_t * __restrict rr = rb + r * 8u;
                 const uint8_t * __restrict ss = sb + r * 8u;
                 for (uint32_t c = 0u; c < 8u; ++c) {
-                    uint8_t rv = static_cast<uint8_t>(sr[2u * c]);
+                    uint8_t rv = static_cast<uint8_t>(rr_in[g0_lb[c]]);
                     rr[c] = rv;
                     int32_t d = static_cast<int32_t>(ss[c]) - static_cast<int32_t>(rv);
                     sse_coded += static_cast<uint32_t>(d * d);
                 }
             }
             if (static_cast<uint64_t>(sse_skip[b]) <=
-                static_cast<uint64_t>(sse_coded) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nz_bits[b] + 2u)) {
-                memset(lvl_ptrs[b], 0, 64u * sizeof(int16_t));
+                static_cast<uint64_t>(sse_coded) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nb + 2u)) {
+                memset(lp, 0, 64u * sizeof(int16_t));
                 memcpy(rb, pred_ptrs[b], 64u);
                 nz_out[b] = 0u;
             } else {
-                nz_out[b] = nz_b[b];
+                nz_out[b] = nz;
             }
         }
         cb_pop_front(16, 1);

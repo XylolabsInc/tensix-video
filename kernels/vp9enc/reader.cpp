@@ -199,7 +199,7 @@ static inline void load_sfpu_code_and_quant(uint32_t base_q_idx) {
     int32_t *pred = produce_tile(1);
     for (unsigned r = 0u; r < 8u; ++r) {
         for (unsigned lane = 0u; lane < 32u; ++lane) {
-            bool is_dc = (r == 0u && (lane & 7u) == 0u);
+            bool is_dc = (r == 0u && (lane & 14u) == 0u);
             pred[sfpu_word(r, lane)] = static_cast<int32_t>(is_dc ? dc_q : ac_q);
             pred[sfpu_word(8u + r, lane)] = static_cast<int32_t>(is_dc ? dc_bias : ac_bias);
             pred[sfpu_word(16u + r, lane)] = static_cast<int32_t>(is_dc ? dc_rec : ac_rec);
@@ -240,65 +240,57 @@ static inline uint32_t est_bits_lvl(const int16_t *lvl, unsigned n) {
     return bits;
 }
 
-/* 4-pass 8x8 SFPU batch (1..4 blocks in parallel, 100% bit-exact with vp9v3_host_tx8). */
+/* 1-handshake fused 2D 8x8 SFPU batch using in-DST transpose_dest (1..4 blocks, 100% bit-exact). */
 static __attribute__((noinline, optimize("Os"))) void vp9v3_sfpu_tx8_batch(
     unsigned n_blk, const uint8_t *const src_b[4], const uint8_t *const pred_b[4],
     unsigned tx_type, uint32_t lambda, int16_t *const lvl_b[4], uint8_t *const rec_b[4],
     uint32_t nz_out[4])
 {
+    static constexpr uint16_t kOff[8] = { 0u, 1u, 64u, 65u, 128u, 129u, 192u, 193u };
+    static constexpr uint16_t g0_lb[8] = { 0u, 16u, 4u, 20u, 8u, 24u, 12u, 28u };
+    static constexpr uint16_t gb_in[4] = { 0u, 32u, 2u, 34u };
+    static constexpr uint16_t gb_out[4] = { 0u, 2u, 32u, 34u };
+
     uint32_t r_adst = (tx_type == 2u || tx_type == 3u) ? 1u : 0u;
     uint32_t c_adst = (tx_type == 1u || tx_type == 3u) ? 1u : 0u;
     uint32_t sse_skip[4] = {0u, 0u, 0u, 0u};
 
-    /* Pass 0: FDCT8/FADST8 rows */
-    int32_t *in0 = produce_tile(0);
+    int32_t * __restrict in0 = produce_tile(0);
     for (unsigned b = 0u; b < n_blk; ++b) {
         uint32_t ss = 0u;
-        const uint8_t *sb = src_b[b], *pb = pred_b[b];
+        const uint8_t * __restrict sb = src_b[b];
+        const uint8_t * __restrict pb = pred_b[b];
+        const unsigned bo = gb_in[b];
         for (unsigned r = 0u; r < 8u; ++r) {
-            unsigned lane = b * 8u + r;
+            int32_t * __restrict ds = in0 + bo + g0_lb[r];
+            int32_t * __restrict dp = ds + 256u;
             for (unsigned c = 0u; c < 8u; ++c) {
-                int32_t sv = sb[r * 8u + c], pv = pb[r * 8u + c];
-                int32_t d = sv - pv;
+                int32_t d = static_cast<int32_t>(sb[c]) - static_cast<int32_t>(pb[c]);
                 ss += static_cast<uint32_t>(d * d);
-                in0[sfpu_word(c, lane)] = sv;
-                in0[sfpu_word(8u + c, lane)] = pv;
             }
+            ds[0]   = sb[0]; ds[1]   = sb[1]; ds[64]  = sb[2]; ds[65]  = sb[3];
+            ds[128] = sb[4]; ds[129] = sb[5]; ds[192] = sb[6]; ds[193] = sb[7];
+            dp[0]   = pb[0]; dp[1]   = pb[1]; dp[64]  = pb[2]; dp[65]  = pb[3];
+            dp[128] = pb[4]; dp[129] = pb[5]; dp[192] = pb[6]; dp[193] = pb[7];
+            sb += 8u; pb += 8u;
         }
         sse_skip[b] = ss;
     }
     fence_memory();
     cb_push_back(0, 1);
-    send_cmd(0u + r_adst);
+    send_cmd((r_adst << 1) | c_adst);
 
-    /* Pass 1: transpose tmp -> FDCT8/FADST8 cols + DZ + level-1 RDOQ + dq */
-    const int32_t *out0 = consume_tile(16);
-    int32_t *in1 = produce_tile(0);
+    const int32_t * __restrict out = consume_tile(16);
     for (unsigned b = 0u; b < n_blk; ++b) {
-        for (unsigned c = 0u; c < 8u; ++c) {
-            unsigned lane = b * 8u + c;
-            for (unsigned r = 0u; r < 8u; ++r) {
-                in1[sfpu_word(r, lane)] = out0[sfpu_word(c, b * 8u + r)];
-            }
-        }
-    }
-    cb_pop_front(16, 1);
-    fence_memory();
-    cb_push_back(0, 1);
-    send_cmd(2u + c_adst);
-
-    /* Read levels + nz/nz_bits + transpose dq straight into Pass 2 tile */
-    const int32_t *out1 = consume_tile(16);
-    uint32_t nz_b[4] = {0u, 0u, 0u, 0u};
-    uint32_t nz_bits[4] = {0u, 0u, 0u, 0u};
-    uint32_t any_nz = 0u;
-    for (unsigned b = 0u; b < n_blk; ++b) {
-        int16_t *lb = lvl_b[b];
+        int16_t * __restrict lb = lvl_b[b];
+        const unsigned bo = gb_out[b];
         uint32_t nz = 0u, nb = 0u;
         for (unsigned r = 0u; r < 8u; ++r) {
+            const int32_t * __restrict sr = out + kOff[r] + bo;
+            int16_t * __restrict lr = lb + r * 8u;
             for (unsigned c = 0u; c < 8u; ++c) {
-                int32_t lv = out1[sfpu_word(r, b * 8u + c)];
-                lb[r * 8u + c] = static_cast<int16_t>(lv);
+                int32_t lv = sr[g0_lb[c]];
+                lr[c] = static_cast<int16_t>(lv);
                 if (lv != 0) {
                     ++nz;
                     uint32_t mag = static_cast<uint32_t>(lv < 0 ? -lv : lv);
@@ -309,78 +301,32 @@ static __attribute__((noinline, optimize("Os"))) void vp9v3_sfpu_tx8_batch(
                 }
             }
         }
-        nz_b[b] = nz;
-        nz_bits[b] = nb;
-        any_nz |= nz;
-    }
-    if (!any_nz) {
-        cb_pop_front(16, 1);
-        for (unsigned b = 0u; b < n_blk; ++b) {
-            memcpy(rec_b[b], pred_b[b], 64u);
-            nz_out[b] = 0u;
-        }
-        return;
-    }
-
-    /* Pass 2: transpose dq -> IDCT8/IADST8 rows */
-    int32_t *in2 = produce_tile(0);
-    for (unsigned b = 0u; b < n_blk; ++b) {
-        for (unsigned r = 0u; r < 8u; ++r) {
-            unsigned lane = b * 8u + r;
-            for (unsigned c = 0u; c < 8u; ++c) {
-                in2[sfpu_word(c, lane)] = out1[sfpu_word(8u + r, b * 8u + c)];
-            }
-        }
-    }
-    cb_pop_front(16, 1);
-    fence_memory();
-    cb_push_back(0, 1);
-    send_cmd(4u + r_adst);
-
-    /* Pass 3: transpose row -> IDCT8/IADST8 cols + pred + clip8 */
-    const int32_t *out2 = consume_tile(16);
-    int32_t *in3 = produce_tile(0);
-    for (unsigned b = 0u; b < n_blk; ++b) {
-        const uint8_t *pb = pred_b[b];
-        for (unsigned c = 0u; c < 8u; ++c) {
-            unsigned lane = b * 8u + c;
-            for (unsigned r = 0u; r < 8u; ++r) {
-                in3[sfpu_word(r, lane)] = out2[sfpu_word(c, b * 8u + r)];
-                in3[sfpu_word(8u + r, lane)] = static_cast<int32_t>(pb[r * 8u + c]);
-            }
-        }
-    }
-    cb_pop_front(16, 1);
-    fence_memory();
-    cb_push_back(0, 1);
-    send_cmd(6u + c_adst);
-
-    /* Unpack recon + BLK_ZERO RDO gate */
-    const int32_t *out3 = consume_tile(16);
-    for (unsigned b = 0u; b < n_blk; ++b) {
-        if (nz_b[b] == 0u) {
+        if (nz == 0u) {
             memcpy(rec_b[b], pred_b[b], 64u);
             nz_out[b] = 0u;
             continue;
         }
-        const uint8_t *sb = src_b[b];
-        uint8_t *rb = rec_b[b];
+        const uint8_t * __restrict sb = src_b[b];
+        uint8_t * __restrict rb = rec_b[b];
         uint32_t sse_coded = 0u;
         for (unsigned r = 0u; r < 8u; ++r) {
+            const int32_t * __restrict rr_in = out + 256u + kOff[r] + bo;
+            uint8_t * __restrict rr = rb + r * 8u;
+            const uint8_t * __restrict ss = sb + r * 8u;
             for (unsigned c = 0u; c < 8u; ++c) {
-                uint8_t rv = static_cast<uint8_t>(out3[sfpu_word(r, b * 8u + c)]);
-                rb[r * 8u + c] = rv;
-                int32_t d = static_cast<int32_t>(sb[r * 8u + c]) - static_cast<int32_t>(rv);
+                uint8_t rv = static_cast<uint8_t>(rr_in[g0_lb[c]]);
+                rr[c] = rv;
+                int32_t d = static_cast<int32_t>(ss[c]) - static_cast<int32_t>(rv);
                 sse_coded += static_cast<uint32_t>(d * d);
             }
         }
         if (static_cast<uint64_t>(sse_skip[b]) <=
-            static_cast<uint64_t>(sse_coded) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nz_bits[b] + 2u)) {
-            memset(lvl_b[b], 0, 64u * sizeof(int16_t));
+            static_cast<uint64_t>(sse_coded) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nb + 2u)) {
+            memset(lb, 0, 64u * sizeof(int16_t));
             memcpy(rb, pred_b[b], 64u);
             nz_out[b] = 0u;
         } else {
-            nz_out[b] = nz_b[b];
+            nz_out[b] = nz;
         }
     }
     cb_pop_front(16, 1);

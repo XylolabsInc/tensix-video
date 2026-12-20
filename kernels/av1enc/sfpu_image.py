@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-"""Build 4-pass 1D 8-point AV1 DCT8 + quant + dequant + IDCT8 + recon SFPU images.
+"""Build 4-pass fused 2D 8x8 AV1 DCT8 + quant + dequant + IDCT8 + recon SFPU images.
 
-Processes up to 4 complete 8x8 blocks in parallel (8 lanes per 8x8 block, 1 row/col per lane):
-- Entry 0 (FDCT8_ROW):       INPUT Dst 0..7=src, 8..15=pred -> (src-pred)<<2 -> FDCT8 -> (v+1)>>1 -> OUTPUT Dst 64..71
-- Entry 1 (FDCT8_COL_Q_DQ):  INPUT Dst 0..7=col -> FDCT8 -> recip24 quant (CB 1 per-lane DC/AC) -> OUTPUT 64..71=levels, 72..79=dq
-- Entry 2 (IDCT8_ROW):       INPUT Dst 0..7=dq -> IDCT8 -> (v+1)>>1 -> OUTPUT Dst 64..71
-- Entry 3 (IDCT8_COL_RECON): INPUT Dst 0..7=col, 8..15=pred_T -> IDCT8 -> (v+8)>>4 + pred_T + clip8 -> OUTPUT Dst 64..71
+Processes up to 4 complete 8x8 blocks in parallel in ONE CB handshake using in-DST transpose_dest:
+- Entry 0 (FDCT8_ROW):       INPUT 0..7=src, 8..15=pred -> (src-pred)<<2 -> FDCT8 -> (v+1)>>1 -> INPUT 0..7
+- Entry 1 (FDCT8_COL_Q_DQ):  INPUT 0..7=col -> FDCT8 -> recip24 quant (CB 1 per-lane DC/AC) -> OUTPUT 64..71=levels, INPUT 0..7=dq
+- Entry 2 (IDCT8_ROW):       INPUT 0..7=dq -> IDCT8 -> (v+1)>>1 -> INPUT 0..7
+- Entry 3 (IDCT8_COL_RECON): INPUT 0..7=col, 8..15=pred_T -> IDCT8 -> (v+8)>>4 + pred_T + clip8 -> OUTPUT 72..79
 """
 from functools import lru_cache
 
@@ -248,7 +248,7 @@ class Av1A2SFPU(InstructionStream):
             self.load(0, v[i])
             self.offset(0, 0, 1)
             self.shift(0, 0, -1, signed=True)
-            self.store(0, OUTPUT + i)
+            self.store(0, INPUT + i)
 
     def build_fdct8_col_q_dq(self):
         v = [TEMP + i for i in range(8)]
@@ -281,7 +281,7 @@ class Av1A2SFPU(InstructionStream):
             self.add(2, 3)
             self.shift(2, 2, 23, signed=False)
             self.add(5, 2)
-            self.store(5, OUTPUT + 8 + i)           # Store dq[i]
+            self.store(5, INPUT + i)                # Store dq[i] in-place for IDCT8_ROW
 
     def build_idct8_row(self):
         v = [TEMP + i for i in range(8)]
@@ -294,7 +294,7 @@ class Av1A2SFPU(InstructionStream):
             self.load(0, v[i])
             self.offset(0, 0, 1)
             self.shift(0, 0, -1, signed=True)
-            self.store(0, OUTPUT + i)
+            self.store(0, INPUT + i)
 
     def build_idct8_col_recon(self):
         v = [TEMP + i for i in range(8)]
@@ -315,7 +315,7 @@ class Av1A2SFPU(InstructionStream):
             self.subtract_from(1, 0)
             self.offset(1, 1, 255)
             self.shift(1, 1, -1, signed=True)
-            self.store(1, OUTPUT + i)
+            self.store(1, OUTPUT + 8 + i)
 
 
 @lru_cache(maxsize=None)

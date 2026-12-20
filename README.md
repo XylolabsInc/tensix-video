@@ -10,14 +10,15 @@
 
 <h1 align="center">tensix-video</h1>
 
-<p align="center"><b>Video decoders and encoders running on Tenstorrent Tensix cores</b></p>
+Decode and encode VP9, H.264, HEVC, and AV1 on Tenstorrent Tensix. After [installing the package and fetching the test streams](#install-and-quick-start), decode the VP9 sample.
 
-<p align="center">
-  <a href="parsers/README.md">Parsers</a> ·
-  <a href="libtensixvideo/README.md">libtensixvideo (FFmpeg 9.1)</a>
-</p>
+```sh
+python -m tensix_video decode "$TENSIX_VIDEO_STREAMS/vp90-2-02-size-08x08.webm" --md5 --out frames.i420
+```
 
-Runs VP9, H.264, HEVC, and AV1 decode and encode on Tenstorrent Tensix cores via TT-Metalium and TT-NN (`ttnn` 0.83.0 on Blackhole p300c / `ttsim` 1.12.1). Bitstream parsing, prediction, transforms, quantization, and loop filters run on device; the host handles container I/O and buffer transfers only.
+All [eight codec implementations](#codec-status) passed bit-exact checks on Blackhole p300c using TT-NN 0.83.0.
+
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb) · [Xylolabs](https://xylolabs.com)
 
 ## Codec status
 

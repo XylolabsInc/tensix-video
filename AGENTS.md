@@ -18,11 +18,12 @@ Guide for automated agents working in `tensix-video`.
 ## Standard commands
 
 ```sh
+uv venv --python 3.12 .venv     # ttnn 0.81.1 has cp310 and cp312 wheels only; install.sh reuses this venv
 ./scripts/install.sh
 source .venv/bin/activate
 python scripts/fetch_streams.py --dir /tmp/tensix-video-streams
-python -m pytest -s --streams-dir /tmp/tensix-video-streams
-make -C libtensixvideo test
+python -m pytest -s --streams-dir /tmp/tensix-video-streams   # the device fixture requires TT_METAL_SIMULATOR (ttsim)
+TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests" make -C libtensixvideo test
 ```
 
 ## Operational rules

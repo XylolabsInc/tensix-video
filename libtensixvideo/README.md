@@ -10,7 +10,9 @@ C11 host bridge (`libtensixvideo.so.0.2.0`) connecting FFmpeg 9.1 `libavcodec` a
 ## Build and Test
 
 ```sh
-make
-make test
-make PREFIX=/usr/local install
+make PREFIX="$HOME/.local" install
+TENSIX_VIDEO_PYTHONPATH="$PWD/tests" make PREFIX="$HOME/.local" test
+# libtensixvideo C11 API v0.2.0 comprehensive test suite PASSED
 ```
+
+`make test` runs the C API against the mock backend in `tests/mock_plugin.py`, which the worker imports through `TENSIX_VIDEO_PYTHONPATH`. The library records `$PREFIX/share/tensixvideo/tensix_video_worker.py` as its worker path when it is compiled, and `make install` does not recompile it, so pass the same `PREFIX` to every `make` call or run `make clean` after changing it.

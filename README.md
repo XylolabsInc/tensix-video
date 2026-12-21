@@ -47,6 +47,7 @@ uname -sm                                # Linux x86_64
 python3.12 --version                     # Python 3.12.x (ttnn 0.81.1 has cp310 and cp312 wheels only)
 uv --version                             # optional; install.sh falls back to python3 -m venv
 cc --version | head -1                   # any C11 compiler, for libtensixvideo
+ffmpeg -version | head -1                # any FFmpeg; fetch_streams.py derives reference frame MD5s with it
 df -Pk . | awk 'NR==2 {print ($4 >= 4194304) ? "disk-ok" : "need 4 GiB"}'
 lspci -d 1e52:b140                       # needs the device: one line per Blackhole chip
 cat /sys/module/tenstorrent/version      # needs the device: tenstorrent driver version (2.12.0 on the test host)
@@ -61,6 +62,8 @@ uv venv --python 3.12 .venv              # install.sh reuses .venv; its own uv v
 source .venv/bin/activate
 export TENSIX_VIDEO_STREAMS="$PWD/streams"
 ```
+
+`install.sh --with-lib` compiles and installs `libtensixvideo` with the same `--prefix`. The library records `$PREFIX/share/tensixvideo/tensix_video_worker.py` when it is compiled and `make install` does not recompile it, so a manual build passes the same `PREFIX` to `make` and `make install`, or runs `make -C libtensixvideo clean` in between.
 
 Smoke test, no device (the C API test talks to `libtensixvideo/tests/mock_plugin.py` through the worker):
 
@@ -95,7 +98,7 @@ Common failures:
 - ``You require CPython 3.14 (`cp314`), but we only found wheels for `ttnn` `` → `rm -rf .venv && uv venv --python 3.12 .venv`, then rerun `install.sh`.
 - `No module named 'mock_plugin'`, then ``Assertion `ret == TENSIX_OK' failed``, in `make test` → set `TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests"`.
 - `TT_METAL_SIMULATOR must select a public ttsim library` → the pytest device fixture requires the ttsim exports above.
-- `ffmpeg is required to derive display-order I420 frame MD5s` → put any `ffmpeg` on `PATH` before `fetch_streams.py`.
+- `can't open file '.../worker/tensix_video_worker.py'`, then `Tensix Neo worker closed connection unexpectedly` → the library was compiled for another `PREFIX`; `make -C libtensixvideo clean`, then reinstall.
 - `libtensixvideo is version3 and --enable-version3 is not specified.` → add `--enable-version3` to the FFmpeg `configure` line.
 - `error while loading shared libraries: libtensixvideo.so.0` → `export LD_LIBRARY_PATH="$HOME/.local/lib"`.
 

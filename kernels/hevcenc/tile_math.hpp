@@ -101,7 +101,7 @@ struct TileMath {
     }
 
     // 32-wide SFPU batch for 4x 8x8 luma blocks using in-DST hardware transpose_dest (2 handshakes, 0 RV32 transposes).
-    __attribute__((noinline))
+    __attribute__((noinline, optimize("O2")))
     void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
                                unsigned nz[4], int qp, bool is_inter = false,
                                unsigned active_mask = 0xfu) const {
@@ -144,7 +144,7 @@ struct TileMath {
             const unsigned qb = gb_out_of(q);
             int16_t *__restrict__ lq = lv[q];
             int32_t *__restrict__ dq = deq[q];
-            unsigned has_cand = 0;
+            unsigned cg_mask = 0;
             for (unsigned r = 0; r < 8; ++r) {
                 const unsigned co_r = coff8_of(r) + qb;
                 int *__restrict__ cr = coeff_q + r * 8;
@@ -154,16 +154,19 @@ struct TileMath {
                 const int c6 = int(o1[co_r + 12]), c7 = int(o1[co_r + 28]);
                 cr[0] = c0; cr[1] = c1; cr[2] = c2; cr[3] = c3;
                 cr[4] = c4; cr[5] = c5; cr[6] = c6; cr[7] = c7;
-                has_cand |= (uint32_t(c0 + ab) > as) | (uint32_t(c1 + ab) > as) |
-                            (uint32_t(c2 + ab) > as) | (uint32_t(c3 + ab) > as) |
-                            (uint32_t(c4 + ab) > as) | (uint32_t(c5 + ab) > as) |
-                            (uint32_t(c6 + ab) > as) | (uint32_t(c7 + ab) > as);
+                const unsigned lo = (uint32_t(c0 + ab) > as) | (uint32_t(c1 + ab) > as) |
+                                    (uint32_t(c2 + ab) > as) | (uint32_t(c3 + ab) > as);
+                const unsigned hi = (uint32_t(c4 + ab) > as) | (uint32_t(c5 + ab) > as) |
+                                    (uint32_t(c6 + ab) > as) | (uint32_t(c7 + ab) > as);
+                const unsigned row_cg = (r >> 1) & 2u;
+                if (lo) cg_mask |= (1u << row_cg);
+                if (hi) cg_mask |= (2u << row_cg);
             }
-            if (!has_cand) {
+            if (!cg_mask) {
                 nz[q] = 0;
                 continue;
             }
-            const unsigned cnz = hevc_rdoq_quant_dequant_fast(coeff_q, lq, dq, 8, rp);
+            const unsigned cnz = hevc_rdoq_quant_dequant_fast(coeff_q, lq, dq, 8, rp, cg_mask);
             nz[q] = cnz;
             any_nz |= cnz;
             if (cnz > 1 || (cnz == 1 && lq[0] == 0))

@@ -992,7 +992,6 @@ static __attribute__((noinline, AV1_LF_OPT)) void av1v3_cdef_filter_8x8(
         {{1, -1}, {2, -2}}, {{1, 0}, {2, -1}}, {{1, 0}, {2, 0}}, {{1, 0}, {2, 1}},
         {{1, 1}, {2, 2}}, {{0, 1}, {1, 2}}, {{0, 1}, {0, 2}}, {{0, 1}, {-1, 2}}
     };
-    static const uint32_t weights[9] = {0, 840, 420, 280, 210, 168, 140, 120, 105};
     int32_t line[8][15];
     memset(line, 0, sizeof(line));
     for (int r = 0; r < 8; ++r) {
@@ -1014,14 +1013,34 @@ static __attribute__((noinline, AV1_LF_OPT)) void av1v3_cdef_filter_8x8(
         line[7][0+r2]+=s0; line[7][1+r2]+=s1; line[7][2+r2]+=s2; line[7][3+r2]+=s3;
         line[7][4+r2]+=s4; line[7][5+r2]+=s5; line[7][6+r2]+=s6; line[7][7+r2]+=s7;
     }
-    uint32_t cost[8] = {0}; unsigned best = 0u;
-    for (unsigned d = 0u; d < 8u; ++d) {
-        unsigned end = (d & 1u) ? 11u : (d & 2u) ? 8u : 15u;
-        for (unsigned i = 0u; i < end; ++i) {
-            unsigned dist = (i + 1u < end - i) ? (i + 1u) : (end - i);
-            unsigned len = (d & 1u) ? (dist * 2u < 8u ? dist * 2u : 8u) : (d & 2u) ? 8u : dist;
-            cost[d] += (uint32_t)(line[d][i] * line[d][i]) * weights[len];
-        }
+    uint32_t cost[8];
+    for (unsigned d = 0u; d < 8u; d += 4u) {
+        const int32_t *l = line[d];
+        cost[d] = (uint32_t)(l[0]*l[0] + l[14]*l[14]) * 840u
+                + (uint32_t)(l[1]*l[1] + l[13]*l[13]) * 420u
+                + (uint32_t)(l[2]*l[2] + l[12]*l[12]) * 280u
+                + (uint32_t)(l[3]*l[3] + l[11]*l[11]) * 210u
+                + (uint32_t)(l[4]*l[4] + l[10]*l[10]) * 168u
+                + (uint32_t)(l[5]*l[5] + l[9]*l[9]) * 140u
+                + (uint32_t)(l[6]*l[6] + l[8]*l[8]) * 120u
+                + (uint32_t)(l[7]*l[7]) * 105u;
+    }
+    for (unsigned d = 2u; d < 8u; d += 4u) {
+        const int32_t *l = line[d];
+        uint32_t sq = (uint32_t)(l[0]*l[0] + l[1]*l[1] + l[2]*l[2] + l[3]*l[3]
+                               + l[4]*l[4] + l[5]*l[5] + l[6]*l[6] + l[7]*l[7]);
+        cost[d] = sq * 105u;
+    }
+    for (unsigned d = 1u; d < 8u; d += 2u) {
+        const int32_t *l = line[d];
+        uint32_t mid = (uint32_t)(l[3]*l[3] + l[4]*l[4] + l[5]*l[5] + l[6]*l[6] + l[7]*l[7]);
+        cost[d] = (uint32_t)(l[0]*l[0] + l[10]*l[10]) * 420u
+                + (uint32_t)(l[1]*l[1] + l[9]*l[9]) * 210u
+                + (uint32_t)(l[2]*l[2] + l[8]*l[8]) * 140u
+                + mid * 105u;
+    }
+    unsigned best = 0u;
+    for (unsigned d = 1u; d < 8u; ++d) {
         if (cost[d] > cost[best]) best = d;
     }
     unsigned var = (cost[best] - cost[best ^ 4u]) >> 10;
@@ -1052,7 +1071,7 @@ static __attribute__((noinline, AV1_LF_OPT)) void av1v3_cdef_filter_8x8(
             const int o_m1 = offsets[dm][1][1] * ss + offsets[dm][1][0];
             const int o_q0 = offsets[dp_d][0][1] * ss + offsets[dp_d][0][0];
             const int o_q1 = offsets[dp_d][1][1] * ss + offsets[dp_d][1][0];
-            const int so[4] = { o_m0, o_q0, o_m1, o_q1 };
+            const int pri_odd = (int)(pri & 1u);
             for (int ly = 0; ly < side; ++ly) {
                 const uint8_t *sr = sp + ly * ss;
                 uint8_t *dr = dp + ly * ds;
@@ -1065,18 +1084,27 @@ static __attribute__((noinline, AV1_LF_OPT)) void av1v3_cdef_filter_8x8(
                         if (a1 < lo) lo = a1; else if (a1 > hi) hi = a1;
                         if (b0 < lo) lo = b0; else if (b0 > hi) hi = b0;
                         if (b1 < lo) lo = b1; else if (b1 > hi) hi = b1;
-                        sum += pw0 * (av1v3_cdef_constrain(a0 - val, pri, psh) + av1v3_cdef_constrain(a1 - val, pri, psh))
-                             + pw1 * (av1v3_cdef_constrain(b0 - val, pri, psh) + av1v3_cdef_constrain(b1 - val, pri, psh));
+                        int pa = av1v3_cdef_constrain(a0 - val, pri, psh) + av1v3_cdef_constrain(a1 - val, pri, psh);
+                        int pb = av1v3_cdef_constrain(b0 - val, pri, psh) + av1v3_cdef_constrain(b1 - val, pri, psh);
+                        if (pri_odd) { int t = pa + pb; sum += (t << 1) + t; }
+                        else         { sum += (pa << 2) + (pb << 1); }
                     }
                     if (sec) {
-                        for (int k = 0; k < 4; ++k) {
-                            int o = so[k];
-                            int c0 = p[-o], c1 = p[o];
-                            if (c0 < lo) lo = c0; else if (c0 > hi) hi = c0;
-                            if (c1 < lo) lo = c1; else if (c1 > hi) hi = c1;
-                            int cs = av1v3_cdef_constrain(c0 - val, sec, ssh) + av1v3_cdef_constrain(c1 - val, sec, ssh);
-                            sum += (k < 2) ? (cs << 1) : cs;
-                        }
+                        int c0 = p[-o_m0], c1 = p[o_m0], c2 = p[-o_q0], c3 = p[o_q0];
+                        if (c0 < lo) lo = c0; else if (c0 > hi) hi = c0;
+                        if (c1 < lo) lo = c1; else if (c1 > hi) hi = c1;
+                        if (c2 < lo) lo = c2; else if (c2 > hi) hi = c2;
+                        if (c3 < lo) lo = c3; else if (c3 > hi) hi = c3;
+                        int s2 = av1v3_cdef_constrain(c0 - val, sec, ssh) + av1v3_cdef_constrain(c1 - val, sec, ssh)
+                               + av1v3_cdef_constrain(c2 - val, sec, ssh) + av1v3_cdef_constrain(c3 - val, sec, ssh);
+                        int d0 = p[-o_m1], d1 = p[o_m1], d2 = p[-o_q1], d3 = p[o_q1];
+                        if (d0 < lo) lo = d0; else if (d0 > hi) hi = d0;
+                        if (d1 < lo) lo = d1; else if (d1 > hi) hi = d1;
+                        if (d2 < lo) lo = d2; else if (d2 > hi) hi = d2;
+                        if (d3 < lo) lo = d3; else if (d3 > hi) hi = d3;
+                        int s1 = av1v3_cdef_constrain(d0 - val, sec, ssh) + av1v3_cdef_constrain(d1 - val, sec, ssh)
+                               + av1v3_cdef_constrain(d2 - val, sec, ssh) + av1v3_cdef_constrain(d3 - val, sec, ssh);
+                        sum += (s2 << 1) + s1;
                     }
                     int out = val + ((8 + sum - (sum < 0)) >> 4);
                     if (out < lo) out = lo; else if (out > hi) out = hi;

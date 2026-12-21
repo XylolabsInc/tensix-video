@@ -191,13 +191,13 @@ inline void filter_mb_v_left(DeblockScratch &ds, unsigned mb_x,
         if (q.l_alpha) {
             uint8_t *q0 = y_cur;
             for (unsigned dy = 0; dy < 16; ++dy, q0 += sy)
-                filter_sample_luma_bs4(q0, 1, q.l_alpha, q.l_beta);
+                filter_sample_luma_bs4_v(q0, q.l_alpha, q.l_beta);
         }
         if (q.c_alpha) {
             uint8_t *qu = u_cur, *qv = v_cur;
             for (unsigned dy = 0; dy < 8; ++dy, qu += su, qv += sv) {
-                filter_sample_chroma_bs4(qu, 1, q.c_alpha, q.c_beta);
-                filter_sample_chroma_bs4(qv, 1, q.c_alpha, q.c_beta);
+                filter_sample_chroma_bs4_v(qu, q.c_alpha, q.c_beta);
+                filter_sample_chroma_bs4_v(qv, q.c_alpha, q.c_beta);
             }
         }
         return;
@@ -208,19 +208,19 @@ inline void filter_mb_v_left(DeblockScratch &ds, unsigned mb_x,
         if (q.l_alpha) {
             const int tc0 = deblock_tc0[bs - 1][q.qp];
             uint8_t *q0 = y_cur + (seg * 4) * sy;
-            filter_sample_luma_bs13(q0, 1, q.l_alpha, q.l_beta, tc0); q0 += sy;
-            filter_sample_luma_bs13(q0, 1, q.l_alpha, q.l_beta, tc0); q0 += sy;
-            filter_sample_luma_bs13(q0, 1, q.l_alpha, q.l_beta, tc0); q0 += sy;
-            filter_sample_luma_bs13(q0, 1, q.l_alpha, q.l_beta, tc0);
+            filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0); q0 += sy;
+            filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0); q0 += sy;
+            filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0); q0 += sy;
+            filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0);
         }
         if (q.c_alpha) {
             const int tc0 = deblock_tc0[bs - 1][q.uv_qp];
             uint8_t *qu = u_cur + (seg * 2) * su;
-            filter_sample_chroma_bs13(qu, 1, q.c_alpha, q.c_beta, tc0);
-            filter_sample_chroma_bs13(qu + su, 1, q.c_alpha, q.c_beta, tc0);
+            filter_sample_chroma_bs13_v(qu, q.c_alpha, q.c_beta, tc0);
+            filter_sample_chroma_bs13_v(qu + su, q.c_alpha, q.c_beta, tc0);
             uint8_t *qv = v_cur + (seg * 2) * sv;
-            filter_sample_chroma_bs13(qv, 1, q.c_alpha, q.c_beta, tc0);
-            filter_sample_chroma_bs13(qv + sv, 1, q.c_alpha, q.c_beta, tc0);
+            filter_sample_chroma_bs13_v(qv, q.c_alpha, q.c_beta, tc0);
+            filter_sample_chroma_bs13_v(qv + sv, q.c_alpha, q.c_beta, tc0);
         }
     }
 }
@@ -241,15 +241,15 @@ inline void filter_mb_v_inner(DeblockScratch &ds, unsigned mb_x,
             for (unsigned e = 1; e < 4; ++e) {
                 uint8_t *q0 = y_cur + e * 4;
                 for (unsigned dy = 0; dy < 16; ++dy, q0 += sy)
-                    filter_sample_luma_bs13(q0, 1, q.l_alpha, q.l_beta, tc0);
+                    filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0);
             }
         }
         if (q.c_alpha) {
             const int tc0 = deblock_tc0[2][q.uv_qp];
             uint8_t *qu = u_cur, *qv = v_cur;
             for (unsigned dy = 0; dy < 8; ++dy, qu += su, qv += sv) {
-                filter_sample_chroma_bs13(qu, 1, q.c_alpha, q.c_beta, tc0);
-                filter_sample_chroma_bs13(qv, 1, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma_bs13_v(qu, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma_bs13_v(qv, q.c_alpha, q.c_beta, tc0);
             }
         }
         return;
@@ -262,19 +262,19 @@ inline void filter_mb_v_inner(DeblockScratch &ds, unsigned mb_x,
             if (q.l_alpha) {
                 const int tc0 = deblock_tc0[bs - 1][q.qp];
                 uint8_t *q0 = y_cur + (seg * 4) * sy + e * 4;
-                filter_sample_luma_bs13(q0, 1, q.l_alpha, q.l_beta, tc0); q0 += sy;
-                filter_sample_luma_bs13(q0, 1, q.l_alpha, q.l_beta, tc0); q0 += sy;
-                filter_sample_luma_bs13(q0, 1, q.l_alpha, q.l_beta, tc0); q0 += sy;
-                filter_sample_luma_bs13(q0, 1, q.l_alpha, q.l_beta, tc0);
+                filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0); q0 += sy;
+                filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0); q0 += sy;
+                filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0); q0 += sy;
+                filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0);
             }
             if (e == 2 && q.c_alpha) {
                 const int tc0 = deblock_tc0[bs - 1][q.uv_qp];
                 uint8_t *qu = u_cur + (seg * 2) * su;
-                filter_sample_chroma_bs13(qu, 1, q.c_alpha, q.c_beta, tc0);
-                filter_sample_chroma_bs13(qu + su, 1, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma_bs13_v(qu, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma_bs13_v(qu + su, q.c_alpha, q.c_beta, tc0);
                 uint8_t *qv = v_cur + (seg * 2) * sv;
-                filter_sample_chroma_bs13(qv, 1, q.c_alpha, q.c_beta, tc0);
-                filter_sample_chroma_bs13(qv + sv, 1, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma_bs13_v(qv, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma_bs13_v(qv + sv, q.c_alpha, q.c_beta, tc0);
             }
         }
     }
@@ -298,15 +298,11 @@ inline void filter_mb_h(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,
             if (mb_y == 0) continue;
             const DeblockMeta &mp = prev_meta[mb_x];
             if (mp.is_intra || mq.is_intra) {
-                if (q.l_alpha) {
-                    for (unsigned dx = 0; dx < 16; ++dx)
-                        filter_sample_luma_bs4(y_cur + dx, int(sy), q.l_alpha, q.l_beta);
-                }
+                if (q.l_alpha)
+                    filter_span_luma_bs4_h(y_cur, int(sy), 16, q.l_alpha, q.l_beta);
                 if (q.c_alpha) {
-                    for (unsigned dx = 0; dx < 8; ++dx) {
-                        filter_sample_chroma_bs4(u_cur + dx, int(su), q.c_alpha, q.c_beta);
-                        filter_sample_chroma_bs4(v_cur + dx, int(sv), q.c_alpha, q.c_beta);
-                    }
+                    filter_span_chroma_bs4_h(u_cur, int(su), 8, q.c_alpha, q.c_beta);
+                    filter_span_chroma_bs4_h(v_cur, int(sv), 8, q.c_alpha, q.c_beta);
                 }
                 continue;
             }
@@ -319,17 +315,12 @@ inline void filter_mb_h(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,
         } else if (mq.is_intra) {
             if (q.l_alpha) {
                 const int tc0 = deblock_tc0[2][q.qp];
-                uint8_t *q0 = y_cur + (e * 4) * sy;
-                for (unsigned dx = 0; dx < 16; ++dx)
-                    filter_sample_luma_bs13(q0 + dx, int(sy), q.l_alpha, q.l_beta, tc0);
+                filter_span_luma_bs13_h(y_cur + (e * 4) * sy, int(sy), 16, q.l_alpha, q.l_beta, tc0);
             }
             if (e == 2 && q.c_alpha) {
                 const int tc0 = deblock_tc0[2][q.uv_qp];
-                uint8_t *qu = u_cur + 4 * su, *qv = v_cur + 4 * sv;
-                for (unsigned dx = 0; dx < 8; ++dx) {
-                    filter_sample_chroma_bs13(qu + dx, int(su), q.c_alpha, q.c_beta, tc0);
-                    filter_sample_chroma_bs13(qv + dx, int(sv), q.c_alpha, q.c_beta, tc0);
-                }
+                filter_span_chroma_bs13_h(u_cur + 4 * su, int(su), 8, q.c_alpha, q.c_beta, tc0);
+                filter_span_chroma_bs13_h(v_cur + 4 * sv, int(sv), 8, q.c_alpha, q.c_beta, tc0);
             }
             continue;
         } else if ((e & 1u) && !has_nz) {
@@ -344,20 +335,12 @@ inline void filter_mb_h(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,
             if (!bs) continue;
             if (q.l_alpha) {
                 const int tc0 = deblock_tc0[bs - 1][q.qp];
-                uint8_t *q0 = y_cur + (e * 4) * sy + seg * 4;
-                filter_sample_luma_bs13(q0 + 0, int(sy), q.l_alpha, q.l_beta, tc0);
-                filter_sample_luma_bs13(q0 + 1, int(sy), q.l_alpha, q.l_beta, tc0);
-                filter_sample_luma_bs13(q0 + 2, int(sy), q.l_alpha, q.l_beta, tc0);
-                filter_sample_luma_bs13(q0 + 3, int(sy), q.l_alpha, q.l_beta, tc0);
+                filter_span_luma_bs13_h(y_cur + (e * 4) * sy + seg * 4, int(sy), 4, q.l_alpha, q.l_beta, tc0);
             }
             if (do_c) {
                 const int tc0 = deblock_tc0[bs - 1][q.uv_qp];
-                uint8_t *qu = u_cur + (ce * 4) * su + seg * 2;
-                filter_sample_chroma_bs13(qu, int(su), q.c_alpha, q.c_beta, tc0);
-                filter_sample_chroma_bs13(qu + 1, int(su), q.c_alpha, q.c_beta, tc0);
-                uint8_t *qv = v_cur + (ce * 4) * sv + seg * 2;
-                filter_sample_chroma_bs13(qv, int(sv), q.c_alpha, q.c_beta, tc0);
-                filter_sample_chroma_bs13(qv + 1, int(sv), q.c_alpha, q.c_beta, tc0);
+                filter_span_chroma_bs13_h(u_cur + (ce * 4) * su + seg * 2, int(su), 2, q.c_alpha, q.c_beta, tc0);
+                filter_span_chroma_bs13_h(v_cur + (ce * 4) * sv + seg * 2, int(sv), 2, q.c_alpha, q.c_beta, tc0);
             }
         }
     }

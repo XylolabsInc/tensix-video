@@ -132,9 +132,10 @@ inline HevcRdoqParams make_hevc_rdoq_params(unsigned side, int qp, bool is_inter
 }
 
 // Pure 32-bit Parseval trellis RDOQ for HEVC 4x4 and 8x8 luma transform blocks.
-__attribute__((noinline))
+__attribute__((noinline, optimize("O2")))
 inline unsigned hevc_rdoq_quant_dequant_fast(const int *coeff, int16_t *level, int32_t *deq,
-                                             unsigned side, const HevcRdoqParams &p) {
+                                             unsigned side, const HevcRdoqParams &p,
+                                             unsigned cg_mask = 0xfu) {
     static constexpr uint8_t diag4[16] = {
         0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15
     };
@@ -146,6 +147,14 @@ inline unsigned hevc_rdoq_quant_dequant_fast(const int *coeff, int16_t *level, i
     for (int cg_i = int(n_cg) - 1; cg_i >= 0; --cg_i) {
         const unsigned grp = (side == 8) ? cg_order[cg_i] : 0u;
         const unsigned gx = (grp & 1u) * 4u, gy = (grp >> 1u) * 4u;
+        if (!(cg_mask & (1u << grp))) {
+            for (unsigned y = 0; y < 4u; ++y) {
+                const unsigned base = (gy + y) * side + gx;
+                level[base + 0] = 0; level[base + 1] = 0; level[base + 2] = 0; level[base + 3] = 0;
+                deq[base + 0] = 0; deq[base + 1] = 0; deq[base + 2] = 0; deq[base + 3] = 0;
+            }
+            continue;
+        }
         for (int k = 15; k >= 0; --k) {
             const unsigned d = diag4[k];
             const unsigned sx = gx + (d & 3u), sy = gy + (d >> 2u);
@@ -258,7 +267,7 @@ struct ScalarMath {
     uint32_t chroma_inter_ac_min(int qpc) const {
         return rdoq_cache.get_chroma_inter_ac_min(qpc);
     }
-    __attribute__((noinline, HEVC_SLICE_OPT))
+    __attribute__((noinline, HEVC_I_OPT))
     static void dct4_1d(int x0, int x1, int x2, int x3, int add, int sh,
                         int *o, int stride, bool dst) {
         if (!dst) {
@@ -276,7 +285,7 @@ struct ScalarMath {
         }
     }
 
-    __attribute__((noinline, HEVC_SLICE_OPT))
+    __attribute__((noinline, HEVC_I_OPT))
     static void idct4_1d(int d0, int d1, int d2, int d3, int add, int sh,
                          int y[4], bool dst) {
         if (!dst) {
@@ -294,7 +303,7 @@ struct ScalarMath {
         }
     }
 
-    __attribute__((noinline, HEVC_SLICE_OPT))
+    __attribute__((noinline, HEVC_I_OPT))
     static void dct8_1d(const int x[8], int add, int sh, int *o, int stride) {
         const int e0 = x[0] + x[7], e1 = x[1] + x[6], e2 = x[2] + x[5], e3 = x[3] + x[4];
         const int o0 = x[0] - x[7], o1 = x[1] - x[6], o2 = x[2] - x[5], o3 = x[3] - x[4];
@@ -310,7 +319,7 @@ struct ScalarMath {
         o[7 * stride] = (o0 * 18 - o1 * 50 + o2 * 75 - o3 * 89 + add) >> sh;
     }
 
-    __attribute__((noinline, HEVC_SLICE_OPT))
+    __attribute__((noinline, HEVC_I_OPT))
     static void idct8_1d(const int d[8], int add, int sh, int y[8]) {
         const int ee0 = (d[0] + d[4]) << 6, ee1 = (d[0] - d[4]) << 6;
         const int eo0 = d[2] * 83 + d[6] * 36, eo1 = d[2] * 36 - d[6] * 83;
@@ -329,7 +338,7 @@ struct ScalarMath {
         y[7] = clip_s16((e0 - o0 + add) >> sh);
     }
 
-    __attribute__((noinline, HEVC_SLICE_OPT))
+    __attribute__((noinline, HEVC_I_OPT))
     unsigned tx_quant_inv_4x4(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_dst, bool is_inter = false) const {
         int tmp[16], coeff[16];
@@ -407,7 +416,7 @@ struct ScalarMath {
             nz[q] = (active_mask & (1u << q)) ? tx_quant_inv_8x8(res[q], lv[q], rec[q], qp, is_inter) : 0u;
     }
 
-    __attribute__((noinline, HEVC_SLICE_OPT))
+    __attribute__((noinline, HEVC_I_OPT))
     unsigned tx_quant_inv_8x8(const int16_t *res, int16_t *level, int16_t *rec_res,
                               int qp, bool is_inter = false) const {
         int tmp[64], coeff[64], line[8];

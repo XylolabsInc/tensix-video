@@ -277,9 +277,9 @@ __attribute__((noinline, optimize("O2")))
 inline unsigned satd_rect(const uint8_t *a, int sa, const uint8_t *b, int sb,
                           unsigned w, unsigned h) {
     unsigned total = 0;
-    for (unsigned y = 0; y < h; y += 4) {
-        const uint8_t *ay = a + int(y) * sa;
-        const uint8_t *by = b + int(y) * sb;
+    const uint8_t *ay = a, *by = b;
+    const int sa4 = sa << 2, sb4 = sb << 2;
+    for (unsigned y = 0; y < h; y += 4, ay += sa4, by += sb4) {
         for (unsigned x = 0; x < w; x += 4) {
             const uint8_t *a0 = ay + x, *b0 = by + x;
             const uint8_t *a1 = a0 + sa, *b1 = b0 + sb;
@@ -299,10 +299,9 @@ __attribute__((noinline, optimize("O2")))
 inline unsigned satd_16x16_avg(const uint8_t *src, const uint8_t *pa, int sa,
                                const uint8_t *pb, int sb) {
     unsigned total = 0;
-    for (int y = 0; y < 16; y += 4) {
-        const uint8_t *sy = src + y * 16;
-        const uint8_t *ay = pa + y * sa;
-        const uint8_t *by = pb + y * sb;
+    const uint8_t *sy = src, *ay = pa, *by = pb;
+    const int sa4 = sa << 2, sb4 = sb << 2;
+    for (int y = 0; y < 16; y += 4, sy += 64, ay += sa4, by += sb4) {
         for (int x = 0; x < 16; x += 4) {
             const uint8_t *s0 = sy + x, *a0 = ay + x, *b0 = by + x;
             const uint8_t *s1 = s0 + 16, *a1 = a0 + sa, *b1 = b0 + sb;
@@ -466,11 +465,16 @@ inline RefView make_ref_view(const RefWindow &r) {
     };
 }
 
+inline int six_tap_comb(int s05, int s14, int s23) {
+    const int t = (s23 << 2) - s14;
+    return (t << 2) + t + s05;
+}
+
 template<typename T>
 inline int six_tap_s(const T *p, int s) {
-    return (int(p[0]) + int(p[s])) * 20
-         - (int(p[-s]) + int(p[2 * s])) * 5
-         + (int(p[-2 * s]) + int(p[3 * s]));
+    return six_tap_comb(int(p[-2 * s]) + int(p[3 * s]),
+                        int(p[-s]) + int(p[2 * s]),
+                        int(p[0]) + int(p[s]));
 }
 
 inline unsigned abs_diff_u8(int a, int b) {
@@ -1837,7 +1841,7 @@ inline void build_halfpel_cache(HalfPelCache &hc, const RefView &ref, int ix0, i
     const int h_r_hi = hy_hi + 1;
     const int vx_hi = hx_hi + 1;
 
-    // 1+2. Horizontal unrounded 6-tap hraw fused with clipped H (sliding 6-reg window).
+    // 1+2. Horizontal unrounded 6-tap hraw fused with clipped H (sliding 6-reg window, zero multiplies).
     for (int ry = hy_lo - 2; ry <= hy_hi + 3; ++ry) {
         const uint8_t *p = base + ry * S + hx_lo - 2;
         int16_t *hdst = hc.hraw[ry + 3];
@@ -1847,7 +1851,7 @@ inline void build_halfpel_cache(HalfPelCache &hc, const RefView &ref, int ix0, i
             uint8_t *Hdst = hc.H[ry + 1];
             for (int c = hx_lo; c <= hx_hi; ++c) {
                 const int a5 = *np++;
-                const int s = (a2 + a3) * 20 - (a1 + a4) * 5 + (a0 + a5);
+                const int s = six_tap_comb(a0 + a5, a1 + a4, a2 + a3);
                 hdst[c + 1] = int16_t(s);
                 Hdst[c + 1] = clip_u8((s + 16) >> 5);
                 a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
@@ -1855,25 +1859,25 @@ inline void build_halfpel_cache(HalfPelCache &hc, const RefView &ref, int ix0, i
         } else {
             for (int c = hx_lo; c <= hx_hi; ++c) {
                 const int a5 = *np++;
-                hdst[c + 1] = int16_t((a2 + a3) * 20 - (a1 + a4) * 5 + (a0 + a5));
+                hdst[c + 1] = int16_t(six_tap_comb(a0 + a5, a1 + a4, a2 + a3));
                 a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
     }
-    // 3. Clipped vertical half-pel V (row-outer hoisted 6 row pointers).
+    // 3. Clipped vertical half-pel V (row-outer hoisted 6 row pointers, zero multiplies).
     for (int r = hy_lo; r <= hy_hi; ++r) {
         const uint8_t *r2 = base + r * S;
         const uint8_t *r0 = r2 - 2 * S, *r1 = r2 - S;
         const uint8_t *r3 = r2 + S, *r4 = r3 + S, *r5 = r4 + S;
         uint8_t *Vdst = hc.V[r + 1];
         for (int c = hx_lo; c <= vx_hi; ++c) {
-            const int s = (int(r2[c]) + int(r3[c])) * 20
-                        - (int(r1[c]) + int(r4[c])) * 5
-                        + (int(r0[c]) + int(r5[c]));
+            const int s = six_tap_comb(int(r0[c]) + int(r5[c]),
+                                       int(r1[c]) + int(r4[c]),
+                                       int(r2[c]) + int(r3[c]));
             Vdst[c + 1] = clip_u8((s + 16) >> 5);
         }
     }
-    // 4. Clipped diagonal half-pel J (row-outer hoisted 6 hraw row pointers).
+    // 4. Clipped diagonal half-pel J (row-outer hoisted 6 hraw row pointers, zero multiplies).
     for (int r = hy_lo; r <= hy_hi; ++r) {
         const int16_t *r0 = hc.hraw[r + 1];
         const int16_t *r1 = hc.hraw[r + 2];
@@ -1884,9 +1888,9 @@ inline void build_halfpel_cache(HalfPelCache &hc, const RefView &ref, int ix0, i
         uint8_t *Jdst = hc.J[r + 1];
         for (int c = hx_lo; c <= hx_hi; ++c) {
             const int ci = c + 1;
-            const int jsum = (int(r2[ci]) + int(r3[ci])) * 20
-                           - (int(r1[ci]) + int(r4[ci])) * 5
-                           + (int(r0[ci]) + int(r5[ci]));
+            const int jsum = six_tap_comb(int(r0[ci]) + int(r5[ci]),
+                                          int(r1[ci]) + int(r4[ci]),
+                                          int(r2[ci]) + int(r3[ci]));
             Jdst[ci] = clip_u8((jsum + 512) >> 10);
         }
     }
@@ -1936,10 +1940,9 @@ inline unsigned sad_16x16_cached_bounded(const uint8_t *src, const HalfPelCache 
                                          int qx, int qy, unsigned limit) {
     const QpelPlanes qp = resolve_qpel_planes(hc, ref, ix0, iy0, qx, qy);
     unsigned s = 0;
+    const uint8_t *sr = src, *pa = qp.a;
     if (!qp.b) {
-        for (int y = 0; y < 16; ++y) {
-            const uint8_t *sr = src + y * 16;
-            const uint8_t *pa = qp.a + y * qp.sa;
+        for (int y = 0; y < 16; ++y, sr += 16, pa += qp.sa) {
             for (int x = 0; x < 16; x += 4) {
                 s += abs_diff_u8(sr[x + 0], pa[x + 0]) + abs_diff_u8(sr[x + 1], pa[x + 1]) +
                      abs_diff_u8(sr[x + 2], pa[x + 2]) + abs_diff_u8(sr[x + 3], pa[x + 3]);
@@ -1947,10 +1950,8 @@ inline unsigned sad_16x16_cached_bounded(const uint8_t *src, const HalfPelCache 
             if (s >= limit) return s;
         }
     } else {
-        for (int y = 0; y < 16; ++y) {
-            const uint8_t *sr = src + y * 16;
-            const uint8_t *pa = qp.a + y * qp.sa;
-            const uint8_t *pb = qp.b + y * qp.sb;
+        const uint8_t *pb = qp.b;
+        for (int y = 0; y < 16; ++y, sr += 16, pa += qp.sa, pb += qp.sb) {
             for (int x = 0; x < 16; x += 4) {
                 s += abs_diff_u8(sr[x + 0], (int(pa[x + 0]) + int(pb[x + 0]) + 1) >> 1) +
                      abs_diff_u8(sr[x + 1], (int(pa[x + 1]) + int(pb[x + 1]) + 1) >> 1) +

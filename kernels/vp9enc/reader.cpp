@@ -345,18 +345,24 @@ static __attribute__((noinline)) void vp9v3_sfpu_tx8_batch(
         int16_t * __restrict lb = lvl_b[b];
         const unsigned bo = ((slot & 4u) ? 512u : 0u) + gb_out[slot & 3u];
         uint32_t nz = 0u, nb = 0u;
+        auto acc_lv = [&](int32_t lv) {
+            if (lv != 0) {
+                ++nz;
+                uint32_t mag = static_cast<uint32_t>(lv < 0 ? -lv : lv);
+                nb += 3u + (mag <= 3u ? mag : (4u + (31u - static_cast<uint32_t>(__builtin_clz(mag)))));
+            }
+        };
         for (unsigned r = 0u; r < 8u; ++r) {
             const int32_t * __restrict sr = out + kOff[r] + bo;
             int16_t * __restrict lr = lb + r * 8u;
-            for (unsigned c = 0u; c < 8u; ++c) {
-                int32_t lv = sr[g0_lb[c]];
-                lr[c] = static_cast<int16_t>(lv);
-                if (lv != 0) {
-                    ++nz;
-                    uint32_t mag = static_cast<uint32_t>(lv < 0 ? -lv : lv);
-                    nb += 3u + (mag <= 3u ? mag : (4u + (31u - static_cast<uint32_t>(__builtin_clz(mag)))));
-                }
-            }
+            const int32_t v0 = sr[0], v1 = sr[16], v2 = sr[4],  v3 = sr[20];
+            const int32_t v4 = sr[8], v5 = sr[24], v6 = sr[12], v7 = sr[28];
+            lr[0] = static_cast<int16_t>(v0); lr[1] = static_cast<int16_t>(v1);
+            lr[2] = static_cast<int16_t>(v2); lr[3] = static_cast<int16_t>(v3);
+            lr[4] = static_cast<int16_t>(v4); lr[5] = static_cast<int16_t>(v5);
+            lr[6] = static_cast<int16_t>(v6); lr[7] = static_cast<int16_t>(v7);
+            if (v0 | v1 | v2 | v3) { acc_lv(v0); acc_lv(v1); acc_lv(v2); acc_lv(v3); }
+            if (v4 | v5 | v6 | v7) { acc_lv(v4); acc_lv(v5); acc_lv(v6); acc_lv(v7); }
         }
         if (nz == 0u) {
             vp9v3_copy_8x8_strided(rec_b[b], r_str, pred_b[b], p_str);
@@ -381,12 +387,22 @@ static __attribute__((noinline)) void vp9v3_sfpu_tx8_batch(
             const int32_t * __restrict rr_in = out + 256u + kOff[r] + bo;
             uint8_t * __restrict rr = rb + r * r_str;
             const uint8_t * __restrict ss = sb + r * s_str;
-            for (unsigned c = 0u; c < 8u; ++c) {
-                uint8_t rv = static_cast<uint8_t>(rr_in[g0_lb[c]]);
-                rr[c] = rv;
-                int32_t d = static_cast<int32_t>(ss[c]) - static_cast<int32_t>(rv);
-                sse_coded += static_cast<uint32_t>(d * d);
-            }
+            const uint8_t r0 = static_cast<uint8_t>(rr_in[0]),  r1 = static_cast<uint8_t>(rr_in[16]);
+            const uint8_t r2 = static_cast<uint8_t>(rr_in[4]),  r3 = static_cast<uint8_t>(rr_in[20]);
+            const uint8_t r4 = static_cast<uint8_t>(rr_in[8]),  r5 = static_cast<uint8_t>(rr_in[24]);
+            const uint8_t r6 = static_cast<uint8_t>(rr_in[12]), r7 = static_cast<uint8_t>(rr_in[28]);
+            rr[0] = r0; rr[1] = r1; rr[2] = r2; rr[3] = r3;
+            rr[4] = r4; rr[5] = r5; rr[6] = r6; rr[7] = r7;
+            const int32_t d0 = static_cast<int32_t>(ss[0]) - static_cast<int32_t>(r0);
+            const int32_t d1 = static_cast<int32_t>(ss[1]) - static_cast<int32_t>(r1);
+            const int32_t d2 = static_cast<int32_t>(ss[2]) - static_cast<int32_t>(r2);
+            const int32_t d3 = static_cast<int32_t>(ss[3]) - static_cast<int32_t>(r3);
+            const int32_t d4 = static_cast<int32_t>(ss[4]) - static_cast<int32_t>(r4);
+            const int32_t d5 = static_cast<int32_t>(ss[5]) - static_cast<int32_t>(r5);
+            const int32_t d6 = static_cast<int32_t>(ss[6]) - static_cast<int32_t>(r6);
+            const int32_t d7 = static_cast<int32_t>(ss[7]) - static_cast<int32_t>(r7);
+            sse_coded += static_cast<uint32_t>(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 +
+                                               d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7);
         }
         if (static_cast<uint64_t>(sse_skip[b]) <=
             static_cast<uint64_t>(sse_coded) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nb + 2u)) {
@@ -903,7 +919,6 @@ static __attribute__((noinline, VP9_HOT_OPT)) void eval_b16_v3(
                     } else {
                         memcpy(best->ru, ws->u.enc.pu, 64u); memcpy(best->rv, ws->u.enc.pv, 64u);
                     }
-                    memset(best->ly, 0, sizeof(best->ly)); memset(best->lu, 0, sizeof(best->lu)); memset(best->lv, 0, sizeof(best->lv));
                 }
             }
         }
@@ -1040,9 +1055,11 @@ static __attribute__((noinline, VP9_HOT_OPT)) void eval_b16_v3(
         memcpy(best->ry, ws->u.enc.cry, 256u);
         memcpy(best->ru, is_skip ? ws->u.enc.pu : ws->u.enc.cru, 64u);
         memcpy(best->rv, is_skip ? ws->u.enc.pv : ws->u.enc.crv, 64u);
-        memcpy(best->ly, ws->u.enc.cly, sizeof(best->ly));
-        if (is_skip) { memset(best->lu, 0, sizeof(best->lu)); memset(best->lv, 0, sizeof(best->lv)); }
-        else { memcpy(best->lu, ws->u.enc.clu, 128u); memcpy(best->lv, ws->u.enc.clv, 128u); }
+        if (!is_skip) {
+            memcpy(best->ly, ws->u.enc.cly, sizeof(best->ly));
+            memcpy(best->lu, ws->u.enc.clu, 128u);
+            memcpy(best->lv, ws->u.enc.clv, 128u);
+        }
     }
 }
 
@@ -1125,7 +1142,6 @@ static __attribute__((noinline, VP9_HOT_OPT)) void eval_b8_v3(
                 } else {
                     memcpy(best->ru, pu, 16u); memcpy(best->rv, pv, 16u);
                 }
-                memset(best->ly, 0, sizeof(best->ly)); memset(best->lu, 0, sizeof(best->lu)); memset(best->lv, 0, sizeof(best->lv));
             }
         }
         if (static_cast<uint64_t>(win_skip_y_sse + win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 11ULL) {
@@ -1230,9 +1246,11 @@ static __attribute__((noinline, VP9_HOT_OPT)) void eval_b8_v3(
         memcpy(best->ry, cry, 64u);
         memcpy(best->ru, is_skip ? pu : cru, 16u);
         memcpy(best->rv, is_skip ? pv : crv, 16u);
-        memcpy(best->ly, cly, 128u);
-        if (is_skip) { memset(best->lu, 0, 32u); memset(best->lv, 0, 32u); }
-        else { memcpy(best->lu, clu, 32u); memcpy(best->lv, clv, 32u); }
+        if (!is_skip) {
+            memcpy(best->ly, cly, 128u);
+            memcpy(best->lu, clu, 32u);
+            memcpy(best->lv, clv, 32u);
+        }
     }
 }
 
@@ -1250,14 +1268,8 @@ static __attribute__((noinline, VP9_HOT_OPT)) void commit_skip_large_v3(
             rec->mi.mv_row[idx] = mv.row; rec->mi.mv_col[idx] = mv.col;
             rec->bsize[idx] = static_cast<uint8_t>(bsize);
             rec->skip[idx] = 1u; rec->tx_size[idx] = VP9V3_TX8; rec->uv_mode[idx] = 0u;
-            memset(rec->levels_y[by_mi + dy][bx_mi + dx], 0, 128u);
         }
     }
-    for (unsigned dy = 0u; dy < (dim_mi >> 1); ++dy)
-        for (unsigned dx = 0u; dx < (dim_mi >> 1); ++dx) {
-            memset(rec->levels_u[(by_mi >> 1) + dy][(bx_mi >> 1) + dx], 0, 128u);
-            memset(rec->levels_v[(by_mi >> 1) + dy][(bx_mi >> 1) + dx], 0, 128u);
-        }
     int mdy = mv.row >> 3, mdx = mv.col >> 3;
     for (unsigned r = 0u; r < N; ++r)
         memcpy(rec->recon_y + (ly0 + r) * 64u + lx0, ws->rw.y + (static_cast<int>(ly0 + r) + 19 + mdy) * 104 + (static_cast<int>(lx0) + 19 + mdx), N);
@@ -1288,11 +1300,15 @@ static __attribute__((noinline, VP9_HOT_OPT)) void commit_b16_v3(
             rec->mi.mv_row[idx] = c->mv.row; rec->mi.mv_col[idx] = c->mv.col;
             rec->bsize[idx] = VP9V3_B16; rec->skip[idx] = c->skip;
             rec->tx_size[idx] = c->tx_size; rec->uv_mode[idx] = 0u;
-            memcpy(rec->levels_y[by_mi + dy][bx_mi + dx], c->ly[dy][dx], 128u);
         }
     }
-    memcpy(rec->levels_u[by_mi >> 1][bx_mi >> 1], c->lu, 128u);
-    memcpy(rec->levels_v[by_mi >> 1][bx_mi >> 1], c->lv, 128u);
+    if (!c->skip) {
+        for (unsigned dy = 0u; dy < 2u; ++dy)
+            for (unsigned dx = 0u; dx < 2u; ++dx)
+                memcpy(rec->levels_y[by_mi + dy][bx_mi + dx], c->ly[dy][dx], 128u);
+        memcpy(rec->levels_u[by_mi >> 1][bx_mi >> 1], c->lu, 128u);
+        memcpy(rec->levels_v[by_mi >> 1][bx_mi >> 1], c->lv, 128u);
+    }
     for (unsigned r = 0u; r < 16u; ++r) memcpy(rec->recon_y + (ly0 + r) * 64u + lx0, c->ry + r * 16u, 16u);
     for (unsigned r = 0u; r < 8u; ++r) {
         memcpy(rec->recon_u + (cly0 + r) * 32u + clx0, c->ru + r * 8u, 8u);
@@ -1308,10 +1324,12 @@ static __attribute__((noinline, VP9_HOT_OPT)) void commit_b8_v3(
     rec->mi.mv_row[idx] = c->mv.row; rec->mi.mv_col[idx] = c->mv.col;
     rec->bsize[idx] = VP9V3_B8; rec->skip[idx] = c->skip;
     rec->tx_size[idx] = c->tx_size; rec->uv_mode[idx] = 0u;
-    memcpy(rec->levels_y[by_mi][bx_mi], c->ly, 128u);
-    unsigned sub = ((by_mi & 1u) * 2u) + (bx_mi & 1u);
-    memcpy(rec->levels_u[by_mi >> 1][bx_mi >> 1] + sub * 16u, c->lu, 32u);
-    memcpy(rec->levels_v[by_mi >> 1][bx_mi >> 1] + sub * 16u, c->lv, 32u);
+    if (!c->skip) {
+        memcpy(rec->levels_y[by_mi][bx_mi], c->ly, 128u);
+        unsigned sub = ((by_mi & 1u) * 2u) + (bx_mi & 1u);
+        memcpy(rec->levels_u[by_mi >> 1][bx_mi >> 1] + sub * 16u, c->lu, 32u);
+        memcpy(rec->levels_v[by_mi >> 1][bx_mi >> 1] + sub * 16u, c->lv, 32u);
+    }
     unsigned lx0 = bx_mi * 8u, ly0 = by_mi * 8u, clx0 = lx0 >> 1, cly0 = ly0 >> 1;
     for (unsigned r = 0u; r < 8u; ++r) memcpy(rec->recon_y + (ly0 + r) * 64u + lx0, c->ry + r * 8u, 8u);
     for (unsigned r = 0u; r < 4u; ++r) {
@@ -1328,7 +1346,12 @@ static __attribute__((noinline, VP9_HOT_OPT)) void encode_sb_v3(
     unsigned sbx, unsigned sby, uint32_t dc_q, uint32_t ac_q, uint32_t dc_rec, uint32_t ac_rec,
     uint32_t lambda, Vp9V3SbRecord *rec)
 {
-    memset(rec, 0, sizeof(*rec));
+    memset(rec, 0, offsetof(Vp9V3SbRecord, levels_y));
+    if (sby * 8u + 8u > mi_rows || sbx * 8u + 8u > mi_cols) {
+        memset(rec->recon_y, 0, sizeof(rec->recon_y));
+        memset(rec->recon_u, 0, sizeof(rec->recon_u));
+        memset(rec->recon_v, 0, sizeof(rec->recon_v));
+    }
     rec->sby = sby; rec->sbx = sbx;
     int fit64 = (!is_key) && (sby * 8u + 8u <= mi_rows) && (sbx * 8u + 8u <= mi_cols);
     ws->u.enc.c64.cost = ~0ULL;

@@ -475,7 +475,7 @@ static __attribute__((noinline, AV1_MC_OPT)) void av1v3_mc_win(
     const int16_t *ty = (H <= 4) ? subpel_4tap[fy] : av1enc_subpel_taps[fy];
     int fast_x = (bx >= 3 && bx + W + 4 <= win_stride);
     int fast_y = (by >= 3 && by + H + 4 <= win_h);
-    /* Direct 1D fast paths (all AV1 regular/4-tap filters have t0 == 0 and t7 == 0). */
+    /* Direct 1D fast paths (all AV1 regular/4-tap filters have t0 == 0 and t7 == 0; direct indexed / row-outer). */
     if (fy == 0 && fast_x) {
         if (fx == 8 && W > 4) {
             for (int r = 0; r < H; ++r) {
@@ -483,11 +483,21 @@ static __attribute__((noinline, AV1_MC_OPT)) void av1v3_mc_win(
                 const uint8_t *p = win + sy * win_stride + bx - 2;
                 uint8_t *dr = dst + r * W;
                 int32_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4];
-                for (int c = 0; c < W; ++c) {
+                for (int c = 0; c < W; c += 4) {
                     int32_t a5 = p[c + 5];
-                    int32_t s = ((a0 + a5) << 1) - 14 * (a1 + a4) + 76 * (a2 + a3);
-                    dr[c] = av1enc_clip8((((s + 4) >> 3) + 8) >> 4);
-                    a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                    int32_t s0 = ((a0 + a5) << 1) - 14 * (a1 + a4) + 76 * (a2 + a3);
+                    dr[c + 0] = av1enc_clip8((((s0 + 4) >> 3) + 8) >> 4);
+                    a0 = p[c + 6];
+                    int32_t s1 = ((a1 + a0) << 1) - 14 * (a2 + a5) + 76 * (a3 + a4);
+                    dr[c + 1] = av1enc_clip8((((s1 + 4) >> 3) + 8) >> 4);
+                    a1 = p[c + 7];
+                    int32_t s2 = ((a2 + a1) << 1) - 14 * (a3 + a0) + 76 * (a4 + a5);
+                    dr[c + 2] = av1enc_clip8((((s2 + 4) >> 3) + 8) >> 4);
+                    a2 = p[c + 8];
+                    int32_t s3 = ((a3 + a2) << 1) - 14 * (a4 + a1) + 76 * (a5 + a0);
+                    dr[c + 3] = av1enc_clip8((((s3 + 4) >> 3) + 8) >> 4);
+                    int32_t n0 = a4, n1 = a5, n2 = a0, n3 = a1, n4 = a2;
+                    a0 = n0; a1 = n1; a2 = n2; a3 = n3; a4 = n4;
                 }
             }
             return;
@@ -498,11 +508,15 @@ static __attribute__((noinline, AV1_MC_OPT)) void av1v3_mc_win(
             const uint8_t *p = win + sy * win_stride + bx - 2;
             uint8_t *dr = dst + r * W;
             int32_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4];
-            for (int c = 0; c < W; ++c) {
+            for (int c = 0; c < W; c += 2) {
                 int32_t a5 = p[c + 5];
-                int32_t s = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
-                dr[c] = av1enc_clip8((((s + 4) >> 3) + 8) >> 4);
-                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                int32_t s0 = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
+                dr[c + 0] = av1enc_clip8((((s0 + 4) >> 3) + 8) >> 4);
+                a0 = p[c + 6];
+                int32_t s1 = a1 * t1 + a2 * t2 + a3 * t3 + a4 * t4 + a5 * t5 + a0 * t6;
+                dr[c + 1] = av1enc_clip8((((s1 + 4) >> 3) + 8) >> 4);
+                int32_t n4 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = n4;
             }
         }
         return;
@@ -514,12 +528,21 @@ static __attribute__((noinline, AV1_MC_OPT)) void av1v3_mc_win(
                 int32_t a0 = p[0], a1 = p[win_stride], a2 = p[2 * win_stride], a3 = p[3 * win_stride], a4 = p[4 * win_stride];
                 const uint8_t *np = p + 5 * win_stride;
                 uint8_t *dp = dst + c;
-                for (int r = 0; r < H; ++r) {
+                for (int r = 0; r < H; r += 4) {
                     int32_t a5 = *np; np += win_stride;
-                    int32_t s = ((a0 + a5) << 1) - 14 * (a1 + a4) + 76 * (a2 + a3);
-                    *dp = av1enc_clip8((s + 64) >> 7);
-                    dp += W;
-                    a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                    int32_t s0 = ((a0 + a5) << 1) - 14 * (a1 + a4) + 76 * (a2 + a3);
+                    *dp = av1enc_clip8((s0 + 64) >> 7); dp += W;
+                    a0 = *np; np += win_stride;
+                    int32_t s1 = ((a1 + a0) << 1) - 14 * (a2 + a5) + 76 * (a3 + a4);
+                    *dp = av1enc_clip8((s1 + 64) >> 7); dp += W;
+                    a1 = *np; np += win_stride;
+                    int32_t s2 = ((a2 + a1) << 1) - 14 * (a3 + a0) + 76 * (a4 + a5);
+                    *dp = av1enc_clip8((s2 + 64) >> 7); dp += W;
+                    a2 = *np; np += win_stride;
+                    int32_t s3 = ((a3 + a2) << 1) - 14 * (a4 + a1) + 76 * (a5 + a0);
+                    *dp = av1enc_clip8((s3 + 64) >> 7); dp += W;
+                    int32_t n0 = a4, n1 = a5, n2 = a0, n3 = a1, n4 = a2;
+                    a0 = n0; a1 = n1; a2 = n2; a3 = n3; a4 = n4;
                 }
             }
             return;
@@ -530,12 +553,15 @@ static __attribute__((noinline, AV1_MC_OPT)) void av1v3_mc_win(
             int32_t a0 = p[0], a1 = p[win_stride], a2 = p[2 * win_stride], a3 = p[3 * win_stride], a4 = p[4 * win_stride];
             const uint8_t *np = p + 5 * win_stride;
             uint8_t *dp = dst + c;
-            for (int r = 0; r < H; ++r) {
+            for (int r = 0; r < H; r += 2) {
                 int32_t a5 = *np; np += win_stride;
-                int32_t s = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
-                *dp = av1enc_clip8((s + 64) >> 7);
-                dp += W;
-                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                int32_t s0 = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
+                *dp = av1enc_clip8((s0 + 64) >> 7); dp += W;
+                a0 = *np; np += win_stride;
+                int32_t s1 = a1 * t1 + a2 * t2 + a3 * t3 + a4 * t4 + a5 * t5 + a0 * t6;
+                *dp = av1enc_clip8((s1 + 64) >> 7); dp += W;
+                int32_t n4 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = n4;
             }
         }
         return;
@@ -553,6 +579,25 @@ static __attribute__((noinline, AV1_MC_OPT)) void av1v3_mc_win(
                 for (int c = 0; c < W; ++c) ir[c] = (int16_t)(sr[av1enc_clamp_i32(bx + c, 0, win_stride - 1)] << 4);
             }
         }
+    } else if (fx == 8 && W > 4 && fast_x) {
+        for (int r = r0; r < r1; ++r) {
+            int sy = av1enc_clamp_i32(by + r, 0, win_h - 1);
+            const uint8_t *p = win + sy * win_stride + bx - 2;
+            int16_t *ir = im_scratch + (r - r0) * W;
+            int32_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4];
+            for (int c = 0; c < W; c += 4) {
+                int32_t a5 = p[c + 5];
+                ir[c + 0] = (int16_t)((((a0 + a5) << 1) - 14 * (a1 + a4) + 76 * (a2 + a3) + 4) >> 3);
+                a0 = p[c + 6];
+                ir[c + 1] = (int16_t)((((a1 + a0) << 1) - 14 * (a2 + a5) + 76 * (a3 + a4) + 4) >> 3);
+                a1 = p[c + 7];
+                ir[c + 2] = (int16_t)((((a2 + a1) << 1) - 14 * (a3 + a0) + 76 * (a4 + a5) + 4) >> 3);
+                a2 = p[c + 8];
+                ir[c + 3] = (int16_t)((((a3 + a2) << 1) - 14 * (a4 + a1) + 76 * (a5 + a0) + 4) >> 3);
+                int32_t n0 = a4, n1 = a5, n2 = a0, n3 = a1, n4 = a2;
+                a0 = n0; a1 = n1; a2 = n2; a3 = n3; a4 = n4;
+            }
+        }
     } else {
         int32_t t1 = tx[1], t2 = tx[2], t3 = tx[3], t4 = tx[4], t5 = tx[5], t6 = tx[6];
         for (int r = r0; r < r1; ++r) {
@@ -562,11 +607,15 @@ static __attribute__((noinline, AV1_MC_OPT)) void av1v3_mc_win(
             if (fast_x) {
                 const uint8_t *p = sr + bx - 2;
                 int32_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4];
-                for (int c = 0; c < W; ++c) {
+                for (int c = 0; c < W; c += 2) {
                     int32_t a5 = p[c + 5];
-                    int32_t s = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
-                    ir[c] = (int16_t)((s + 4) >> 3);
-                    a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                    int32_t s0 = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
+                    ir[c + 0] = (int16_t)((s0 + 4) >> 3);
+                    a0 = p[c + 6];
+                    int32_t s1 = a1 * t1 + a2 * t2 + a3 * t3 + a4 * t4 + a5 * t5 + a0 * t6;
+                    ir[c + 1] = (int16_t)((s1 + 4) >> 3);
+                    int32_t n4 = a0;
+                    a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = n4;
                 }
             } else {
                 for (int c = 0; c < W; ++c) {
@@ -577,38 +626,63 @@ static __attribute__((noinline, AV1_MC_OPT)) void av1v3_mc_win(
             }
         }
     }
-    {
+    if (fy == 8 && H > 4) {
+        for (int c = 0; c < W; ++c) {
+            const int16_t *p = im_scratch + c;
+            int32_t a0 = p[0], a1 = p[W], a2 = p[2 * W], a3 = p[3 * W], a4 = p[4 * W];
+            const int16_t *np = p + 5 * W;
+            uint8_t *dp = dst + c;
+            for (int r = 0; r < H; r += 4) {
+                int32_t a5 = *np; np += W;
+                int32_t s0 = ((a0 + a5) << 1) - 14 * (a1 + a4) + 76 * (a2 + a3);
+                *dp = av1enc_clip8((s0 + 1024) >> 11); dp += W;
+                a0 = *np; np += W;
+                int32_t s1 = ((a1 + a0) << 1) - 14 * (a2 + a5) + 76 * (a3 + a4);
+                *dp = av1enc_clip8((s1 + 1024) >> 11); dp += W;
+                a1 = *np; np += W;
+                int32_t s2 = ((a2 + a1) << 1) - 14 * (a3 + a0) + 76 * (a4 + a5);
+                *dp = av1enc_clip8((s2 + 1024) >> 11); dp += W;
+                a2 = *np; np += W;
+                int32_t s3 = ((a3 + a2) << 1) - 14 * (a4 + a1) + 76 * (a5 + a0);
+                *dp = av1enc_clip8((s3 + 1024) >> 11); dp += W;
+                int32_t n0 = a4, n1 = a5, n2 = a0, n3 = a1, n4 = a2;
+                a0 = n0; a1 = n1; a2 = n2; a3 = n3; a4 = n4;
+            }
+        }
+    } else {
         int32_t t1 = ty[1], t2 = ty[2], t3 = ty[3], t4 = ty[4], t5 = ty[5], t6 = ty[6];
         for (int c = 0; c < W; ++c) {
             const int16_t *p = im_scratch + c;
             int32_t a0 = p[0], a1 = p[W], a2 = p[2 * W], a3 = p[3 * W], a4 = p[4 * W];
             const int16_t *np = p + 5 * W;
             uint8_t *dp = dst + c;
-            for (int r = 0; r < H; ++r) {
+            for (int r = 0; r < H; r += 2) {
                 int32_t a5 = *np; np += W;
-                int32_t s = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
-                *dp = av1enc_clip8((s + 1024) >> 11);
-                dp += W;
-                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+                int32_t s0 = a0 * t1 + a1 * t2 + a2 * t3 + a3 * t4 + a4 * t5 + a5 * t6;
+                *dp = av1enc_clip8((s0 + 1024) >> 11); dp += W;
+                a0 = *np; np += W;
+                int32_t s1 = a1 * t1 + a2 * t2 + a3 * t3 + a4 * t4 + a5 * t5 + a0 * t6;
+                *dp = av1enc_clip8((s1 + 1024) >> 11); dp += W;
+                int32_t n4 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = n4;
             }
         }
     }
 }
 
-static inline uint32_t av1v3_est_mv_diff_bits(Av1V3Mv mv, Av1V3Mv pred, int allow_hp) {
-    int32_t dy = (int32_t)mv.y - (int32_t)pred.y, dx = (int32_t)mv.x - (int32_t)pred.x;
-    uint32_t b = 2u;
-    int32_t comps[2] = {dy, dx};
-    for (int i = 0; i < 2; ++i) {
-        if (comps[i] == 0) continue;
-        uint32_t mag = (uint32_t)(comps[i] < 0 ? -comps[i] : comps[i]) - 1u;
-        uint32_t whole = mag >> 3;
-        b += 4u + (allow_hp ? 1u : 0u);
-        if (whole >= 2u) {
-            b += 2u * (31u - (uint32_t)__builtin_clz(whole));
-        }
-    }
+static inline uint32_t av1v3_est_mv_comp_bits_hp(int32_t diff, uint32_t hb) {
+    if (diff == 0) return 0u;
+    uint32_t mag = (uint32_t)(diff < 0 ? -diff : diff) - 1u;
+    uint32_t whole = mag >> 3;
+    uint32_t b = 4u + hb;
+    if (whole >= 2u) b += 2u * (31u - (uint32_t)__builtin_clz(whole));
     return b;
+}
+
+static inline uint32_t av1v3_est_mv_diff_bits(Av1V3Mv mv, Av1V3Mv pred, int allow_hp) {
+    uint32_t hb = allow_hp ? 1u : 0u;
+    return 2u + av1v3_est_mv_comp_bits_hp((int32_t)mv.y - (int32_t)pred.y, hb)
+              + av1v3_est_mv_comp_bits_hp((int32_t)mv.x - (int32_t)pred.x, hb);
 }
 
 static inline uint32_t av1v3_iabs(int d) {
@@ -926,13 +1000,8 @@ static __attribute__((noinline, AV1_ME_OPT)) Av1V3Mv av1v3_search_mv_win(
 
 #ifndef AV1ENC_NO_LF_FILTERS
 static inline void av1v3_lf_filter4_1d(uint8_t *q, int step, int limit, int blimit, int thresh) {
-    int p0 = q[-step], q0 = q[0];
-    int d0 = av1enc_lf_abs(p0 - q0);
-    if (2 * d0 > blimit) return;
-    int p1 = q[-2 * step], q1 = q[step];
-    if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
-        2 * d0 + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) return;
-    av1enc_lf_narrow4(q, step, p1, p0, q0, q1, thresh);
+    if (step == 1) av1enc_lf_span4_v(q, 1, 1u, limit, blimit, thresh);
+    else av1enc_lf_span4_h(q, step, 1u, limit, blimit, thresh);
 }
 
 static inline unsigned av1v3_cdef_log2(unsigned v) { return v > 1u ? (31u - (unsigned)__builtin_clz(v)) : 0u; }

@@ -42,69 +42,139 @@ inline unsigned hevc_bs_edge(const DeblockMeta &mp, unsigned qp_idx,
     return 0;
 }
 
+// ITU-T H.265 8.7.2.5.7 luma edge filtering on a 4-line vertical edge (across=1, along=sy).
+inline void deblock_luma_4_v(uint8_t *r0, int sy, int beta, int tc) {
+    if (beta == 0 || tc == 0) return;
+    uint8_t *r3 = r0 + 3 * sy;
+    const int dp0 = iabs(int(r0[-3]) - (int(r0[-2]) << 1) + int(r0[-1]));
+    const int dq0 = iabs(int(r0[ 2]) - (int(r0[ 1]) << 1) + int(r0[ 0]));
+    const int dp3 = iabs(int(r3[-3]) - (int(r3[-2]) << 1) + int(r3[-1]));
+    const int dq3 = iabs(int(r3[ 2]) - (int(r3[ 1]) << 1) + int(r3[ 0]));
+    const int dp = dp0 + dp3, dq = dq0 + dq3;
+    if (dp + dq >= beta) return;
+
+    const int b4 = beta >> 2, b8 = beta >> 3, tc5 = (5 * tc + 1) >> 1;
+    const bool strong =
+        ((dp0 + dq0) << 1) < b4 && ((dp3 + dq3) << 1) < b4 &&
+        (iabs(int(r0[-4]) - int(r0[-1])) + iabs(int(r0[0]) - int(r0[3])) < b8) &&
+        (iabs(int(r3[-4]) - int(r3[-1])) + iabs(int(r3[0]) - int(r3[3])) < b8) &&
+        (iabs(int(r0[-1]) - int(r0[0])) < tc5) &&
+        (iabs(int(r3[-1]) - int(r3[0])) < tc5);
+
+    uint8_t *p = r0;
+    if (strong) {
+        const int tc2 = tc << 1;
+        for (int k = 0; k < 4; ++k, p += sy) {
+            const int p3 = p[-4], p2 = p[-3], p1 = p[-2], p0 = p[-1];
+            const int q0 = p[ 0], q1 = p[ 1], q2 = p[ 2], q3 = p[ 3];
+            p[-1] = uint8_t(clamp_int((p2 + ((p1 + p0 + q0) << 1) + q1 + 4) >> 3, p0 - tc2, p0 + tc2));
+            p[-2] = uint8_t(clamp_int((p2 + p1 + p0 + q0 + 2) >> 2, p1 - tc2, p1 + tc2));
+            p[-3] = uint8_t(clamp_int(((p3 << 1) + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2 - tc2, p2 + tc2));
+            p[ 0] = uint8_t(clamp_int((p1 + ((p0 + q0 + q1) << 1) + q2 + 4) >> 3, q0 - tc2, q0 + tc2));
+            p[ 1] = uint8_t(clamp_int((p0 + q0 + q1 + q2 + 2) >> 2, q1 - tc2, q1 + tc2));
+            p[ 2] = uint8_t(clamp_int((p0 + q0 + q1 + 3 * q2 + (q3 << 1) + 4) >> 3, q2 - tc2, q2 + tc2));
+        }
+    } else {
+        const int thr = (beta + (beta >> 1)) >> 3;
+        const bool dep = (dp < thr), deq = (dq < thr);
+        const int tc10 = 10 * tc, tch = tc >> 1;
+        for (int k = 0; k < 4; ++k, p += sy) {
+            const int p2 = p[-3], p1 = p[-2], p0 = p[-1];
+            const int q0 = p[ 0], q1 = p[ 1], q2 = p[ 2];
+            const int d0 = q0 - p0, d1 = q1 - p1;
+            const int delta = (((d0 << 3) + d0) - ((d1 << 1) + d1) + 8) >> 4;
+            if (iabs(delta) < tc10) {
+                const int dc = clamp_int(delta, -tc, tc);
+                p[-1] = clip_u8(p0 + dc);
+                p[ 0] = clip_u8(q0 - dc);
+                if (dep) p[-2] = clip_u8(p1 + clamp_int((((p2 + p0 + 1) >> 1) - p1 + dc) >> 1, -tch, tch));
+                if (deq) p[ 1] = clip_u8(q1 + clamp_int((((q2 + q0 + 1) >> 1) - q1 - dc) >> 1, -tch, tch));
+            }
+        }
+    }
+}
+
+// ITU-T H.265 8.7.2.5.7 luma edge filtering on a 4-sample horizontal edge (across=sy, along=1).
+inline void deblock_luma_4_h(uint8_t *rq0, int sy, int beta, int tc) {
+    if (beta == 0 || tc == 0) return;
+    uint8_t *rp0 = rq0 - sy, *rp1 = rp0 - sy, *rp2 = rp1 - sy;
+    uint8_t *rq1 = rq0 + sy, *rq2 = rq1 + sy;
+    const int dp0 = iabs(int(rp2[0]) - (int(rp1[0]) << 1) + int(rp0[0]));
+    const int dq0 = iabs(int(rq2[0]) - (int(rq1[0]) << 1) + int(rq0[0]));
+    const int dp3 = iabs(int(rp2[3]) - (int(rp1[3]) << 1) + int(rp0[3]));
+    const int dq3 = iabs(int(rq2[3]) - (int(rq1[3]) << 1) + int(rq0[3]));
+    const int dp = dp0 + dp3, dq = dq0 + dq3;
+    if (dp + dq >= beta) return;
+
+    const int b4 = beta >> 2, b8 = beta >> 3, tc5 = (5 * tc + 1) >> 1;
+    uint8_t *rp3 = rp2 - sy, *rq3 = rq2 + sy;
+    const bool strong =
+        ((dp0 + dq0) << 1) < b4 && ((dp3 + dq3) << 1) < b4 &&
+        (iabs(int(rp3[0]) - int(rp0[0])) + iabs(int(rq0[0]) - int(rq3[0])) < b8) &&
+        (iabs(int(rp3[3]) - int(rp0[3])) + iabs(int(rq0[3]) - int(rq3[3])) < b8) &&
+        (iabs(int(rp0[0]) - int(rq0[0])) < tc5) &&
+        (iabs(int(rp0[3]) - int(rq0[3])) < tc5);
+
+    if (strong) {
+        const int tc2 = tc << 1;
+        for (int k = 0; k < 4; ++k) {
+            const int p3 = rp3[k], p2 = rp2[k], p1 = rp1[k], p0 = rp0[k];
+            const int q0 = rq0[k], q1 = rq1[k], q2 = rq2[k], q3 = rq3[k];
+            rp0[k] = uint8_t(clamp_int((p2 + ((p1 + p0 + q0) << 1) + q1 + 4) >> 3, p0 - tc2, p0 + tc2));
+            rp1[k] = uint8_t(clamp_int((p2 + p1 + p0 + q0 + 2) >> 2, p1 - tc2, p1 + tc2));
+            rp2[k] = uint8_t(clamp_int(((p3 << 1) + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2 - tc2, p2 + tc2));
+            rq0[k] = uint8_t(clamp_int((p1 + ((p0 + q0 + q1) << 1) + q2 + 4) >> 3, q0 - tc2, q0 + tc2));
+            rq1[k] = uint8_t(clamp_int((p0 + q0 + q1 + q2 + 2) >> 2, q1 - tc2, q1 + tc2));
+            rq2[k] = uint8_t(clamp_int((p0 + q0 + q1 + 3 * q2 + (q3 << 1) + 4) >> 3, q2 - tc2, q2 + tc2));
+        }
+    } else {
+        const int thr = (beta + (beta >> 1)) >> 3;
+        const bool dep = (dp < thr), deq = (dq < thr);
+        const int tc10 = 10 * tc, tch = tc >> 1;
+        for (int k = 0; k < 4; ++k) {
+            const int p2 = rp2[k], p1 = rp1[k], p0 = rp0[k];
+            const int q0 = rq0[k], q1 = rq1[k], q2 = rq2[k];
+            const int d0 = q0 - p0, d1 = q1 - p1;
+            const int delta = (((d0 << 3) + d0) - ((d1 << 1) + d1) + 8) >> 4;
+            if (iabs(delta) < tc10) {
+                const int dc = clamp_int(delta, -tc, tc);
+                rp0[k] = clip_u8(p0 + dc);
+                rq0[k] = clip_u8(q0 - dc);
+                if (dep) rp1[k] = clip_u8(p1 + clamp_int((((p2 + p0 + 1) >> 1) - p1 + dc) >> 1, -tch, tch));
+                if (deq) rq1[k] = clip_u8(q1 + clamp_int((((q2 + q0 + 1) >> 1) - q1 - dc) >> 1, -tch, tch));
+            }
+        }
+    }
+}
+
+inline void deblock_chroma_4_v(uint8_t *r0, int su, int tc) {
+    if (tc == 0) return;
+    for (int k = 0; k < 4; ++k, r0 += su) {
+        const int p1 = r0[-2], p0 = r0[-1], q0 = r0[0], q1 = r0[1];
+        const int delta = clamp_int((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, -tc, tc);
+        r0[-1] = clip_u8(p0 + delta);
+        r0[ 0] = clip_u8(q0 - delta);
+    }
+}
+
+inline void deblock_chroma_4_h(uint8_t *rq0, int su, int tc) {
+    if (tc == 0) return;
+    uint8_t *rp0 = rq0 - su, *rp1 = rp0 - su, *rq1 = rq0 + su;
+    for (int k = 0; k < 4; ++k) {
+        const int p1 = rp1[k], p0 = rp0[k], q0 = rq0[k], q1 = rq1[k];
+        const int delta = clamp_int((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, -tc, tc);
+        rp0[k] = clip_u8(p0 + delta);
+        rq0[k] = clip_u8(q0 - delta);
+    }
+}
+
 // ITU-T H.265 8.7.2.5.7 luma edge filtering on a 4-line segment.
-// `base` points to sample q0 of line 0; `across` is stride perpendicular to edge,
-// `along` is stride along edge.
 inline void deblock_luma_4(uint8_t *base, int across, int along, int qp, unsigned bs) {
     if (bs == 0) return;
     const int beta = hevc_beta_tbl[clamp_int(qp, 0, 51)];
     const int tc = hevc_tc_tbl[clamp_int(qp + 2 * (int(bs) - 1), 0, 53)];
-    if (beta == 0 || tc == 0) return;
-
-    auto at = [&](int line, int pos) -> uint8_t & {
-        return base[line * along + pos * across];
-    };
-    const int dp0 = iabs(int(at(0, -3)) - 2 * int(at(0, -2)) + int(at(0, -1)));
-    const int dq0 = iabs(int(at(0,  2)) - 2 * int(at(0,  1)) + int(at(0,  0)));
-    const int dp3 = iabs(int(at(3, -3)) - 2 * int(at(3, -2)) + int(at(3, -1)));
-    const int dq3 = iabs(int(at(3,  2)) - 2 * int(at(3,  1)) + int(at(3,  0)));
-    const int dp = dp0 + dp3;
-    const int dq = dq0 + dq3;
-    if (dp + dq >= beta) return;
-
-    const int d0 = dp0 + dq0;
-    const int d3 = dp3 + dq3;
-    const bool strong =
-        (2 * d0 < (beta >> 2)) && (2 * d3 < (beta >> 2)) &&
-        (iabs(int(at(0, -4)) - int(at(0, -1))) + iabs(int(at(0, 0)) - int(at(0, 3))) < (beta >> 3)) &&
-        (iabs(int(at(3, -4)) - int(at(3, -1))) + iabs(int(at(3, 0)) - int(at(3, 3))) < (beta >> 3)) &&
-        (iabs(int(at(0, -1)) - int(at(0, 0))) < ((5 * tc + 1) >> 1)) &&
-        (iabs(int(at(3, -1)) - int(at(3, 0))) < ((5 * tc + 1) >> 1));
-
-    if (strong) {
-        for (int k = 0; k < 4; ++k) {
-            const int p3 = at(k, -4), p2 = at(k, -3), p1 = at(k, -2), p0 = at(k, -1);
-            const int q0 = at(k,  0), q1 = at(k,  1), q2 = at(k,  2), q3 = at(k,  3);
-            at(k, -1) = uint8_t(clamp_int((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3, p0 - 2 * tc, p0 + 2 * tc));
-            at(k, -2) = uint8_t(clamp_int((p2 + p1 + p0 + q0 + 2) >> 2, p1 - 2 * tc, p1 + 2 * tc));
-            at(k, -3) = uint8_t(clamp_int((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2 - 2 * tc, p2 + 2 * tc));
-            at(k,  0) = uint8_t(clamp_int((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3, q0 - 2 * tc, q0 + 2 * tc));
-            at(k,  1) = uint8_t(clamp_int((p0 + q0 + q1 + q2 + 2) >> 2, q1 - 2 * tc, q1 + 2 * tc));
-            at(k,  2) = uint8_t(clamp_int((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2 - 2 * tc, q2 + 2 * tc));
-        }
-    } else {
-        const int thr = (beta + (beta >> 1)) >> 3;
-        const bool dep = (dp < thr);
-        const bool deq = (dq < thr);
-        for (int k = 0; k < 4; ++k) {
-            const int p2 = at(k, -3), p1 = at(k, -2), p0 = at(k, -1);
-            const int q0 = at(k,  0), q1 = at(k,  1), q2 = at(k,  2);
-            const int delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
-            if (iabs(delta) < 10 * tc) {
-                const int dc = clamp_int(delta, -tc, tc);
-                at(k, -1) = clip_u8(p0 + dc);
-                at(k,  0) = clip_u8(q0 - dc);
-                if (dep) {
-                    const int dp1 = clamp_int((((p2 + p0 + 1) >> 1) - p1 + dc) >> 1, -(tc >> 1), tc >> 1);
-                    at(k, -2) = clip_u8(p1 + dp1);
-                }
-                if (deq) {
-                    const int dq1 = clamp_int((((q2 + q0 + 1) >> 1) - q1 - dc) >> 1, -(tc >> 1), tc >> 1);
-                    at(k,  1) = clip_u8(q1 + dq1);
-                }
-            }
-        }
-    }
+    if (across == 1) deblock_luma_4_v(base, along, beta, tc);
+    else deblock_luma_4_h(base, across, beta, tc);
 }
 
 // ITU-T H.265 8.7.2.5.8 chroma edge filtering on a 4-sample segment (ONLY when bS == 2).
@@ -112,17 +182,8 @@ inline void deblock_chroma_4(uint8_t *base, int across, int along, int qp, unsig
     if (bs != 2) return;
     const int qpc = chroma_qp(qp);
     const int tc = hevc_tc_tbl[clamp_int(qpc + 2, 0, 53)];
-    if (tc == 0) return;
-    for (int k = 0; k < 4; ++k) {
-        uint8_t &p1r = base[k * along - 2 * across];
-        uint8_t &p0r = base[k * along - 1 * across];
-        uint8_t &q0r = base[k * along];
-        uint8_t &q1r = base[k * along + 1 * across];
-        const int p1 = p1r, p0 = p0r, q0 = q0r, q1 = q1r;
-        const int delta = clamp_int((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, -tc, tc);
-        p0r = clip_u8(p0 + delta);
-        q0r = clip_u8(q0 - delta);
-    }
+    if (across == 1) deblock_chroma_4_v(base, along, tc);
+    else deblock_chroma_4_h(base, across, tc);
 }
 
 // Full-frame HEVC in-loop deblocking (H.265 8.7.2): all vertical 8x8 edges first, then all horizontal 8x8 edges.

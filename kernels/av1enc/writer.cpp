@@ -436,11 +436,9 @@ static __attribute__((noinline, optimize("O2"))) void lf_pass_vertical(
             if (!is_blk && ((mp & 3u) == 3u) && ((mq & 3u) == 3u)) continue;
             uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
             if (min_tx >= 16u) {
-                for (uint32_t r = 0u; r < 8u; ++r)
-                    av1enc_lf_filter14_1d(&ls->p.lfv.row_y[r][x], 1, limit, blimit, thresh);
+                av1enc_lf_span14_v(&ls->p.lfv.row_y[0][x], 1920, 8u, limit, blimit, thresh);
             } else {
-                for (uint32_t r = 0u; r < 8u; ++r)
-                    av1enc_lf_filter8_1d(&ls->p.lfv.row_y[r][x], 1, limit, blimit, thresh);
+                av1enc_lf_span8_v(&ls->p.lfv.row_y[0][x], 1920, 8u, limit, blimit, thresh);
             }
         }
         fence_memory();
@@ -467,11 +465,9 @@ static __attribute__((noinline, optimize("O2"))) void lf_pass_vertical(
                 if ((x & (tx_q - 1u)) != 0u) continue;
                 uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
                 if (min_tx <= 4u) {
-                    for (uint32_t r = 0u; r < 4u; ++r)
-                        av1v3_lf_filter4_1d(&ls->p.lfv.row_c[r][x], 1, limit, blimit, thresh);
+                    av1enc_lf_span4_v(&ls->p.lfv.row_c[0][x], 960, 4u, limit, blimit, thresh);
                 } else {
-                    for (uint32_t r = 0u; r < 4u; ++r)
-                        av1enc_lf_filter6_1d(&ls->p.lfv.row_c[r][x], 1, limit, blimit, thresh);
+                    av1enc_lf_span6_v(&ls->p.lfv.row_c[0][x], 960, 4u, limit, blimit, thresh);
                 }
             }
             fence_memory();
@@ -559,11 +555,9 @@ static __attribute__((noinline, optimize("O2"))) void lf_pass_horizontal(
                 if (!is_blk && ((mp & 3u) == 3u) && ((mq & 3u) == 3u)) continue;
                 uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
                 if (min_tx >= 16u) {
-                    for (uint32_t c = 0u; c < 8u; ++c)
-                        av1enc_lf_filter14_1d(&ls->p.lfh.row_y[7][x + c], 1920, limit, blimit, thresh);
+                    av1enc_lf_span14_h(&ls->p.lfh.row_y[7][x], 1920, 8u, limit, blimit, thresh);
                 } else {
-                    for (uint32_t c = 0u; c < 8u; ++c)
-                        av1enc_lf_filter8_1d(&ls->p.lfh.row_y[7][x + c], 1920, limit, blimit, thresh);
+                    av1enc_lf_span8_h(&ls->p.lfh.row_y[7][x], 1920, 8u, limit, blimit, thresh);
                 }
             }
         }
@@ -581,11 +575,9 @@ static __attribute__((noinline, optimize("O2"))) void lf_pass_horizontal(
                 if (!is_blk && ((mp & 3u) == 3u) && ((mq & 3u) == 3u)) continue;
                 uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
                 if (min_tx >= 16u) {
-                    for (uint32_t c = 0u; c < 8u; ++c)
-                        av1enc_lf_filter14_1d(&ls->p.lfh.row_y[15][x + c], 1920, limit, blimit, thresh);
+                    av1enc_lf_span14_h(&ls->p.lfh.row_y[15][x], 1920, 8u, limit, blimit, thresh);
                 } else {
-                    for (uint32_t c = 0u; c < 8u; ++c)
-                        av1enc_lf_filter8_1d(&ls->p.lfh.row_y[15][x + c], 1920, limit, blimit, thresh);
+                    av1enc_lf_span8_h(&ls->p.lfh.row_y[15][x], 1920, 8u, limit, blimit, thresh);
                 }
             }
         }
@@ -616,11 +608,9 @@ static __attribute__((noinline, optimize("O2"))) void lf_pass_horizontal(
                     if ((cy0 & (tx_q - 1u)) != 0u) continue;
                     uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
                     if (min_tx <= 4u) {
-                        for (uint32_t c = 0u; c < 4u; ++c)
-                            av1v3_lf_filter4_1d(&ls->p.lfh.row_c[3][x + c], 960, limit, blimit, thresh);
+                        av1enc_lf_span4_h(&ls->p.lfh.row_c[3][x], 960, 4u, limit, blimit, thresh);
                     } else {
-                        for (uint32_t c = 0u; c < 4u; ++c)
-                            av1enc_lf_filter6_1d(&ls->p.lfh.row_c[3][x + c], 960, limit, blimit, thresh);
+                        av1enc_lf_span6_h(&ls->p.lfh.row_c[3][x], 960, 4u, limit, blimit, thresh);
                     }
                 }
             }
@@ -635,11 +625,9 @@ static __attribute__((noinline, optimize("O2"))) void lf_pass_horizontal(
                     if ((cy_bot & (tx_q - 1u)) != 0u) continue;
                     uint32_t min_tx = tx_p < tx_q ? tx_p : tx_q;
                     if (min_tx <= 4u) {
-                        for (uint32_t c = 0u; c < 4u; ++c)
-                            av1v3_lf_filter4_1d(&ls->p.lfh.row_c[7][x + c], 960, limit, blimit, thresh);
+                        av1enc_lf_span4_h(&ls->p.lfh.row_c[7][x], 960, 4u, limit, blimit, thresh);
                     } else {
-                        for (uint32_t c = 0u; c < 4u; ++c)
-                            av1enc_lf_filter6_1d(&ls->p.lfh.row_c[7][x + c], 960, limit, blimit, thresh);
+                        av1enc_lf_span6_h(&ls->p.lfh.row_c[7][x], 960, 4u, limit, blimit, thresh);
                     }
                 }
             }

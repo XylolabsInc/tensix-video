@@ -1484,11 +1484,9 @@ static __attribute__((noinline, VP9_LF_OPT)) void vp9v3_lf_sb_plane(
                     int block_edge = (normal & (bdim - 1u)) == 0u;
                     if (!block_edge && skip_inter) continue;
                     unsigned lx = x - sbx * 64u, ly = y0 - sby * 64u;
-                    int step = horiz ? stride : 1;
-                    int astep = horiz ? 1 : stride;
                     uint8_t *q0 = base + static_cast<int>(ly) * stride + static_cast<int>(lx);
-                    for (unsigned j = 0u; j < 8u; ++j)
-                        vp9v3_filter_edge_1d(q0 + j * static_cast<unsigned>(astep), step, limit, blimit, thresh, 1);
+                    if (horiz) vp9v3_lf_span_h(q0, stride, 8u, limit, blimit, thresh, 1);
+                    else       vp9v3_lf_span_v(q0, stride, 8u, limit, blimit, thresh, 1);
                 }
             }
         }
@@ -1513,11 +1511,9 @@ static __attribute__((noinline, VP9_LF_OPT)) void vp9v3_lf_sb_plane(
                     int kind = static_cast<int>(tx);
                     if (!(edge & 7u) && kind == 0) kind = 1;
                     unsigned lx = (x - sbx * 64u) >> 1, ly = (y0 - sby * 64u) >> 1;
-                    int step = horiz ? stride : 1;
-                    int astep = horiz ? 1 : stride;
                     uint8_t *q0 = base + static_cast<int>(ly) * stride + static_cast<int>(lx);
-                    for (unsigned j = 0u; j < 4u; ++j)
-                        vp9v3_filter_edge_1d(q0 + j * static_cast<unsigned>(astep), step, limit, blimit, thresh, kind);
+                    if (horiz) vp9v3_lf_span_h(q0, stride, 4u, limit, blimit, thresh, kind);
+                    else       vp9v3_lf_span_v(q0, stride, 4u, limit, blimit, thresh, kind);
                 }
             }
         }

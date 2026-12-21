@@ -197,7 +197,7 @@ static const int8_t vp9v3_mv_off[4][8][2] = {
 };
 
 /* Worker-side exact MV candidate finder using current SB + above/left/above-left/prev SB MI metas. */
-static __attribute__((noinline, unused)) unsigned vp9v3_find_mv_cands_sb(
+static __attribute__((noinline, unused, optimize("O2"))) unsigned vp9v3_find_mv_cands_sb(
     const Vp9V3SbMiMeta *cur_mi, const Vp9V3SbMiMeta *above_mi,
     const Vp9V3SbMiMeta *left_mi, const Vp9V3SbMiMeta *above_left_mi,
     const Vp9V3SbMiMeta *prev_mi, int use_prev_mvs, int allow_hp,
@@ -275,6 +275,16 @@ static inline uint8_t vp9v3_clip_s7(int s)
     return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
 }
 
+static inline uint8_t vp9v3_tap8_f8(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7) {
+    return vp9v3_clip_s7(78 * (a3 + a4) - 19 * (a2 + a5) + 6 * (a1 + a6) - (a0 + a7));
+}
+static inline uint8_t vp9v3_tap8_f4(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7) {
+    return vp9v3_clip_s7(((a1 + a6) << 2) - (a0 + a7) - (a2 << 4) + 112 * a3 + 37 * a4 - 11 * a5);
+}
+static inline uint8_t vp9v3_tap8_f12(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7) {
+    return vp9v3_clip_s7(((a1 + a6) << 2) - (a0 + a7) - (a5 << 4) + 112 * a4 + 37 * a3 - 11 * a2);
+}
+
 static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_h_block(
     uint8_t *dst, const uint8_t *src, unsigned src_stride, unsigned W, unsigned H, int fx)
 {
@@ -283,11 +293,13 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_h_block(
             const uint8_t *sr = src + r * src_stride;
             uint8_t *dr = dst + r * W;
             int a0 = sr[0], a1 = sr[1], a2 = sr[2], a3 = sr[3], a4 = sr[4], a5 = sr[5], a6 = sr[6];
-            for (unsigned c = 0u; c < W; ++c) {
+            for (unsigned c = 0u; c < W; c += 2u) {
                 int a7 = sr[c + 7u];
-                int s = 78 * (a3 + a4) - 19 * (a2 + a5) + 6 * (a1 + a6) - (a0 + a7);
-                dr[c] = vp9v3_clip_s7(s);
-                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+                dr[c + 0u] = vp9v3_tap8_f8(a0, a1, a2, a3, a4, a5, a6, a7);
+                a0 = sr[c + 8u];
+                dr[c + 1u] = vp9v3_tap8_f8(a1, a2, a3, a4, a5, a6, a7, a0);
+                int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
             }
         }
         return;
@@ -299,8 +311,7 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_h_block(
             int a0 = sr[0], a1 = sr[1], a2 = sr[2], a3 = sr[3], a4 = sr[4], a5 = sr[5], a6 = sr[6];
             for (unsigned c = 0u; c < W; ++c) {
                 int a7 = sr[c + 7u];
-                int s = ((a1 + a6) << 2) - (a0 + a7) - (a2 << 4) + 112 * a3 + 37 * a4 - 11 * a5;
-                dr[c] = vp9v3_clip_s7(s);
+                dr[c] = vp9v3_tap8_f4(a0, a1, a2, a3, a4, a5, a6, a7);
                 a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
             }
         }
@@ -313,8 +324,7 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_h_block(
             int a0 = sr[0], a1 = sr[1], a2 = sr[2], a3 = sr[3], a4 = sr[4], a5 = sr[5], a6 = sr[6];
             for (unsigned c = 0u; c < W; ++c) {
                 int a7 = sr[c + 7u];
-                int s = ((a1 + a6) << 2) - (a0 + a7) - (a5 << 4) + 112 * a4 + 37 * a3 - 11 * a2;
-                dr[c] = vp9v3_clip_s7(s);
+                dr[c] = vp9v3_tap8_f12(a0, a1, a2, a3, a4, a5, a6, a7);
                 a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
             }
         }
@@ -345,12 +355,13 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_v_block(
             int a4 = p[4u * src_stride], a5 = p[5u * src_stride], a6 = p[6u * src_stride];
             const uint8_t *np = p + 7u * src_stride;
             uint8_t *dp = dst + c;
-            for (unsigned r = 0u; r < H; ++r) {
+            for (unsigned r = 0u; r < H; r += 2u) {
                 int a7 = *np; np += src_stride;
-                int s = 78 * (a3 + a4) - 19 * (a2 + a5) + 6 * (a1 + a6) - (a0 + a7);
-                *dp = vp9v3_clip_s7(s);
-                dp += W;
-                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+                *dp = vp9v3_tap8_f8(a0, a1, a2, a3, a4, a5, a6, a7); dp += W;
+                a0 = *np; np += src_stride;
+                *dp = vp9v3_tap8_f8(a1, a2, a3, a4, a5, a6, a7, a0); dp += W;
+                int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
             }
         }
         return;
@@ -364,9 +375,7 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_v_block(
             uint8_t *dp = dst + c;
             for (unsigned r = 0u; r < H; ++r) {
                 int a7 = *np; np += src_stride;
-                int s = ((a1 + a6) << 2) - (a0 + a7) - (a2 << 4) + 112 * a3 + 37 * a4 - 11 * a5;
-                *dp = vp9v3_clip_s7(s);
-                dp += W;
+                *dp = vp9v3_tap8_f4(a0, a1, a2, a3, a4, a5, a6, a7); dp += W;
                 a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
             }
         }
@@ -381,9 +390,7 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_v_block(
             uint8_t *dp = dst + c;
             for (unsigned r = 0u; r < H; ++r) {
                 int a7 = *np; np += src_stride;
-                int s = ((a1 + a6) << 2) - (a0 + a7) - (a5 << 4) + 112 * a4 + 37 * a3 - 11 * a2;
-                *dp = vp9v3_clip_s7(s);
-                dp += W;
+                *dp = vp9v3_tap8_f12(a0, a1, a2, a3, a4, a5, a6, a7); dp += W;
                 a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
             }
         }
@@ -400,8 +407,7 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_v_block(
         for (unsigned r = 0u; r < H; ++r) {
             int a7 = *np; np += src_stride;
             int s = a0 * u0 + a1 * u1 + a2 * u2 + a3 * u3 + a4 * u4 + a5 * u5 + a6 * u6 + a7 * u7;
-            *dp = vp9v3_clip_s7(s);
-            dp += W;
+            *dp = vp9v3_clip_s7(s); dp += W;
             a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
         }
     }
@@ -720,38 +726,131 @@ static __attribute__((noinline, VP9V3_ME_OPT)) Vp9V3Mv vp9v3_search_mv_win(
 #endif /* VP9ENC_NO_MC_ME */
 
 #if !defined(VP9ENC_NO_WPP_LF) && !defined(VP9ENC_ROLE_BOOL)
-/* Exact VP9 Spec §8.8.1 1D loop filter edge (kind: 0=4-tap, 1=8-tap). */
-static __attribute__((noinline, optimize("O2"))) void vp9v3_filter_edge_1d(
+/* Exact VP9 Spec §8.8.1 1D loop filter edge (kind: 0=4-tap, 1=8-tap), staged early exits. */
+static inline int vp9v3_lf_abs(int v) { return v < 0 ? -v : v; }
+
+#ifdef VP9ENC_ROLE_LF
+static __attribute__((noinline, optimize("O2"))) void vp9v3_lf_span_v(
+    uint8_t *q, int stride, unsigned count, int limit, int blimit, int thresh, int kind)
+{
+    for (unsigned j = 0u; j < count; ++j, q += stride) {
+        int p0 = q[-1], q0 = q[0];
+        int a0 = vp9v3_lf_abs(p0 - q0);
+        if ((a0 << 1) > blimit) continue;
+        int p1 = q[-2], q1 = q[1];
+        int d10 = vp9v3_lf_abs(p1 - p0), e10 = vp9v3_lf_abs(q1 - q0);
+        if (d10 > limit || e10 > limit || (a0 << 1) + (vp9v3_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        int p2 = q[-3], q2 = q[2], p3 = q[-4], q3 = q[3];
+        if (vp9v3_lf_abs(p3 - p2) > limit || vp9v3_lf_abs(p2 - p1) > limit ||
+            vp9v3_lf_abs(q2 - q1) > limit || vp9v3_lf_abs(q3 - q2) > limit) continue;
+        if (kind >= 1 &&
+            d10 <= 1 && vp9v3_lf_abs(p2 - p0) <= 1 && vp9v3_lf_abs(p3 - p0) <= 1 &&
+            e10 <= 1 && vp9v3_lf_abs(q2 - q0) <= 1 && vp9v3_lf_abs(q3 - q0) <= 1) {
+            q[-3] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+            q[-2] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+            q[-1] = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+            q[ 0] = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+            q[ 1] = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
+            q[ 2] = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
+            continue;
+        }
+        int hev = (d10 > thresh || e10 > thresh);
+        int diff = p1 - q1;
+        if (diff < -128) diff = -128; else if (diff > 127) diff = 127;
+        int f = (hev ? diff : 0) + 3 * (q0 - p0);
+        if (f < -128) f = -128; else if (f > 127) f = 127;
+        int f1 = (f + 4); if (f1 > 127) f1 = 127; f1 >>= 3;
+        int f2 = (f + 3); if (f2 > 127) f2 = 127; f2 >>= 3;
+        int np0 = p0 + f2; if (np0 < 0) np0 = 0; else if (np0 > 255) np0 = 255;
+        int nq0 = q0 - f1; if (nq0 < 0) nq0 = 0; else if (nq0 > 255) nq0 = 255;
+        q[-1] = (uint8_t)np0;
+        q[ 0] = (uint8_t)nq0;
+        if (!hev) {
+            int f3 = (f1 + 1) >> 1;
+            int np1 = p1 + f3; if (np1 < 0) np1 = 0; else if (np1 > 255) np1 = 255;
+            int nq1 = q1 - f3; if (nq1 < 0) nq1 = 0; else if (nq1 > 255) nq1 = 255;
+            q[-2] = (uint8_t)np1;
+            q[ 1] = (uint8_t)nq1;
+        }
+    }
+}
+
+static __attribute__((noinline, optimize("O2"))) void vp9v3_lf_span_h(
+    uint8_t *rq0, int stride, unsigned count, int limit, int blimit, int thresh, int kind)
+{
+    uint8_t *rp0 = rq0 - stride, *rp1 = rp0 - stride, *rq1 = rq0 + stride;
+    for (unsigned j = 0u; j < count; ++j) {
+        int p0 = rp0[j], q0 = rq0[j];
+        int a0 = vp9v3_lf_abs(p0 - q0);
+        if ((a0 << 1) > blimit) continue;
+        int p1 = rp1[j], q1 = rq1[j];
+        int d10 = vp9v3_lf_abs(p1 - p0), e10 = vp9v3_lf_abs(q1 - q0);
+        if (d10 > limit || e10 > limit || (a0 << 1) + (vp9v3_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        uint8_t *rp2 = rp1 - stride, *rp3 = rp2 - stride, *rq2 = rq1 + stride, *rq3 = rq2 + stride;
+        int p2 = rp2[j], q2 = rq2[j], p3 = rp3[j], q3 = rq3[j];
+        if (vp9v3_lf_abs(p3 - p2) > limit || vp9v3_lf_abs(p2 - p1) > limit ||
+            vp9v3_lf_abs(q2 - q1) > limit || vp9v3_lf_abs(q3 - q2) > limit) continue;
+        if (kind >= 1 &&
+            d10 <= 1 && vp9v3_lf_abs(p2 - p0) <= 1 && vp9v3_lf_abs(p3 - p0) <= 1 &&
+            e10 <= 1 && vp9v3_lf_abs(q2 - q0) <= 1 && vp9v3_lf_abs(q3 - q0) <= 1) {
+            rp2[j] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+            rp1[j] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+            rp0[j] = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+            rq0[j] = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+            rq1[j] = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
+            rq2[j] = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
+            continue;
+        }
+        int hev = (d10 > thresh || e10 > thresh);
+        int diff = p1 - q1;
+        if (diff < -128) diff = -128; else if (diff > 127) diff = 127;
+        int f = (hev ? diff : 0) + 3 * (q0 - p0);
+        if (f < -128) f = -128; else if (f > 127) f = 127;
+        int f1 = (f + 4); if (f1 > 127) f1 = 127; f1 >>= 3;
+        int f2 = (f + 3); if (f2 > 127) f2 = 127; f2 >>= 3;
+        int np0 = p0 + f2; if (np0 < 0) np0 = 0; else if (np0 > 255) np0 = 255;
+        int nq0 = q0 - f1; if (nq0 < 0) nq0 = 0; else if (nq0 > 255) nq0 = 255;
+        rp0[j] = (uint8_t)np0;
+        rq0[j] = (uint8_t)nq0;
+        if (!hev) {
+            int f3 = (f1 + 1) >> 1;
+            int np1 = p1 + f3; if (np1 < 0) np1 = 0; else if (np1 > 255) np1 = 255;
+            int nq1 = q1 - f3; if (nq1 < 0) nq1 = 0; else if (nq1 > 255) nq1 = 255;
+            rp1[j] = (uint8_t)np1;
+            rq1[j] = (uint8_t)nq1;
+        }
+    }
+}
+
+static inline void vp9v3_filter_edge_1d(
+    uint8_t *q, int step, int limit, int blimit, int thresh, int kind)
+{
+    if (step == 1) vp9v3_lf_span_v(q, 1, 1u, limit, blimit, thresh, kind);
+    else vp9v3_lf_span_h(q, step, 1u, limit, blimit, thresh, kind);
+}
+#else
+static __attribute__((noinline, optimize("Os"))) void vp9v3_filter_edge_1d(
     uint8_t *q, int step, int limit, int blimit, int thresh, int kind)
 {
     int p0 = q[-step], q0 = q[0];
+    int a0 = vp9v3_lf_abs(p0 - q0);
+    if ((a0 << 1) > blimit) return;
     int p1 = q[-2 * step], q1 = q[step];
-    int p2 = q[-3 * step], q2 = q[2 * step];
-    int p3 = q[-4 * step], q3 = q[3 * step];
-    int a0 = p0 - q0; if (a0 < 0) a0 = -a0;
-    int a1 = p1 - q1; if (a1 < 0) a1 = -a1;
-    if (2 * a0 + (a1 >> 1) > blimit) return;
-    int d32 = p3 - p2; if (d32 < 0) d32 = -d32;
-    int d21 = p2 - p1; if (d21 < 0) d21 = -d21;
-    int d10 = p1 - p0; if (d10 < 0) d10 = -d10;
-    int e10 = q1 - q0; if (e10 < 0) e10 = -e10;
-    int e21 = q2 - q1; if (e21 < 0) e21 = -e21;
-    int e32 = q3 - q2; if (e32 < 0) e32 = -e32;
-    if (d32 > limit || d21 > limit || d10 > limit || e10 > limit || e21 > limit || e32 > limit) return;
-    if (kind >= 1) {
-        int dp2 = p2 - p0; if (dp2 < 0) dp2 = -dp2;
-        int dp3 = p3 - p0; if (dp3 < 0) dp3 = -dp3;
-        int dq2 = q2 - q0; if (dq2 < 0) dq2 = -dq2;
-        int dq3 = q3 - q0; if (dq3 < 0) dq3 = -dq3;
-        if (d10 <= 1 && dp2 <= 1 && dp3 <= 1 && e10 <= 1 && dq2 <= 1 && dq3 <= 1) {
-            q[-3 * step] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
-            q[-2 * step] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
-            q[-step]     = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
-            q[0]         = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
-            q[step]      = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
-            q[2 * step]  = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
-            return;
-        }
+    int d10 = vp9v3_lf_abs(p1 - p0), e10 = vp9v3_lf_abs(q1 - q0);
+    if (d10 > limit || e10 > limit || (a0 << 1) + (vp9v3_lf_abs(p1 - q1) >> 1) > blimit) return;
+    int p2 = q[-3 * step], q2 = q[2 * step], p3 = q[-4 * step], q3 = q[3 * step];
+    if (vp9v3_lf_abs(p3 - p2) > limit || vp9v3_lf_abs(p2 - p1) > limit ||
+        vp9v3_lf_abs(q2 - q1) > limit || vp9v3_lf_abs(q3 - q2) > limit) return;
+    if (kind >= 1 &&
+        d10 <= 1 && vp9v3_lf_abs(p2 - p0) <= 1 && vp9v3_lf_abs(p3 - p0) <= 1 &&
+        e10 <= 1 && vp9v3_lf_abs(q2 - q0) <= 1 && vp9v3_lf_abs(q3 - q0) <= 1) {
+        q[-3 * step] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+        q[-2 * step] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+        q[-1 * step] = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+        q[ 0 * step] = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+        q[ 1 * step] = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
+        q[ 2 * step] = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
+        return;
     }
     int hev = (d10 > thresh || e10 > thresh);
     int diff = p1 - q1;
@@ -772,6 +871,21 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_filter_edge_1d(
         q[step] = (uint8_t)nq1;
     }
 }
+
+static inline void vp9v3_lf_span_v(
+    uint8_t *q, int stride, unsigned count, int limit, int blimit, int thresh, int kind)
+{
+    for (unsigned j = 0u; j < count; ++j)
+        vp9v3_filter_edge_1d(q + (int)j * stride, 1, limit, blimit, thresh, kind);
+}
+
+static inline void vp9v3_lf_span_h(
+    uint8_t *rq0, int stride, unsigned count, int limit, int blimit, int thresh, int kind)
+{
+    for (unsigned j = 0u; j < count; ++j)
+        vp9v3_filter_edge_1d(rq0 + j, stride, limit, blimit, thresh, kind);
+}
+#endif /* VP9ENC_ROLE_LF */
 #endif /* !VP9ENC_NO_WPP_LF && !VP9ENC_ROLE_BOOL */
 
 /* ==================== BOOL CORE PROB ADAPTATION + TILE WRITER ==================== */
@@ -957,8 +1071,15 @@ static inline void vp9v3_be_partition_c(Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, unsig
 static __attribute__((noinline, optimize("O2"))) void vp9v3_be_mv_comp_c(
     Vp9BoolEnc *be, Vp9V3AdaptCtx *ac, int comp, int diff, int hp, int allow_hp, int adapt)
 {
-    static const int8_t mv_class_tree[20] = {
-        0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10
+    static const uint8_t cls_len[11] = {1, 2, 4, 4, 5, 5, 5, 7, 7, 7, 7};
+    static const uint8_t cls_nodes[11][7] = {
+        {0}, {0, 1}, {0, 1, 2, 3}, {0, 1, 2, 3},
+        {0, 1, 2, 4, 5}, {0, 1, 2, 4, 5}, {0, 1, 2, 4, 6},
+        {0, 1, 2, 4, 6, 7, 8}, {0, 1, 2, 4, 6, 7, 8},
+        {0, 1, 2, 4, 6, 7, 9}, {0, 1, 2, 4, 6, 7, 9},
+    };
+    static const uint8_t cls_bits[11] = {
+        0x00u, 0x01u, 0x03u, 0x0bu, 0x07u, 0x17u, 0x0fu, 0x1fu, 0x5fu, 0x3fu, 0x7fu,
     };
     unsigned sign = diff < 0 ? 1u : 0u;
     unsigned mag = (unsigned)(sign ? -diff : diff) - 1u;
@@ -966,21 +1087,13 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_be_mv_comp_c(
     vp9v3_be_write_c(be, ac, sign, &ac->probs.mv_sign[comp], adapt);
     unsigned cls = 0u, off = whole;
     if (whole >= 2u) {
-        cls = 1u;
-        while ((2u << cls) <= whole) ++cls;
+        cls = 31u - (unsigned)__builtin_clz(whole);
         off = whole - (1u << cls);
     }
-    int path_node[10], path_bit[10], depth = 0, cur = -(int)cls;
-    while (cur != 0 || depth == 0) {
-        int found = 0;
-        for (int n = 0; n < 20; n += 2) {
-            if (mv_class_tree[n] == cur) { path_node[depth] = n >> 1; path_bit[depth++] = 0; cur = n; found = 1; break; }
-            if (mv_class_tree[n + 1] == cur) { path_node[depth] = n >> 1; path_bit[depth++] = 1; cur = n; found = 1; break; }
-        }
-        if (!found || cur == 0) break;
-    }
-    for (int i = depth - 1; i >= 0; --i)
-        vp9v3_be_write_c(be, ac, (unsigned)path_bit[i], &ac->probs.mv_class[comp][path_node[i]], adapt);
+    unsigned len = cls_len[cls], bmask = cls_bits[cls];
+    const uint8_t *nodes = cls_nodes[cls];
+    for (unsigned i = 0u; i < len; ++i)
+        vp9v3_be_write_c(be, ac, (bmask >> i) & 1u, &ac->probs.mv_class[comp][nodes[i]], adapt);
 
     const uint8_t *fp, *hp_p;
     if (cls == 0u) {

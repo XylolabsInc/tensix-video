@@ -1637,7 +1637,7 @@ inline void search_part_mv(const uint8_t *src_mb, const RefView &ref,
 }
 
 // Zero-multiply sliding-register bilinear qpel SAD for BRISC partition lookahead.
-__attribute__((noinline, optimize("O2")))
+__attribute__((noinline, optimize("Os")))
 inline unsigned sad_rect_bilin_lookahead(const uint8_t *src, const RefView &ref,
                                          int ox, int oy, int rw, int rh,
                                          int qx, int qy, unsigned lim) {
@@ -1996,7 +1996,7 @@ struct MeHint {
 // BRISC lookahead ME: runs full integer diamond + half-pel cache + SATD qpel search on src16/ref,
 // invoking poll() between stages so record_cb flushes stay low-latency and stale work exits early.
 template<class PollFn>
-__attribute__((noinline, optimize("Os")))
+__attribute__((noinline, optimize("O2")))
 inline bool search_qpel_mv_lookahead(const uint8_t *src, HalfPelCache &hc, const RefView &ref,
                                      int mvp_x, int mvp_y, int qp,
                                      int &best_qx, int &best_qy, unsigned &out_sad,

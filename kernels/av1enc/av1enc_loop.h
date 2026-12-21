@@ -21,124 +21,278 @@ static inline uint8_t av1enc_lf_clip_u8(int v) {
     return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
 }
 
-/* AV1 Section 7.14.6.3 narrow 4-tap filter (modifies p1..q1). */
-static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_narrow4(
-    uint8_t *q, int step, int p1, int p0, int q0, int q1, int thresh)
-{
+/* Inline AV1 Section 7.14.6.3 narrow 4-tap filters (vertical step=1 & horizontal hoisted row ptrs). */
+static inline void av1enc_lf_narrow4_v(uint8_t *q, int p1, int p0, int q0, int q1, int thresh) {
     int hev = (av1enc_lf_abs(p1 - p0) > thresh || av1enc_lf_abs(q1 - q0) > thresh);
     int f = av1enc_lf_clip_s8((hev ? av1enc_lf_clip_s8(p1 - q1) : 0) + 3 * (q0 - p0));
     int f1 = av1enc_lf_clip_s8(f + 4) >> 3;
     int f2 = av1enc_lf_clip_s8(f + 3) >> 3;
-    q[-step] = av1enc_lf_clip_u8(p0 + f2);
-    q[0]     = av1enc_lf_clip_u8(q0 - f1);
+    q[-1] = av1enc_lf_clip_u8(p0 + f2);
+    q[ 0] = av1enc_lf_clip_u8(q0 - f1);
     if (!hev) {
         int f3 = (f1 + 1) >> 1;
-        q[-2 * step] = av1enc_lf_clip_u8(p1 + f3);
-        q[step]      = av1enc_lf_clip_u8(q1 - f3);
+        q[-2] = av1enc_lf_clip_u8(p1 + f3);
+        q[ 1] = av1enc_lf_clip_u8(q1 - f3);
     }
 }
 
-/* AV1 Section 7.14 Luma TX_8X8 8-sample deblock filter (filterSize=8: flat8 or narrow4). */
-static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_filter8_1d(
-    uint8_t *q, int step, int limit, int blimit, int thresh)
-{
-    int p0 = q[-step], q0 = q[0];
-    int d0 = av1enc_lf_abs(p0 - q0);
-    if (2 * d0 > blimit) return;
-    int p1 = q[-2 * step], q1 = q[step];
-    if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
-        2 * d0 + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) {
-        return;
+static inline void av1enc_lf_narrow4_h(uint8_t *rp1, uint8_t *rp0, uint8_t *rq0, uint8_t *rq1,
+                                       unsigned j, int p1, int p0, int q0, int q1, int thresh) {
+    int hev = (av1enc_lf_abs(p1 - p0) > thresh || av1enc_lf_abs(q1 - q0) > thresh);
+    int f = av1enc_lf_clip_s8((hev ? av1enc_lf_clip_s8(p1 - q1) : 0) + 3 * (q0 - p0));
+    int f1 = av1enc_lf_clip_s8(f + 4) >> 3;
+    int f2 = av1enc_lf_clip_s8(f + 3) >> 3;
+    rp0[j] = av1enc_lf_clip_u8(p0 + f2);
+    rq0[j] = av1enc_lf_clip_u8(q0 - f1);
+    if (!hev) {
+        int f3 = (f1 + 1) >> 1;
+        rp1[j] = av1enc_lf_clip_u8(p1 + f3);
+        rq1[j] = av1enc_lf_clip_u8(q1 - f3);
     }
-    int p3 = q[-4 * step], p2 = q[-3 * step], q2 = q[2 * step], q3 = q[3 * step];
-    if (av1enc_lf_abs(p3 - p2) > limit || av1enc_lf_abs(p2 - p1) > limit ||
-        av1enc_lf_abs(q2 - q1) > limit || av1enc_lf_abs(q3 - q2) > limit) {
-        return;
-    }
-    if (av1enc_lf_abs(p1 - p0) <= 1 && av1enc_lf_abs(p2 - p0) <= 1 && av1enc_lf_abs(p3 - p0) <= 1 &&
-        av1enc_lf_abs(q1 - q0) <= 1 && av1enc_lf_abs(q2 - q0) <= 1 && av1enc_lf_abs(q3 - q0) <= 1) {
-        q[-3 * step] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
-        q[-2 * step] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
-        q[-step]     = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
-        q[0]         = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
-        q[step]      = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
-        q[2 * step]  = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
-        return;
-    }
-    av1enc_lf_narrow4(q, step, p1, p0, q0, q1, thresh);
 }
 
-/* AV1 Section 7.14 Luma TX_16X16 14-sample deblock filter (filterSize=14: flat14, flat8, or narrow4). */
-static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_filter14_1d(
-    uint8_t *q, int step, int limit, int blimit, int thresh)
+/* AV1 Section 7.14 Luma TX_8X8 8-sample deblock spans (vertical & horizontal). */
+static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_span8_v(
+    uint8_t *q, int stride, unsigned count, int limit, int blimit, int thresh)
 {
-    int p0 = q[-step], q0 = q[0];
-    int d0 = av1enc_lf_abs(p0 - q0);
-    if (2 * d0 > blimit) return;
-    int p1 = q[-2 * step], q1 = q[step];
-    if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
-        2 * d0 + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) {
-        return;
-    }
-    int p3 = q[-4 * step], p2 = q[-3 * step], q2 = q[2 * step], q3 = q[3 * step];
-    if (av1enc_lf_abs(p3 - p2) > limit || av1enc_lf_abs(p2 - p1) > limit ||
-        av1enc_lf_abs(q2 - q1) > limit || av1enc_lf_abs(q3 - q2) > limit) {
-        return;
-    }
-    if (av1enc_lf_abs(p1 - p0) <= 1 && av1enc_lf_abs(p2 - p0) <= 1 && av1enc_lf_abs(p3 - p0) <= 1 &&
-        av1enc_lf_abs(q1 - q0) <= 1 && av1enc_lf_abs(q2 - q0) <= 1 && av1enc_lf_abs(q3 - q0) <= 1) {
-        int p6 = q[-7 * step], p5 = q[-6 * step], p4 = q[-5 * step];
-        int q4 = q[4 * step], q5 = q[5 * step], q6 = q[6 * step];
-        if (av1enc_lf_abs(p4 - p0) <= 1 && av1enc_lf_abs(p5 - p0) <= 1 && av1enc_lf_abs(p6 - p0) <= 1 &&
-            av1enc_lf_abs(q4 - q0) <= 1 && av1enc_lf_abs(q5 - q0) <= 1 && av1enc_lf_abs(q6 - q0) <= 1) {
-            int s[14] = { p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6 };
-            int box = 6 * p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0;
-            for (int k = -6; k < 6; ++k) {
-                int idx = k + 7;
-                int sum = box + s[idx] + s[idx - 1] + s[idx + 1];
-                q[k * step] = (uint8_t)((sum + 8) >> 4);
-                int add_i = idx + 7; if (add_i > 13) add_i = 13;
-                int sub_i = idx - 6; if (sub_i < 0) sub_i = 0;
-                box += s[add_i] - s[sub_i];
-            }
-            return;
+    for (unsigned j = 0u; j < count; ++j, q += stride) {
+        int p0 = q[-1], q0 = q[0];
+        int d0 = av1enc_lf_abs(p0 - q0);
+        if ((d0 << 1) > blimit) continue;
+        int p1 = q[-2], q1 = q[1];
+        if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
+            (d0 << 1) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        int p3 = q[-4], p2 = q[-3], q2 = q[2], q3 = q[3];
+        if (av1enc_lf_abs(p3 - p2) > limit || av1enc_lf_abs(p2 - p1) > limit ||
+            av1enc_lf_abs(q2 - q1) > limit || av1enc_lf_abs(q3 - q2) > limit) continue;
+        if (av1enc_lf_abs(p1 - p0) <= 1 && av1enc_lf_abs(p2 - p0) <= 1 && av1enc_lf_abs(p3 - p0) <= 1 &&
+            av1enc_lf_abs(q1 - q0) <= 1 && av1enc_lf_abs(q2 - q0) <= 1 && av1enc_lf_abs(q3 - q0) <= 1) {
+            q[-3] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+            q[-2] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+            q[-1] = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+            q[ 0] = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+            q[ 1] = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
+            q[ 2] = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
+            continue;
         }
-        q[-3 * step] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
-        q[-2 * step] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
-        q[-step]     = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
-        q[0]         = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
-        q[step]      = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
-        q[2 * step]  = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
-        return;
+        av1enc_lf_narrow4_v(q, p1, p0, q0, q1, thresh);
     }
-    av1enc_lf_narrow4(q, step, p1, p0, q0, q1, thresh);
 }
 
-/* AV1 Section 7.14 Chroma TX_8X8 6-sample deblock filter (filterSize=6: flat6 or narrow4). */
-static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_filter6_1d(
-    uint8_t *q, int step, int limit, int blimit, int thresh)
+static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_span8_h(
+    uint8_t *rq0, int stride, unsigned count, int limit, int blimit, int thresh)
 {
-    int p0 = q[-step], q0 = q[0];
-    int d0 = av1enc_lf_abs(p0 - q0);
-    if (2 * d0 > blimit) return;
-    int p1 = q[-2 * step], q1 = q[step];
-    if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
-        2 * d0 + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) {
-        return;
+    uint8_t *rp0 = rq0 - stride, *rp1 = rp0 - stride, *rq1 = rq0 + stride;
+    for (unsigned j = 0u; j < count; ++j) {
+        int p0 = rp0[j], q0 = rq0[j];
+        int d0 = av1enc_lf_abs(p0 - q0);
+        if ((d0 << 1) > blimit) continue;
+        int p1 = rp1[j], q1 = rq1[j];
+        if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
+            (d0 << 1) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        uint8_t *rp2 = rp1 - stride, *rp3 = rp2 - stride, *rq2 = rq1 + stride, *rq3 = rq2 + stride;
+        int p3 = rp3[j], p2 = rp2[j], q2 = rq2[j], q3 = rq3[j];
+        if (av1enc_lf_abs(p3 - p2) > limit || av1enc_lf_abs(p2 - p1) > limit ||
+            av1enc_lf_abs(q2 - q1) > limit || av1enc_lf_abs(q3 - q2) > limit) continue;
+        if (av1enc_lf_abs(p1 - p0) <= 1 && av1enc_lf_abs(p2 - p0) <= 1 && av1enc_lf_abs(p3 - p0) <= 1 &&
+            av1enc_lf_abs(q1 - q0) <= 1 && av1enc_lf_abs(q2 - q0) <= 1 && av1enc_lf_abs(q3 - q0) <= 1) {
+            rp2[j] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+            rp1[j] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+            rp0[j] = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+            rq0[j] = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+            rq1[j] = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
+            rq2[j] = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
+            continue;
+        }
+        av1enc_lf_narrow4_h(rp1, rp0, rq0, rq1, j, p1, p0, q0, q1, thresh);
     }
-    int p2 = q[-3 * step], q2 = q[2 * step];
-    if (av1enc_lf_abs(p2 - p1) > limit || av1enc_lf_abs(q2 - q1) > limit) {
-        return;
+}
+
+/* AV1 Section 7.14 Luma TX_16X16 14-sample deblock spans (vertical & horizontal). */
+static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_span14_v(
+    uint8_t *q, int stride, unsigned count, int limit, int blimit, int thresh)
+{
+    for (unsigned j = 0u; j < count; ++j, q += stride) {
+        int p0 = q[-1], q0 = q[0];
+        int d0 = av1enc_lf_abs(p0 - q0);
+        if ((d0 << 1) > blimit) continue;
+        int p1 = q[-2], q1 = q[1];
+        if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
+            (d0 << 1) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        int p3 = q[-4], p2 = q[-3], q2 = q[2], q3 = q[3];
+        if (av1enc_lf_abs(p3 - p2) > limit || av1enc_lf_abs(p2 - p1) > limit ||
+            av1enc_lf_abs(q2 - q1) > limit || av1enc_lf_abs(q3 - q2) > limit) continue;
+        if (av1enc_lf_abs(p1 - p0) <= 1 && av1enc_lf_abs(p2 - p0) <= 1 && av1enc_lf_abs(p3 - p0) <= 1 &&
+            av1enc_lf_abs(q1 - q0) <= 1 && av1enc_lf_abs(q2 - q0) <= 1 && av1enc_lf_abs(q3 - q0) <= 1) {
+            int p6 = q[-7], p5 = q[-6], p4 = q[-5];
+            int q4 = q[ 4], q5 = q[ 5], q6 = q[ 6];
+            if (av1enc_lf_abs(p4 - p0) <= 1 && av1enc_lf_abs(p5 - p0) <= 1 && av1enc_lf_abs(p6 - p0) <= 1 &&
+                av1enc_lf_abs(q4 - q0) <= 1 && av1enc_lf_abs(q5 - q0) <= 1 && av1enc_lf_abs(q6 - q0) <= 1) {
+                int s[14] = { p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6 };
+                int box = 6 * p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0;
+                for (int k = -6; k < 6; ++k) {
+                    int idx = k + 7;
+                    int sum = box + s[idx] + s[idx - 1] + s[idx + 1];
+                    q[k] = (uint8_t)((sum + 8) >> 4);
+                    int add_i = idx + 7; if (add_i > 13) add_i = 13;
+                    int sub_i = idx - 6; if (sub_i < 0) sub_i = 0;
+                    box += s[add_i] - s[sub_i];
+                }
+                continue;
+            }
+            q[-3] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+            q[-2] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+            q[-1] = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+            q[ 0] = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+            q[ 1] = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
+            q[ 2] = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
+            continue;
+        }
+        av1enc_lf_narrow4_v(q, p1, p0, q0, q1, thresh);
     }
-    if (av1enc_lf_abs(p1 - p0) <= 1 && av1enc_lf_abs(p2 - p0) <= 1 &&
-        av1enc_lf_abs(q1 - q0) <= 1 && av1enc_lf_abs(q2 - q0) <= 1) {
-        q[-2 * step] = (uint8_t)((3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3);
-        q[-step]     = (uint8_t)((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
-        q[0]         = (uint8_t)((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
-        q[step]      = (uint8_t)((p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3);
-        return;
+}
+
+static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_span14_h(
+    uint8_t *rq0, int stride, unsigned count, int limit, int blimit, int thresh)
+{
+    uint8_t *rp0 = rq0 - stride, *rp1 = rp0 - stride, *rq1 = rq0 + stride;
+    for (unsigned j = 0u; j < count; ++j) {
+        int p0 = rp0[j], q0 = rq0[j];
+        int d0 = av1enc_lf_abs(p0 - q0);
+        if ((d0 << 1) > blimit) continue;
+        int p1 = rp1[j], q1 = rq1[j];
+        if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
+            (d0 << 1) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        uint8_t *rp2 = rp1 - stride, *rp3 = rp2 - stride, *rq2 = rq1 + stride, *rq3 = rq2 + stride;
+        int p3 = rp3[j], p2 = rp2[j], q2 = rq2[j], q3 = rq3[j];
+        if (av1enc_lf_abs(p3 - p2) > limit || av1enc_lf_abs(p2 - p1) > limit ||
+            av1enc_lf_abs(q2 - q1) > limit || av1enc_lf_abs(q3 - q2) > limit) continue;
+        if (av1enc_lf_abs(p1 - p0) <= 1 && av1enc_lf_abs(p2 - p0) <= 1 && av1enc_lf_abs(p3 - p0) <= 1 &&
+            av1enc_lf_abs(q1 - q0) <= 1 && av1enc_lf_abs(q2 - q0) <= 1 && av1enc_lf_abs(q3 - q0) <= 1) {
+            uint8_t *rp4 = rp3 - stride, *rp5 = rp4 - stride, *rp6 = rp5 - stride;
+            uint8_t *rq4 = rq3 + stride, *rq5 = rq4 + stride, *rq6 = rq5 + stride;
+            int p6 = rp6[j], p5 = rp5[j], p4 = rp4[j];
+            int q4 = rq4[j], q5 = rq5[j], q6 = rq6[j];
+            if (av1enc_lf_abs(p4 - p0) <= 1 && av1enc_lf_abs(p5 - p0) <= 1 && av1enc_lf_abs(p6 - p0) <= 1 &&
+                av1enc_lf_abs(q4 - q0) <= 1 && av1enc_lf_abs(q5 - q0) <= 1 && av1enc_lf_abs(q6 - q0) <= 1) {
+                int s[14] = { p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6 };
+                uint8_t *dst[12] = { rp5, rp4, rp3, rp2, rp1, rp0, rq0, rq1, rq2, rq3, rq4, rq5 };
+                int box = 6 * p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0;
+                for (int k = 0; k < 12; ++k) {
+                    int idx = k + 1;
+                    int sum = box + s[idx] + s[idx - 1] + s[idx + 1];
+                    dst[k][j] = (uint8_t)((sum + 8) >> 4);
+                    int add_i = idx + 7; if (add_i > 13) add_i = 13;
+                    int sub_i = idx - 6; if (sub_i < 0) sub_i = 0;
+                    box += s[add_i] - s[sub_i];
+                }
+                continue;
+            }
+            rp2[j] = (uint8_t)((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+            rp1[j] = (uint8_t)((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+            rp0[j] = (uint8_t)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+            rq0[j] = (uint8_t)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+            rq1[j] = (uint8_t)((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
+            rq2[j] = (uint8_t)((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
+            continue;
+        }
+        av1enc_lf_narrow4_h(rp1, rp0, rq0, rq1, j, p1, p0, q0, q1, thresh);
     }
-    av1enc_lf_narrow4(q, step, p1, p0, q0, q1, thresh);
+}
+
+/* AV1 Section 7.14 Chroma TX_8X8 6-sample & TX_4X4 4-sample deblock spans. */
+static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_span6_v(
+    uint8_t *q, int stride, unsigned count, int limit, int blimit, int thresh)
+{
+    for (unsigned j = 0u; j < count; ++j, q += stride) {
+        int p0 = q[-1], q0 = q[0];
+        int d0 = av1enc_lf_abs(p0 - q0);
+        if ((d0 << 1) > blimit) continue;
+        int p1 = q[-2], q1 = q[1];
+        if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
+            (d0 << 1) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        int p2 = q[-3], q2 = q[2];
+        if (av1enc_lf_abs(p2 - p1) > limit || av1enc_lf_abs(q2 - q1) > limit) continue;
+        if (av1enc_lf_abs(p1 - p0) <= 1 && av1enc_lf_abs(p2 - p0) <= 1 &&
+            av1enc_lf_abs(q1 - q0) <= 1 && av1enc_lf_abs(q2 - q0) <= 1) {
+            q[-2] = (uint8_t)((3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3);
+            q[-1] = (uint8_t)((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+            q[ 0] = (uint8_t)((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+            q[ 1] = (uint8_t)((p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3);
+            continue;
+        }
+        av1enc_lf_narrow4_v(q, p1, p0, q0, q1, thresh);
+    }
+}
+
+static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_span6_h(
+    uint8_t *rq0, int stride, unsigned count, int limit, int blimit, int thresh)
+{
+    uint8_t *rp0 = rq0 - stride, *rp1 = rp0 - stride, *rp2 = rp1 - stride;
+    uint8_t *rq1 = rq0 + stride, *rq2 = rq1 + stride;
+    for (unsigned j = 0u; j < count; ++j) {
+        int p0 = rp0[j], q0 = rq0[j];
+        int d0 = av1enc_lf_abs(p0 - q0);
+        if ((d0 << 1) > blimit) continue;
+        int p1 = rp1[j], q1 = rq1[j];
+        if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
+            (d0 << 1) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        int p2 = rp2[j], q2 = rq2[j];
+        if (av1enc_lf_abs(p2 - p1) > limit || av1enc_lf_abs(q2 - q1) > limit) continue;
+        if (av1enc_lf_abs(p1 - p0) <= 1 && av1enc_lf_abs(p2 - p0) <= 1 &&
+            av1enc_lf_abs(q1 - q0) <= 1 && av1enc_lf_abs(q2 - q0) <= 1) {
+            rp1[j] = (uint8_t)((3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3);
+            rp0[j] = (uint8_t)((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+            rq0[j] = (uint8_t)((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+            rq1[j] = (uint8_t)((p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3);
+            continue;
+        }
+        av1enc_lf_narrow4_h(rp1, rp0, rq0, rq1, j, p1, p0, q0, q1, thresh);
+    }
+}
+
+static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_span4_v(
+    uint8_t *q, int stride, unsigned count, int limit, int blimit, int thresh)
+{
+    for (unsigned j = 0u; j < count; ++j, q += stride) {
+        int p0 = q[-1], q0 = q[0];
+        int d0 = av1enc_lf_abs(p0 - q0);
+        if ((d0 << 1) > blimit) continue;
+        int p1 = q[-2], q1 = q[1];
+        if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
+            (d0 << 1) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        av1enc_lf_narrow4_v(q, p1, p0, q0, q1, thresh);
+    }
+}
+
+static __attribute__((noinline, unused, AV1_LF_OPT)) void av1enc_lf_span4_h(
+    uint8_t *rq0, int stride, unsigned count, int limit, int blimit, int thresh)
+{
+    uint8_t *rp0 = rq0 - stride, *rp1 = rp0 - stride, *rq1 = rq0 + stride;
+    for (unsigned j = 0u; j < count; ++j) {
+        int p0 = rp0[j], q0 = rq0[j];
+        int d0 = av1enc_lf_abs(p0 - q0);
+        if ((d0 << 1) > blimit) continue;
+        int p1 = rp1[j], q1 = rq1[j];
+        if (av1enc_lf_abs(p1 - p0) > limit || av1enc_lf_abs(q1 - q0) > limit ||
+            (d0 << 1) + (av1enc_lf_abs(p1 - q1) >> 1) > blimit) continue;
+        av1enc_lf_narrow4_h(rp1, rp0, rq0, rq1, j, p1, p0, q0, q1, thresh);
+    }
+}
+
+static inline void av1enc_lf_filter8_1d(uint8_t *q, int step, int limit, int blimit, int thresh) {
+    if (step == 1) av1enc_lf_span8_v(q, 1, 1u, limit, blimit, thresh);
+    else av1enc_lf_span8_h(q, step, 1u, limit, blimit, thresh);
+}
+
+static inline void av1enc_lf_filter14_1d(uint8_t *q, int step, int limit, int blimit, int thresh) {
+    if (step == 1) av1enc_lf_span14_v(q, 1, 1u, limit, blimit, thresh);
+    else av1enc_lf_span14_h(q, step, 1u, limit, blimit, thresh);
+}
+
+static inline void av1enc_lf_filter6_1d(uint8_t *q, int step, int limit, int blimit, int thresh) {
+    if (step == 1) av1enc_lf_span6_v(q, 1, 1u, limit, blimit, thresh);
+    else av1enc_lf_span6_h(q, step, 1u, limit, blimit, thresh);
 }
 #endif /* AV1ENC_NO_LF_FILTERS */
 

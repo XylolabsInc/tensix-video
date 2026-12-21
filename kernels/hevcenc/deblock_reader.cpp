@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+#pragma GCC optimize("O2")
 #include "noc.hpp"
 #include "hevc_deblock.hpp"
 
@@ -44,6 +45,10 @@ inline bool wait_l1_flag(volatile tt_l1_ptr uint32_t *flag, uint32_t m0, uint32_
 inline void filter_ctu_row_v(uint8_t *cur_y, uint8_t *cur_u, uint8_t *cur_v,
                              const DeblockMeta *meta, unsigned cols,
                              int sy, int su, int sv, int qp, bool do_luma, bool do_chroma) {
+    const int beta = hevc_beta_tbl[clamp_int(qp, 0, 51)];
+    const int tc1 = hevc_tc_tbl[clamp_int(qp, 0, 53)];
+    const int tc2 = hevc_tc_tbl[clamp_int(qp + 2, 0, 53)];
+    const int tc_c = do_chroma ? hevc_tc_tbl[clamp_int(chroma_qp(qp) + 2, 0, 53)] : 0;
     for (unsigned cx = 0; cx < cols; ++cx) {
         const DeblockMeta &cur = meta[cx];
         if (cx > 0) {
@@ -51,19 +56,21 @@ inline void filter_ctu_row_v(uint8_t *cur_y, uint8_t *cur_u, uint8_t *cur_v,
             const unsigned bs_top = hevc_bs_edge(left, 1, cur, 0, true);
             const unsigned bs_bot = hevc_bs_edge(left, 3, cur, 2, true);
             if (bs_top) {
-                deblock_luma_4(cur_y + 0 * sy + int(cx) * 16, 1, sy, qp, bs_top);
-                deblock_luma_4(cur_y + 4 * sy + int(cx) * 16, 1, sy, qp, bs_top);
-                if (bs_top == 2u && do_chroma) {
-                    deblock_chroma_4(cur_u + 0 * su + int(cx) * 8, 1, su, qp, 2u);
-                    deblock_chroma_4(cur_v + 0 * sv + int(cx) * 8, 1, sv, qp, 2u);
+                const int tc = (bs_top == 2u) ? tc2 : tc1;
+                deblock_luma_4_v(cur_y + 0 * sy + int(cx) * 16, sy, beta, tc);
+                deblock_luma_4_v(cur_y + 4 * sy + int(cx) * 16, sy, beta, tc);
+                if (bs_top == 2u && tc_c) {
+                    deblock_chroma_4_v(cur_u + 0 * su + int(cx) * 8, su, tc_c);
+                    deblock_chroma_4_v(cur_v + 0 * sv + int(cx) * 8, sv, tc_c);
                 }
             }
             if (bs_bot) {
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16, 1, sy, qp, bs_bot);
-                deblock_luma_4(cur_y + 12 * sy + int(cx) * 16, 1, sy, qp, bs_bot);
-                if (bs_bot == 2u && do_chroma) {
-                    deblock_chroma_4(cur_u + 4 * su + int(cx) * 8, 1, su, qp, 2u);
-                    deblock_chroma_4(cur_v + 4 * sv + int(cx) * 8, 1, sv, qp, 2u);
+                const int tc = (bs_bot == 2u) ? tc2 : tc1;
+                deblock_luma_4_v(cur_y + 8 * sy + int(cx) * 16, sy, beta, tc);
+                deblock_luma_4_v(cur_y + 12 * sy + int(cx) * 16, sy, beta, tc);
+                if (bs_bot == 2u && tc_c) {
+                    deblock_chroma_4_v(cur_u + 4 * su + int(cx) * 8, su, tc_c);
+                    deblock_chroma_4_v(cur_v + 4 * sv + int(cx) * 8, sv, tc_c);
                 }
             }
         }
@@ -72,12 +79,14 @@ inline void filter_ctu_row_v(uint8_t *cur_y, uint8_t *cur_u, uint8_t *cur_v,
             const unsigned bs_top = hevc_bs_edge(cur, 0, cur, 1, v_pu);
             const unsigned bs_bot = hevc_bs_edge(cur, 2, cur, 3, v_pu);
             if (bs_top) {
-                deblock_luma_4(cur_y + 0 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_top);
-                deblock_luma_4(cur_y + 4 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_top);
+                const int tc = (bs_top == 2u) ? tc2 : tc1;
+                deblock_luma_4_v(cur_y + 0 * sy + int(cx) * 16 + 8, sy, beta, tc);
+                deblock_luma_4_v(cur_y + 4 * sy + int(cx) * 16 + 8, sy, beta, tc);
             }
             if (bs_bot) {
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_bot);
-                deblock_luma_4(cur_y + 12 * sy + int(cx) * 16 + 8, 1, sy, qp, bs_bot);
+                const int tc = (bs_bot == 2u) ? tc2 : tc1;
+                deblock_luma_4_v(cur_y + 8 * sy + int(cx) * 16 + 8, sy, beta, tc);
+                deblock_luma_4_v(cur_y + 12 * sy + int(cx) * 16 + 8, sy, beta, tc);
             }
         }
     }
@@ -86,6 +95,10 @@ inline void filter_ctu_row_v(uint8_t *cur_y, uint8_t *cur_u, uint8_t *cur_v,
 inline void filter_ctu_row_h(const DeblockScratch &ds, uint8_t *cur_y, uint8_t *cur_u, uint8_t *cur_v,
                              unsigned cy, unsigned rows, unsigned cols,
                              int sy, int su, int sv, int qp, bool do_luma, bool do_chroma) {
+    const int beta = hevc_beta_tbl[clamp_int(qp, 0, 51)];
+    const int tc1 = hevc_tc_tbl[clamp_int(qp, 0, 53)];
+    const int tc2 = hevc_tc_tbl[clamp_int(qp + 2, 0, 53)];
+    const int tc_c = do_chroma ? hevc_tc_tbl[clamp_int(chroma_qp(qp) + 2, 0, 53)] : 0;
     for (unsigned cx = 0; cx < cols; ++cx) {
         const DeblockMeta &cur = ds.meta_row[1][cx];
         if (cy > 0) {
@@ -93,19 +106,21 @@ inline void filter_ctu_row_h(const DeblockScratch &ds, uint8_t *cur_y, uint8_t *
             const unsigned bs_l = hevc_bs_edge(above, 2, cur, 0, true);
             const unsigned bs_r = hevc_bs_edge(above, 3, cur, 1, true);
             if (bs_l) {
-                deblock_luma_4(cur_y + int(cx) * 16 + 0, sy, 1, qp, bs_l);
-                deblock_luma_4(cur_y + int(cx) * 16 + 4, sy, 1, qp, bs_l);
-                if (bs_l == 2u && do_chroma) {
-                    deblock_chroma_4(cur_u + int(cx) * 8 + 0, su, 1, qp, 2u);
-                    deblock_chroma_4(cur_v + int(cx) * 8 + 0, sv, 1, qp, 2u);
+                const int tc = (bs_l == 2u) ? tc2 : tc1;
+                deblock_luma_4_h(cur_y + int(cx) * 16 + 0, sy, beta, tc);
+                deblock_luma_4_h(cur_y + int(cx) * 16 + 4, sy, beta, tc);
+                if (bs_l == 2u && tc_c) {
+                    deblock_chroma_4_h(cur_u + int(cx) * 8 + 0, su, tc_c);
+                    deblock_chroma_4_h(cur_v + int(cx) * 8 + 0, sv, tc_c);
                 }
             }
             if (bs_r) {
-                deblock_luma_4(cur_y + int(cx) * 16 + 8, sy, 1, qp, bs_r);
-                deblock_luma_4(cur_y + int(cx) * 16 + 12, sy, 1, qp, bs_r);
-                if (bs_r == 2u && do_chroma) {
-                    deblock_chroma_4(cur_u + int(cx) * 8 + 4, su, 1, qp, 2u);
-                    deblock_chroma_4(cur_v + int(cx) * 8 + 4, sv, 1, qp, 2u);
+                const int tc = (bs_r == 2u) ? tc2 : tc1;
+                deblock_luma_4_h(cur_y + int(cx) * 16 + 8, sy, beta, tc);
+                deblock_luma_4_h(cur_y + int(cx) * 16 + 12, sy, beta, tc);
+                if (bs_r == 2u && tc_c) {
+                    deblock_chroma_4_h(cur_u + int(cx) * 8 + 4, su, tc_c);
+                    deblock_chroma_4_h(cur_v + int(cx) * 8 + 4, sv, tc_c);
                 }
             }
         }
@@ -114,12 +129,14 @@ inline void filter_ctu_row_h(const DeblockScratch &ds, uint8_t *cur_y, uint8_t *
             const unsigned bs_l = hevc_bs_edge(cur, 0, cur, 2, h_pu);
             const unsigned bs_r = hevc_bs_edge(cur, 1, cur, 3, h_pu);
             if (bs_l) {
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 0, sy, 1, qp, bs_l);
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 4, sy, 1, qp, bs_l);
+                const int tc = (bs_l == 2u) ? tc2 : tc1;
+                deblock_luma_4_h(cur_y + 8 * sy + int(cx) * 16 + 0, sy, beta, tc);
+                deblock_luma_4_h(cur_y + 8 * sy + int(cx) * 16 + 4, sy, beta, tc);
             }
             if (bs_r) {
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 8, sy, 1, qp, bs_r);
-                deblock_luma_4(cur_y + 8 * sy + int(cx) * 16 + 12, sy, 1, qp, bs_r);
+                const int tc = (bs_r == 2u) ? tc2 : tc1;
+                deblock_luma_4_h(cur_y + 8 * sy + int(cx) * 16 + 8, sy, beta, tc);
+                deblock_luma_4_h(cur_y + 8 * sy + int(cx) * 16 + 12, sy, beta, tc);
             }
         }
         if (cy + 1 < rows) {
@@ -127,19 +144,21 @@ inline void filter_ctu_row_h(const DeblockScratch &ds, uint8_t *cur_y, uint8_t *
             const unsigned bs_l = hevc_bs_edge(cur, 2, below, 0, true);
             const unsigned bs_r = hevc_bs_edge(cur, 3, below, 1, true);
             if (bs_l) {
-                deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 0, sy, 1, qp, bs_l);
-                deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 4, sy, 1, qp, bs_l);
-                if (bs_l == 2u && do_chroma) {
-                    deblock_chroma_4(cur_u + 8 * su + int(cx) * 8 + 0, su, 1, qp, 2u);
-                    deblock_chroma_4(cur_v + 8 * sv + int(cx) * 8 + 0, sv, 1, qp, 2u);
+                const int tc = (bs_l == 2u) ? tc2 : tc1;
+                deblock_luma_4_h(cur_y + 16 * sy + int(cx) * 16 + 0, sy, beta, tc);
+                deblock_luma_4_h(cur_y + 16 * sy + int(cx) * 16 + 4, sy, beta, tc);
+                if (bs_l == 2u && tc_c) {
+                    deblock_chroma_4_h(cur_u + 8 * su + int(cx) * 8 + 0, su, tc_c);
+                    deblock_chroma_4_h(cur_v + 8 * sv + int(cx) * 8 + 0, sv, tc_c);
                 }
             }
             if (bs_r) {
-                deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 8, sy, 1, qp, bs_r);
-                deblock_luma_4(cur_y + 16 * sy + int(cx) * 16 + 12, sy, 1, qp, bs_r);
-                if (bs_r == 2u && do_chroma) {
-                    deblock_chroma_4(cur_u + 8 * su + int(cx) * 8 + 4, su, 1, qp, 2u);
-                    deblock_chroma_4(cur_v + 8 * sv + int(cx) * 8 + 4, sv, 1, qp, 2u);
+                const int tc = (bs_r == 2u) ? tc2 : tc1;
+                deblock_luma_4_h(cur_y + 16 * sy + int(cx) * 16 + 8, sy, beta, tc);
+                deblock_luma_4_h(cur_y + 16 * sy + int(cx) * 16 + 12, sy, beta, tc);
+                if (bs_r == 2u && tc_c) {
+                    deblock_chroma_4_h(cur_u + 8 * su + int(cx) * 8 + 4, su, tc_c);
+                    deblock_chroma_4_h(cur_v + 8 * sv + int(cx) * 8 + 4, sv, tc_c);
                 }
             }
         }

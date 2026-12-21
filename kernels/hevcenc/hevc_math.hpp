@@ -135,13 +135,15 @@ inline HevcRdoqParams make_hevc_rdoq_params(unsigned side, int qp, bool is_inter
 __attribute__((noinline, optimize("O2")))
 inline unsigned hevc_rdoq_quant_dequant_fast(const int *coeff, int16_t *level, int32_t *deq,
                                              unsigned side, const HevcRdoqParams &p,
-                                             unsigned cg_mask = 0xfu) {
+                                             unsigned cg_mask = 0xfu,
+                                             uint32_t *out_bits = nullptr) {
     static constexpr uint8_t diag4[16] = {
         0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15
     };
     static constexpr uint8_t cg_order[4] = {0, 2, 1, 3};
 
     unsigned nz = 0;
+    uint32_t bits = 0;
     int last_pos_rank = -1;
     const unsigned n_cg = (side == 8) ? 4u : 1u;
     for (int cg_i = int(n_cg) - 1; cg_i >= 0; --cg_i) {
@@ -187,12 +189,19 @@ inline unsigned hevc_rdoq_quant_dequant_fast(const int *coeff, int16_t *level, i
                 deq[idx] = (side == 8) ? hevc_dequant_8x8(slv, p.ds, p.q_div)
                                        : hevc_dequant_4x4(slv, p.ds, p.q_div);
                 ++nz;
+                if (out_bits) {
+                    const unsigned a = unsigned(lv);
+                    if (a == 1u) bits += 3u;
+                    else if (a == 2u) bits += 5u;
+                    else bits += 5u + 2u * (32u - unsigned(__builtin_clz(a - 2u)));
+                }
             } else {
                 level[idx] = 0;
                 deq[idx] = 0;
             }
         }
     }
+    if (out_bits) *out_bits = nz ? (bits + 5u) : 1u;
     return nz;
 }
 
@@ -403,17 +412,56 @@ struct ScalarMath {
         nz1 = tx_quant_inv_4x4(res1, lv1, rec1, qp, false, is_inter);
     }
 
+    static inline uint32_t coeff_bits_u(const int16_t *lv, unsigned n) {
+        uint32_t bits = 0;
+        unsigned nz = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            const int v = lv[i];
+            if (!v) continue;
+            ++nz;
+            const unsigned a = unsigned(v < 0 ? -v : v);
+            if (a == 1u) bits += 3u;
+            else if (a == 2u) bits += 5u;
+            else bits += 5u + 2u * (32u - unsigned(__builtin_clz(a - 2u)));
+        }
+        return nz ? (bits + 5u) : 1u;
+    }
+
     void tx_quant_inv_4x4_batch8(const int16_t res[8][16], int16_t lv[8][16], int16_t rec[8][16],
-                                 unsigned nz[8], int qp, bool is_inter = false) const {
-        for (unsigned k = 0; k < 8; ++k)
+                                 unsigned nz[8], int qp, bool is_inter = false,
+                                 uint8_t active_mask = 0xffu, uint32_t *out_bits = nullptr) const {
+        for (unsigned k = 0; k < 8; ++k) {
+            if (!((active_mask >> k) & 1u)) {
+                nz[k] = 0;
+                if (out_bits) out_bits[k] = 1u;
+                continue;
+            }
             nz[k] = tx_quant_inv_4x4(res[k], lv[k], rec[k], qp, false, is_inter);
+            if (out_bits) out_bits[k] = nz[k] ? coeff_bits_u(lv[k], 16) : 1u;
+        }
     }
 
     void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
                                unsigned nz[4], int qp, bool is_inter = false,
-                               unsigned active_mask = 0xfu) const {
-        for (unsigned q = 0; q < 4; ++q)
-            nz[q] = (active_mask & (1u << q)) ? tx_quant_inv_8x8(res[q], lv[q], rec[q], qp, is_inter) : 0u;
+                               unsigned active_mask = 0xfu,
+                               const uint32_t *y_sse0 = nullptr, uint32_t lam_q = 0,
+                               uint32_t *out_bits = nullptr) const {
+        for (unsigned q = 0; q < 4; ++q) {
+            if (!(active_mask & (1u << q))) {
+                nz[q] = 0u;
+                if (out_bits) out_bits[q] = 1u;
+                continue;
+            }
+            const unsigned cnz = tx_quant_inv_8x8(res[q], lv[q], rec[q], qp, is_inter);
+            const uint32_t tb = cnz ? coeff_bits_u(lv[q], 64) : 1u;
+            if (cnz && y_sse0 && (y_sse0[q] + lam_q <= lam_q * tb)) {
+                nz[q] = 0u;
+                if (out_bits) out_bits[q] = 1u;
+            } else {
+                nz[q] = cnz;
+                if (out_bits) out_bits[q] = tb;
+            }
+        }
     }
 
     __attribute__((noinline, HEVC_I_OPT))

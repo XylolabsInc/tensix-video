@@ -185,18 +185,62 @@ static __attribute__((noinline, optimize("O2"))) void av1v3_scan(
     int end = horiz ? (c1 - col) : (r1 - row);
     if (span < end) end = span;
     if (16 < end) end = 16;
+    if (end <= 0) return;
     int remote = offset < -1;
-    if (horiz) { row += offset + (remote ? (row & 1) : 0); if (remote) col += 1 - (col & 1); }
-    else       { col += offset + (remote ? (col & 1) : 0); if (remote) row += 1 - (row & 1); }
-    for (int i = 0; i < end;) {
-        const Av1V3Mi8 *m = av1v3_nb_get(w, r0, c0, r1, c1, row + (horiz ? 0 : i), col + (horiz ? i : 0));
-        if (!m) break;
-        int mdim = (int)av1v3_mi_dim(av1v3_bsize_dec(m->bsize));
-        int step = span < mdim ? span : mdim;
-        int min_s = span >= 16 ? 4 : (remote ? 2 : 1);
-        if (step < min_s) step = min_s;
-        av1v3_spatial_cand(st, m, (uint32_t)(2 * step), allow_hp);
-        i += step;
+    int min_s = span >= 16 ? 4 : (remote ? 2 : 1);
+    if (horiz) {
+        row += offset + (remote ? (row & 1) : 0);
+        if (remote) col += 1 - (col & 1);
+        if (row < r0 || row >= r1) return;
+        int dr = (row >> 1) - w->sby * 8;
+        if (dr < -3 || dr >= 8) return;
+        const Av1V3Mi8 *row_ptr = (dr >= 0) ? w->cur[dr] : (w->has_abv ? w->abv[dr + 3] : 0);
+        const Av1V3Mi8 *lft_ptr = (dr >= 0 && w->has_lft) ? w->lft[dr] : ((dr < 0 && w->has_al) ? w->al[dr + 3] : 0);
+        const int sbx8 = w->sbx * 8;
+        for (int i = 0; i < end;) {
+            int ci = col + i;
+            if (ci < c0 || ci >= c1) break;
+            int dc = (ci >> 1) - sbx8;
+            const Av1V3Mi8 *m = 0;
+            if ((unsigned)dc < 8u) {
+                if (row_ptr) m = &row_ptr[dc];
+            } else if (dc < 0 && dc >= -3) {
+                if (lft_ptr) m = &lft_ptr[dc + 3];
+            } else if (dr == -1 && dc == 8 && w->has_ar) {
+                m = &w->ar;
+            }
+            if (!m || !m->bsize) break;
+            int mdim = (int)av1v3_mi_dim(av1v3_bsize_dec(m->bsize));
+            int step = span < mdim ? span : mdim;
+            if (step < min_s) step = min_s;
+            av1v3_spatial_cand(st, m, (uint32_t)(2 * step), allow_hp);
+            i += step;
+        }
+    } else {
+        col += offset + (remote ? (col & 1) : 0);
+        if (remote) row += 1 - (row & 1);
+        if (col < c0 || col >= c1) return;
+        int dc = (col >> 1) - w->sbx * 8;
+        if (dc < -3 || dc >= 8) return;
+        if (dc < 0 && !w->has_lft && !w->has_al) return;
+        const int sby8 = w->sby * 8;
+        for (int i = 0; i < end;) {
+            int ri = row + i;
+            if (ri < r0 || ri >= r1) break;
+            int dr = (ri >> 1) - sby8;
+            const Av1V3Mi8 *m = 0;
+            if ((unsigned)dr < 8u) {
+                m = (dc >= 0) ? &w->cur[dr][dc] : (w->has_lft ? &w->lft[dr][dc + 3] : 0);
+            } else if (dr < 0 && dr >= -3) {
+                m = (dc >= 0) ? (w->has_abv ? &w->abv[dr + 3][dc] : 0) : (w->has_al ? &w->al[dr + 3][dc + 3] : 0);
+            }
+            if (!m || !m->bsize) break;
+            int mdim = (int)av1v3_mi_dim(av1v3_bsize_dec(m->bsize));
+            int step = span < mdim ? span : mdim;
+            if (step < min_s) step = min_s;
+            av1v3_spatial_cand(st, m, (uint32_t)(2 * step), allow_hp);
+            i += step;
+        }
     }
 }
 

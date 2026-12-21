@@ -1624,19 +1624,39 @@ inline void search_part_mv(const uint8_t *src_mb, const RefView &ref,
             return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
         }
         const uint8_t *base = ref.y + (oy + iy) * S + (ox + ix);
-        const int wx0 = 4 - fx, wx1 = fx, wy0 = 4 - fy, wy1 = fy;
-        const int w00 = wx0 * wy0, w01 = wx1 * wy0, w10 = wx0 * wy1, w11 = wx1 * wy1;
         unsigned s = 0;
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *sr = src + y * 16;
-            const uint8_t *r0 = base + y * S;
-            const uint8_t *r1 = r0 + S;
-            for (int x = 0; x < rw; ++x) {
-                const int p = (w00 * int(r0[x]) + w01 * int(r0[x + 1]) +
-                               w10 * int(r1[x]) + w11 * int(r1[x + 1]) + 8) >> 4;
-                s += abs_diff_u8(sr[x], p);
+        if (fy == 0) {
+            const int wx0 = 4 - fx, wx1 = fx;
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src + y * 16, *r0 = base + y * S;
+                int a0 = r0[0];
+                for (int x = 0; x < rw; ++x) {
+                    const int a1 = r0[x + 1];
+                    s += abs_diff_u8(sr[x], (wx0 * a0 + wx1 * a1 + 2) >> 2);
+                    a0 = a1;
+                }
+                if (s >= lim) break;
             }
-            if (s >= lim) break;
+        } else if (fx == 0) {
+            const int wy0 = 4 - fy, wy1 = fy;
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
+                for (int x = 0; x < rw; ++x)
+                    s += abs_diff_u8(sr[x], (wy0 * int(r0[x]) + wy1 * int(r1[x]) + 2) >> 2);
+                if (s >= lim) break;
+            }
+        } else {
+            const int wx0 = 4 - fx, wx1 = fx, wy0 = 4 - fy, wy1 = fy;
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
+                int t0 = wy0 * int(r0[0]) + wy1 * int(r1[0]);
+                for (int x = 0; x < rw; ++x) {
+                    const int t1 = wy0 * int(r0[x + 1]) + wy1 * int(r1[x + 1]);
+                    s += abs_diff_u8(sr[x], (wx0 * t0 + wx1 * t1 + 8) >> 4);
+                    t0 = t1;
+                }
+                if (s >= lim) break;
+            }
         }
         return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
     };
@@ -1944,34 +1964,31 @@ inline void build_halfpel_cache(HalfPelCache &hc, const RefView &ref, int ix0, i
             }
         }
     }
-    // 3. Clipped vertical half-pel V (row-outer hoisted 6 row pointers, zero multiplies).
-    for (int r = hy_lo; r <= hy_hi; ++r) {
-        const uint8_t *r2 = base + r * S;
-        const uint8_t *r0 = r2 - 2 * S, *r1 = r2 - S;
-        const uint8_t *r3 = r2 + S, *r4 = r3 + S, *r5 = r4 + S;
-        uint8_t *Vdst = hc.V[r + 1];
-        for (int c = hx_lo; c <= vx_hi; ++c) {
-            const int s = six_tap_comb(int(r0[c]) + int(r5[c]),
-                                       int(r1[c]) + int(r4[c]),
-                                       int(r2[c]) + int(r3[c]));
-            Vdst[c + 1] = clip_u8((s + 16) >> 5);
+    // 3. Clipped vertical half-pel V (column-outer 6-reg sliding window, 1 load/px, zero multiplies).
+    for (int c = hx_lo; c <= vx_hi; ++c) {
+        const uint8_t *p = base + (hy_lo - 2) * S + c;
+        int a0 = p[0], a1 = p[S], a2 = p[2 * S], a3 = p[3 * S], a4 = p[4 * S];
+        const uint8_t *np = p + 5 * S;
+        uint8_t *vd = &hc.V[hy_lo + 1][c + 1];
+        for (int r = hy_lo; r <= hy_hi; ++r) {
+            const int a5 = *np; np += S;
+            *vd = clip_u8((six_tap_comb(a0 + a5, a1 + a4, a2 + a3) + 16) >> 5);
+            vd += 18;
+            a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
         }
     }
-    // 4. Clipped diagonal half-pel J (row-outer hoisted 6 hraw row pointers, zero multiplies).
-    for (int r = hy_lo; r <= hy_hi; ++r) {
-        const int16_t *r0 = hc.hraw[r + 1];
-        const int16_t *r1 = hc.hraw[r + 2];
-        const int16_t *r2 = hc.hraw[r + 3];
-        const int16_t *r3 = hc.hraw[r + 4];
-        const int16_t *r4 = hc.hraw[r + 5];
-        const int16_t *r5 = hc.hraw[r + 6];
-        uint8_t *Jdst = hc.J[r + 1];
-        for (int c = hx_lo; c <= hx_hi; ++c) {
-            const int ci = c + 1;
-            const int jsum = six_tap_comb(int(r0[ci]) + int(r5[ci]),
-                                          int(r1[ci]) + int(r4[ci]),
-                                          int(r2[ci]) + int(r3[ci]));
-            Jdst[ci] = clip_u8((jsum + 512) >> 10);
+    // 4. Clipped diagonal half-pel J (column-outer 6-reg sliding window on hraw, 1 load/px, zero multiplies).
+    for (int c = hx_lo; c <= hx_hi; ++c) {
+        const int ci = c + 1;
+        const int16_t *hp = &hc.hraw[hy_lo + 1][ci];
+        int t0 = hp[0], t1 = hp[17], t2 = hp[34], t3 = hp[51], t4 = hp[68];
+        const int16_t *nhp = hp + 85;
+        uint8_t *jd = &hc.J[hy_lo + 1][ci];
+        for (int r = hy_lo; r <= hy_hi; ++r) {
+            const int t5 = *nhp; nhp += 17;
+            *jd = clip_u8((six_tap_comb(t0 + t5, t1 + t4, t2 + t3) + 512) >> 10);
+            jd += 17;
+            t0 = t1; t1 = t2; t2 = t3; t3 = t4; t4 = t5;
         }
     }
 }
@@ -2437,33 +2454,39 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
     }
 
 
-    // Candidate 2b: P_L0_L0_16x8 and P_L0_L0_8x16 sub-MB partitions (gated on high residual)
+    // Candidate 2b: P_L0_L0_16x8 and P_L0_L0_8x16 sub-MB partitions (gated on high residual + exact early prune)
     if (out.mb_kind != mb_pskip && inter_sad_y > 768u) {
-        // Screen 16x8 and 8x16 by SATD+MV cost, encode only the winner if it beats 16x16 SATD!
-        const bool hp = hint && (hint->has_part != 0u);
-        int q0x_h, q0y_h, q1x_h, q1y_h, m0x_h, m0y_h, m1x_h, m1y_h;
-        unsigned s0_h, s1_h;
-        predict_mvp_16x8(mv_a, mv_b, mv_c, mv_d, 0, 0, 0, m0x_h, m0y_h);
-        search_part_mv(w.source, ref, 0, 0, 16, 8, m0x_h, m0y_h, best_qx, best_qy, qp, q0x_h, q0y_h, s0_h,
-                       hp, hp ? int(hint->ph0x) : 0, hp ? int(hint->ph0y) : 0);
-        predict_mvp_16x8(mv_a, mv_b, mv_c, mv_d, 1, q0x_h, q0y_h, m1x_h, m1y_h);
-        search_part_mv(w.source, ref, 0, 8, 16, 8, m1x_h, m1y_h, best_qx, best_qy, qp, q1x_h, q1y_h, s1_h,
-                       hp, hp ? int(hint->ph1x) : 0, hp ? int(hint->ph1y) : 0);
-
-        int q0x_v, q0y_v, q1x_v, q1y_v, m0x_v, m0y_v, m1x_v, m1y_v;
-        unsigned s0_v, s1_v;
-        predict_mvp_8x16(mv_a, mv_b, mv_c, mv_d, 0, 0, 0, m0x_v, m0y_v);
-        search_part_mv(w.source, ref, 0, 0, 8, 16, m0x_v, m0y_v, best_qx, best_qy, qp, q0x_v, q0y_v, s0_v,
-                       hp, hp ? int(hint->pv0x) : 0, hp ? int(hint->pv0y) : 0);
-        predict_mvp_8x16(mv_a, mv_b, mv_c, mv_d, 1, q0x_v, q0y_v, m1x_v, m1y_v);
-        search_part_mv(w.source, ref, 8, 0, 8, 16, m1x_v, m1y_v, best_qx, best_qy, qp, q1x_v, q1y_v, s1_v,
-                       hp, hp ? int(hint->pv1x) : 0, hp ? int(hint->pv1y) : 0);
-
-        const unsigned cost_h = (q0x_h == q1x_h && q0y_h == q1y_h) ? 0x3fffffffu : (s0_h + s1_h);
-        const unsigned cost_v = (q0x_v == q1x_v && q0y_v == q1y_v) ? 0x3fffffffu : (s0_v + s1_v);
         const unsigned mv_w = h264_sad_lambda[clamp_int(qp, 0, 51)];
         const unsigned satd_16 = satd_rect(w.source, 16, w.prediction, 16, 16, 16) +
                                  mv_w * (se_bits(best_qx - mvp_x) + se_bits(best_qy - mvp_y));
+        const bool hp = hint && (hint->has_part != 0u);
+        int q0x_h = 0, q0y_h = 0, q1x_h = 0, q1y_h = 0, m0x_h = 0, m0y_h = 0, m1x_h = 0, m1y_h = 0;
+        unsigned s0_h = 0, s1_h = 0;
+        unsigned cost_h = 0x3fffffffu;
+        predict_mvp_16x8(mv_a, mv_b, mv_c, mv_d, 0, 0, 0, m0x_h, m0y_h);
+        search_part_mv(w.source, ref, 0, 0, 16, 8, m0x_h, m0y_h, best_qx, best_qy, qp, q0x_h, q0y_h, s0_h,
+                       hp, hp ? int(hint->ph0x) : 0, hp ? int(hint->ph0y) : 0);
+        if (s0_h < satd_16) {
+            predict_mvp_16x8(mv_a, mv_b, mv_c, mv_d, 1, q0x_h, q0y_h, m1x_h, m1y_h);
+            search_part_mv(w.source, ref, 0, 8, 16, 8, m1x_h, m1y_h, best_qx, best_qy, qp, q1x_h, q1y_h, s1_h,
+                           hp, hp ? int(hint->ph1x) : 0, hp ? int(hint->ph1y) : 0);
+            cost_h = (q0x_h == q1x_h && q0y_h == q1y_h) ? 0x3fffffffu : (s0_h + s1_h);
+        }
+
+        const unsigned limit_v = (cost_h < satd_16) ? cost_h : satd_16;
+        int q0x_v = 0, q0y_v = 0, q1x_v = 0, q1y_v = 0, m0x_v = 0, m0y_v = 0, m1x_v = 0, m1y_v = 0;
+        unsigned s0_v = 0, s1_v = 0;
+        unsigned cost_v = 0x3fffffffu;
+        predict_mvp_8x16(mv_a, mv_b, mv_c, mv_d, 0, 0, 0, m0x_v, m0y_v);
+        search_part_mv(w.source, ref, 0, 0, 8, 16, m0x_v, m0y_v, best_qx, best_qy, qp, q0x_v, q0y_v, s0_v,
+                       hp, hp ? int(hint->pv0x) : 0, hp ? int(hint->pv0y) : 0);
+        if (s0_v < limit_v) {
+            predict_mvp_8x16(mv_a, mv_b, mv_c, mv_d, 1, q0x_v, q0y_v, m1x_v, m1y_v);
+            search_part_mv(w.source, ref, 8, 0, 8, 16, m1x_v, m1y_v, best_qx, best_qy, qp, q1x_v, q1y_v, s1_v,
+                           hp, hp ? int(hint->pv1x) : 0, hp ? int(hint->pv1y) : 0);
+            cost_v = (q0x_v == q1x_v && q0y_v == q1y_v) ? 0x3fffffffu : (s0_v + s1_v);
+        }
+
         const unsigned best_part_cost = cost_h <= cost_v ? cost_h : cost_v;
         const bool try_h = cost_h <= cost_v && best_part_cost < satd_16;
         const bool try_v = cost_v < cost_h && best_part_cost < satd_16;

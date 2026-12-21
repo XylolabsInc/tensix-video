@@ -1346,9 +1346,9 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void encode_sb_v3(
                         eval_b8_v3(ws, rec, is_inter, allow_hp, enable_subpel,
                                    mi_rows, mi_cols, tr0, tc0, tr1, tc1, sy0, sx0, sby, sbx, br * 2 + dy, bc * 2 + dx,
                                    dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, &ws->u.enc.c8);
-                        commit_b8(rec, &ws->nb, br * 2 + dy, bc * 2 + dx, &ws->u.enc.c8);
                         c8_tot += ws->u.enc.c8.cost;
                         if (c8_tot >= ws->u.enc.c16.cost) { b8_abort = true; break; }
+                        commit_b8(rec, &ws->nb, br * 2 + dy, bc * 2 + dx, &ws->u.enc.c8);
                     }
                     if (c8_tot < ws->u.enc.c16.cost) use_b8 = 1;
                 }

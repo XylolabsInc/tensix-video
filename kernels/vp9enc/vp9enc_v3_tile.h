@@ -231,8 +231,10 @@ static __attribute__((noinline, unused, optimize("O2"))) unsigned vp9v3_find_mv_
         if (i < 2) mode_sum += mode_weight[src->mode[idx]];
         if (src->ref[idx] == VP9V3_REF_LAST && count < 2u) {
             Vp9V3Mv nmv = { src->mv_row[idx], src->mv_col[idx] };
-            if (count == 0u || list[0].row != nmv.row || list[0].col != nmv.col)
+            if (count == 0u || list[0].row != nmv.row || list[0].col != nmv.col) {
                 list[count++] = nmv;
+                if (i >= 1 && count == 2u) break;
+            }
         }
     }
     if (use_prev_mvs && prev_mi && count < 2u) {
@@ -244,7 +246,6 @@ static __attribute__((noinline, unused, optimize("O2"))) unsigned vp9v3_find_mv_
         }
     }
     for (unsigned i = 0u; i < 2u; ++i) {
-        list[i] = vp9v3_clamp_mv(mi_rows, mi_cols, (unsigned)gr, (unsigned)gc, bh_mi, bw_mi, list[i], 128);
         out_base[i] = vp9v3_best_prec(mi_rows, mi_cols, (unsigned)gr, (unsigned)gc, bh_mi, bw_mi, allow_hp, list[i]);
     }
     return inter_ctx[mode_sum];
@@ -309,10 +310,13 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_h_block(
             const uint8_t *sr = src + r * src_stride;
             uint8_t *dr = dst + r * W;
             int a0 = sr[0], a1 = sr[1], a2 = sr[2], a3 = sr[3], a4 = sr[4], a5 = sr[5], a6 = sr[6];
-            for (unsigned c = 0u; c < W; ++c) {
+            for (unsigned c = 0u; c < W; c += 2u) {
                 int a7 = sr[c + 7u];
-                dr[c] = vp9v3_tap8_f4(a0, a1, a2, a3, a4, a5, a6, a7);
-                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+                dr[c + 0u] = vp9v3_tap8_f4(a0, a1, a2, a3, a4, a5, a6, a7);
+                a0 = sr[c + 8u];
+                dr[c + 1u] = vp9v3_tap8_f4(a1, a2, a3, a4, a5, a6, a7, a0);
+                int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
             }
         }
         return;
@@ -322,10 +326,13 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_h_block(
             const uint8_t *sr = src + r * src_stride;
             uint8_t *dr = dst + r * W;
             int a0 = sr[0], a1 = sr[1], a2 = sr[2], a3 = sr[3], a4 = sr[4], a5 = sr[5], a6 = sr[6];
-            for (unsigned c = 0u; c < W; ++c) {
+            for (unsigned c = 0u; c < W; c += 2u) {
                 int a7 = sr[c + 7u];
-                dr[c] = vp9v3_tap8_f12(a0, a1, a2, a3, a4, a5, a6, a7);
-                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+                dr[c + 0u] = vp9v3_tap8_f12(a0, a1, a2, a3, a4, a5, a6, a7);
+                a0 = sr[c + 8u];
+                dr[c + 1u] = vp9v3_tap8_f12(a1, a2, a3, a4, a5, a6, a7, a0);
+                int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
             }
         }
         return;
@@ -373,10 +380,13 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_v_block(
             int a4 = p[4u * src_stride], a5 = p[5u * src_stride], a6 = p[6u * src_stride];
             const uint8_t *np = p + 7u * src_stride;
             uint8_t *dp = dst + c;
-            for (unsigned r = 0u; r < H; ++r) {
+            for (unsigned r = 0u; r < H; r += 2u) {
                 int a7 = *np; np += src_stride;
                 *dp = vp9v3_tap8_f4(a0, a1, a2, a3, a4, a5, a6, a7); dp += W;
-                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+                a0 = *np; np += src_stride;
+                *dp = vp9v3_tap8_f4(a1, a2, a3, a4, a5, a6, a7, a0); dp += W;
+                int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
             }
         }
         return;
@@ -388,10 +398,13 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_v_block(
             int a4 = p[4u * src_stride], a5 = p[5u * src_stride], a6 = p[6u * src_stride];
             const uint8_t *np = p + 7u * src_stride;
             uint8_t *dp = dst + c;
-            for (unsigned r = 0u; r < H; ++r) {
+            for (unsigned r = 0u; r < H; r += 2u) {
                 int a7 = *np; np += src_stride;
                 *dp = vp9v3_tap8_f12(a0, a1, a2, a3, a4, a5, a6, a7); dp += W;
-                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6; a6 = a7;
+                a0 = *np; np += src_stride;
+                *dp = vp9v3_tap8_f12(a1, a2, a3, a4, a5, a6, a7, a0); dp += W;
+                int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
             }
         }
         return;

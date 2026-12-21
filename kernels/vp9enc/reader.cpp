@@ -689,7 +689,7 @@ static __attribute__((noinline, optimize("Os"))) void read_sb_ref_window(
     }
 }
 
-static inline uint32_t sse_rect_u8(const uint8_t *a, unsigned a_str, const uint8_t *b, unsigned b_str, unsigned N, uint32_t limit = ~0u) {
+static __attribute__((noinline, VP9_HOT_OPT)) uint32_t sse_rect_u8(const uint8_t *a, unsigned a_str, const uint8_t *b, unsigned b_str, unsigned N, uint32_t limit = ~0u) {
     uint32_t s = 0u;
     for (unsigned r = 0u; r < N; ++r) {
         const uint8_t *ar = a + r * a_str;
@@ -1431,9 +1431,9 @@ static __attribute__((noinline, VP9_HOT_OPT)) void encode_sb_v3(
                                     if (sbx * 8u + bx + dx >= mi_cols) continue;
                                     eval_b8_v3(ws, rec, abv_mi, lft_mi, al_mi, prev_mi, is_key, use_prev_mvs, allow_hp, enable_subpel,
                                                mi_rows, mi_cols, t_sbx0, t_sbx1, sbx, sby, bx + dx, by + dy, dc_q, ac_q, dc_rec, ac_rec, lambda, &ws->u.enc.c8);
-                                    commit_b8_v3(rec, &ws->u.enc.c8, bx + dx, by + dy);
                                     c8_tot += ws->u.enc.c8.cost;
                                     if (fit16 && c8_tot >= ws->u.enc.c16.cost) { b8_abort = true; break; }
+                                    commit_b8_v3(rec, &ws->u.enc.c8, bx + dx, by + dy);
                                 }
                             }
                             if (!fit16 || c8_tot < ws->u.enc.c16.cost) use_b8 = 1;

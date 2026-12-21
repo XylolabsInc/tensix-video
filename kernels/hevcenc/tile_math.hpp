@@ -52,7 +52,15 @@ struct TileMath {
     // 1-handshake fused 8-wide SFPU batch for 8 chroma 4x4 blocks (fwd DCT4 + deadzone Q/DQ + inv DCT4).
     __attribute__((noinline, HEVC_SLICE_OPT))
     void tx_quant_inv_4x4_batch8(const int16_t res[8][16], int16_t lv[8][16], int16_t rec[8][16],
-                                 unsigned nz[8], int qp, bool is_inter = false) const {
+                                 unsigned nz[8], int qp, bool is_inter = false,
+                                 uint8_t active_mask = 0xffu, uint32_t *out_bits = nullptr) const {
+        if (!active_mask) {
+            for (unsigned k = 0; k < 8; ++k) {
+                nz[k] = 0;
+                if (out_bits) out_bits[k] = 1u;
+            }
+            return;
+        }
         const int q_div = qp / 6;
         const int q_rem = qp % 6;
         const int32_t qs2 = int32_t(fwd_scale[q_rem]) << (8 - q_div);
@@ -62,6 +70,7 @@ struct TileMath {
 
         int32_t *__restrict__ t0 = reserve_input();
         for (unsigned k = 0; k < 8; ++k) {
+            if (!((active_mask >> k) & 1u)) continue;
             int32_t *__restrict__ p = t0 + k * 2;
             const int16_t *__restrict__ rk = res[k];
             for (unsigned r = 0; r < 4; ++r) {
@@ -74,18 +83,37 @@ struct TileMath {
         }
         const int32_t *__restrict__ out = run_op(op_fused_dct4_qdq);
 
+        auto acc_b = [](int32_t v, uint32_t &bits) {
+            if (!v) return;
+            const unsigned a = unsigned(v < 0 ? -v : v);
+            if (a == 1u) bits += 3u;
+            else if (a == 2u) bits += 5u;
+            else bits += 5u + 2u * (32u - unsigned(__builtin_clz(a - 2u)));
+        };
         for (unsigned k = 0; k < 8; ++k) {
+            if (!((active_mask >> k) & 1u)) {
+                nz[k] = 0;
+                if (out_bits) out_bits[k] = 1u;
+                continue;
+            }
             const int32_t *__restrict__ pl = out + 512 + k * 2;
             int16_t *__restrict__ lk = lv[k];
             unsigned cnz = 0;
+            uint32_t cbits = 0;
             for (unsigned r = 0; r < 4; ++r) {
                 const int32_t *__restrict__ pr = pl + r * 128;
                 int16_t *__restrict__ dr = lk + r * 4;
                 int32_t v0 = pr[0], v1 = pr[1], v2 = pr[64], v3 = pr[65];
                 dr[0] = int16_t(v0); dr[1] = int16_t(v1); dr[2] = int16_t(v2); dr[3] = int16_t(v3);
-                cnz += (v0 != 0) + (v1 != 0) + (v2 != 0) + (v3 != 0);
+                if (v0 | v1 | v2 | v3) {
+                    cnz += (v0 != 0) + (v1 != 0) + (v2 != 0) + (v3 != 0);
+                    if (out_bits) {
+                        acc_b(v0, cbits); acc_b(v1, cbits); acc_b(v2, cbits); acc_b(v3, cbits);
+                    }
+                }
             }
             nz[k] = cnz;
+            if (out_bits) out_bits[k] = cnz ? (cbits + 5u) : 1u;
             if (cnz) {
                 const int32_t *__restrict__ pr0 = out + k * 2;
                 int16_t *__restrict__ rck = rec[k];
@@ -104,9 +132,12 @@ struct TileMath {
     __attribute__((noinline, optimize("O2")))
     void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
                                unsigned nz[4], int qp, bool is_inter = false,
-                               unsigned active_mask = 0xfu) const {
+                               unsigned active_mask = 0xfu,
+                               const uint32_t *y_sse0 = nullptr, uint32_t lam_q = 0,
+                               uint32_t *out_bits = nullptr) const {
         if (!active_mask) {
             nz[0] = nz[1] = nz[2] = nz[3] = 0;
+            if (out_bits) out_bits[0] = out_bits[1] = out_bits[2] = out_bits[3] = 1u;
             return;
         }
         auto coff8_of  = [](unsigned i) -> unsigned { return ((i >> 1) << 6) | (i & 1u); };
@@ -139,6 +170,7 @@ struct TileMath {
         for (unsigned q = 0; q < 4; ++q) {
             if (!(active_mask & (1u << q))) {
                 nz[q] = 0;
+                if (out_bits) out_bits[q] = 1u;
                 continue;
             }
             const unsigned qb = gb_out_of(q);
@@ -164,10 +196,19 @@ struct TileMath {
             }
             if (!cg_mask) {
                 nz[q] = 0;
+                if (out_bits) out_bits[q] = 1u;
                 continue;
             }
-            const unsigned cnz = hevc_rdoq_quant_dequant_fast(coeff_q, lq, dq, 8, rp, cg_mask);
+            uint32_t tb_bits = 1u;
+            const unsigned cnz = hevc_rdoq_quant_dequant_fast(coeff_q, lq, dq, 8, rp, cg_mask,
+                                                              (y_sse0 || out_bits) ? &tb_bits : nullptr);
+            if (cnz && y_sse0 && (y_sse0[q] + lam_q <= lam_q * tb_bits)) {
+                nz[q] = 0;
+                if (out_bits) out_bits[q] = 1u;
+                continue;
+            }
             nz[q] = cnz;
+            if (out_bits) out_bits[q] = tb_bits;
             if (cnz > 1 || (cnz == 1 && lq[0] == 0))
                 ac_mask |= (1u << q);
             else if (cnz == 1)

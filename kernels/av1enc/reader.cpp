@@ -307,8 +307,8 @@ static __attribute__((noinline, optimize("O2"))) void sfpu_tx8_batch(
                 bits_out[b] = 1u;
                 continue;
             }
-            if (static_cast<uint64_t>(sse_skip[b]) <=
-                static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nb + 2u)) {
+            const uint64_t rate_pen = static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nb + 2u);
+            if (static_cast<uint64_t>(sse_skip[b]) <= rate_pen) {
                 memset(lp, 0, 64u * sizeof(int16_t));
                 copy_8x8_strided(rec_ptrs[b], r_str, pred_ptrs[b], p_str);
                 nz_out[b] = 0u;
@@ -316,6 +316,7 @@ static __attribute__((noinline, optimize("O2"))) void sfpu_tx8_batch(
                 bits_out[b] = 1u;
                 continue;
             }
+            const uint32_t max_sse_coded = static_cast<uint32_t>(static_cast<uint64_t>(sse_skip[b]) - rate_pen);
             const uint8_t * __restrict sb = src_ptrs[b];
             uint8_t * __restrict rb = rec_ptrs[b];
             uint32_t sse_coded = 0u;
@@ -339,9 +340,9 @@ static __attribute__((noinline, optimize("O2"))) void sfpu_tx8_batch(
                 const int32_t d7 = static_cast<int32_t>(ss[7]) - static_cast<int32_t>(r7);
                 sse_coded += static_cast<uint32_t>(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 +
                                                    d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7);
+                if (sse_coded >= max_sse_coded) break;
             }
-            if (static_cast<uint64_t>(sse_skip[b]) <=
-                static_cast<uint64_t>(sse_coded) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nb + 2u)) {
+            if (sse_coded >= max_sse_coded) {
                 memset(lp, 0, 64u * sizeof(int16_t));
                 copy_8x8_strided(rb, r_str, pred_ptrs[b], p_str);
                 nz_out[b] = 0u;
@@ -765,6 +766,96 @@ static __attribute__((noinline, AV1_WRAP_OPT)) uint64_t eval_big_skip(
     return best_c;
 }
 
+static __attribute__((noinline, optimize("Os"))) void eval_b16_intra_v3(
+    WorkerScratch *ws, const Av1V3SbRecord *rec,
+    int is_inter, int sy0, int sx0, int sby, int sbx,
+    int lx0, int ly0, uint32_t lambda, Av1V3Cand16 *best)
+{
+    int clx0 = lx0 >> 1, cly0 = ly0 >> 1;
+    const uint8_t *sy = ws->u.enc.sy_b, *su = ws->u.enc.su_b, *sv = ws->u.enc.sv_b;
+    int has_ab = (sby > sy0 || ly0 > 0), has_lf = (sbx > sx0 || lx0 > 0);
+    uint8_t aby[16], lfy[16], abu[8], lfu[8], abv[8], lfv[8], tly = 128u;
+    if (has_ab) {
+        if (ly0 == 0) { memcpy(aby, ws->abv_y + lx0, 16u); memcpy(abu, ws->abv_u + clx0, 8u); memcpy(abv, ws->abv_v + clx0, 8u); }
+        else { memcpy(aby, rec->recon_y + (ly0 - 1) * 64 + lx0, 16u); memcpy(abu, rec->recon_u + (cly0 - 1) * 32 + clx0, 8u); memcpy(abv, rec->recon_v + (cly0 - 1) * 32 + clx0, 8u); }
+    }
+    if (has_lf) {
+        if (lx0 == 0) { memcpy(lfy, ws->lft_y + ly0, 16u); memcpy(lfu, ws->lft_u + cly0, 8u); memcpy(lfv, ws->lft_v + cly0, 8u); }
+        else {
+            for (int r = 0; r < 16; ++r) lfy[r] = rec->recon_y[(ly0 + r) * 64 + (lx0 - 1)];
+            for (int r = 0; r < 8; ++r) { lfu[r] = rec->recon_u[(cly0 + r) * 32 + (clx0 - 1)]; lfv[r] = rec->recon_v[(cly0 + r) * 32 + (clx0 - 1)]; }
+        }
+    }
+    if (has_ab && has_lf) {
+        if (ly0 == 0 && lx0 == 0) tly = ws->al_y;
+        else if (ly0 == 0) tly = ws->abv_y[lx0 - 1];
+        else if (lx0 == 0) tly = ws->lft_y[ly0 - 1];
+        else tly = rec->recon_y[(ly0 - 1) * 64 + (lx0 - 1)];
+    }
+
+    unsigned best_m = 0u;
+    uint32_t best_ps = av1v3_pick_intra_mode_sse(16, sy, aby, lfy, tly, has_ab, has_lf, &best_m);
+    if (is_inter && static_cast<uint64_t>(best_ps) > best->cost * 3ULL) return;
+
+    av1v3_predict_nxn(ws->u.enc.pu, 8, abu, lfu, 128u, has_ab, has_lf, 0u);
+    av1v3_predict_nxn(ws->u.enc.pv, 8, abv, lfv, 128u, has_ab, has_lf, 0u);
+    const uint8_t *sp[8], *pp[8]; int16_t *lp[8]; uint8_t *rp[8]; uint32_t nzo[8], sseo[8], bito[8];
+
+    /* Wavefront 0: U + V + Y(0,0) in ONE 3-block SFPU batch (zero repack memcpy)! */
+    uint32_t nz_y = 0u, bits_y = 0u, sse_y = 0u;
+    {
+        av1v3_predict_nxn(ws->u.enc.pb8[0], 8, aby, lfy, tly, has_ab, has_lf, best_m);
+        sp[0] = su; pp[0] = ws->u.enc.pu; lp[0] = ws->u.enc.clu; rp[0] = ws->u.enc.cru;
+        sp[1] = sv; pp[1] = ws->u.enc.pv; lp[1] = ws->u.enc.clv; rp[1] = ws->u.enc.crv;
+        sp[2] = sy; pp[2] = ws->u.enc.pb8[0]; lp[2] = ws->u.enc.cly[0][0]; rp[2] = ws->u.enc.cry;
+        sfpu_tx8_batch(3u, sp, 4u, pp, 0u, lambda, lp, rp, 4u, nzo, sseo, bito);
+        nz_y += nzo[2]; sse_y += sseo[2]; bits_y += bito[2];
+    }
+    uint32_t nz_uv = nzo[0] + nzo[1];
+    uint32_t sse_uv_coded = sseo[0] + sseo[1];
+    uint32_t bits_uv = bito[0] + bito[1];
+
+    /* Wavefront 1: Y(0,1) + Y(1,0) in ONE 2-block SFPU batch! */
+    {
+        uint8_t l8_01[8];
+        for (int r = 0; r < 8; ++r) l8_01[r] = ws->u.enc.cry[r * 16 + 7];
+        av1v3_predict_nxn(ws->u.enc.pb8[0], 8, aby + 8, l8_01, has_ab ? aby[7] : 128u, has_ab, 1, best_m);
+        av1v3_predict_nxn(ws->u.enc.pb8[1], 8, ws->u.enc.cry + 7 * 16, lfy + 8, has_lf ? lfy[7] : 128u, 1, has_lf, best_m);
+        sp[0] = sy + 8;   pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[0][1]; rp[0] = ws->u.enc.cry + 8;
+        sp[1] = sy + 128; pp[1] = ws->u.enc.pb8[1]; lp[1] = ws->u.enc.cly[1][0]; rp[1] = ws->u.enc.cry + 128;
+        sfpu_tx8_batch(2u, sp, 3u, pp, 0u, lambda, lp, rp, 3u, nzo, sseo, bito);
+        nz_y += nzo[0] + nzo[1]; sse_y += sseo[0] + sseo[1];
+        bits_y += bito[0] + bito[1];
+    }
+    /* Wavefront 2: Y(1,1) */
+    {
+        uint8_t l8_11[8];
+        for (int r = 0; r < 8; ++r) l8_11[r] = ws->u.enc.cry[(8 + r) * 16 + 7];
+        av1v3_predict_nxn(ws->u.enc.pb8[0], 8, ws->u.enc.cry + 7 * 16 + 8, l8_11, ws->u.enc.cry[7 * 16 + 7], 1, 1, best_m);
+        sp[0] = sy + 136; pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[1][1]; rp[0] = ws->u.enc.cry + 136;
+        sfpu_tx8_batch(1u, sp, 1u, pp, 0u, lambda, lp, rp, 1u, nzo, sseo, bito);
+        nz_y += nzo[0]; sse_y += sseo[0]; bits_y += bito[0];
+    }
+
+    uint32_t mb = (is_inter ? 8u : 4u) + ((best_m == 1u || best_m == 2u) ? 2u : 0u);
+    uint32_t is_skip = (nz_y == 0u && nz_uv == 0u);
+    uint32_t sse = sse_y + sse_uv_coded;
+    uint32_t bits = mb + (is_skip ? 1u : (bits_y + bits_uv + 3u));
+    uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(bits);
+    if (cost < best->cost) {
+        best->cost = cost;
+        best->info = { 0, 0, av1v3_bsize_enc(AV1V3_B16), 0u, static_cast<uint8_t>(best_m), 0u, static_cast<uint8_t>(is_skip), AV1V3_TX8 };
+        memcpy(best->ry, ws->u.enc.cry, 256u);
+        memcpy(best->ru, is_skip ? ws->u.enc.pu : ws->u.enc.cru, 64u);
+        memcpy(best->rv, is_skip ? ws->u.enc.pv : ws->u.enc.crv, 64u);
+        if (!is_skip) {
+            memcpy(best->ly, ws->u.enc.cly, sizeof(best->ly));
+            memcpy(best->lu, ws->u.enc.clu, 128u);
+            memcpy(best->lv, ws->u.enc.clv, 128u);
+        }
+    }
+}
+
 static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b16_v3(
     WorkerScratch *ws, const Av1V3SbRecord *rec,
     int is_inter, int allow_hp, int enable_subpel,
@@ -942,17 +1033,29 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b16_v3(
         if (best->cost <= static_cast<uint64_t>(lambda) * 300ULL) return;
     }
 
+    eval_b16_intra_v3(ws, rec, is_inter, sy0, sx0, sby, sbx, lx0, ly0, lambda, best);
+}
+
+static __attribute__((noinline, optimize("Os"))) void eval_b8_intra_v3(
+    WorkerScratch *ws, const Av1V3SbRecord *rec,
+    const uint8_t *sy, const uint8_t *su, const uint8_t *sv,
+    int is_inter, int sy0, int sx0, int sby, int sbx,
+    int lx0, int ly0,
+    uint32_t dc_q, uint32_t ac_q, uint32_t dc_rec, uint32_t ac_rec,
+    uint32_t dc_bias, uint32_t ac_bias, uint32_t lambda, Av1V3Cand8 *best)
+{
+    int clx0 = lx0 >> 1, cly0 = ly0 >> 1;
     int has_ab = (sby > sy0 || ly0 > 0), has_lf = (sbx > sx0 || lx0 > 0);
-    uint8_t aby[16], lfy[16], abu[8], lfu[8], abv[8], lfv[8], tly = 128u;
+    uint8_t aby[8], lfy[8], abu[4], lfu[4], abv[4], lfv[4], tly = 128u;
     if (has_ab) {
-        if (ly0 == 0) { memcpy(aby, ws->abv_y + lx0, 16u); memcpy(abu, ws->abv_u + clx0, 8u); memcpy(abv, ws->abv_v + clx0, 8u); }
-        else { memcpy(aby, rec->recon_y + (ly0 - 1) * 64 + lx0, 16u); memcpy(abu, rec->recon_u + (cly0 - 1) * 32 + clx0, 8u); memcpy(abv, rec->recon_v + (cly0 - 1) * 32 + clx0, 8u); }
+        if (ly0 == 0) { memcpy(aby, ws->abv_y + lx0, 8u); memcpy(abu, ws->abv_u + clx0, 4u); memcpy(abv, ws->abv_v + clx0, 4u); }
+        else { memcpy(aby, rec->recon_y + (ly0 - 1) * 64 + lx0, 8u); memcpy(abu, rec->recon_u + (cly0 - 1) * 32 + clx0, 4u); memcpy(abv, rec->recon_v + (cly0 - 1) * 32 + clx0, 4u); }
     }
     if (has_lf) {
-        if (lx0 == 0) { memcpy(lfy, ws->lft_y + ly0, 16u); memcpy(lfu, ws->lft_u + cly0, 8u); memcpy(lfv, ws->lft_v + cly0, 8u); }
+        if (lx0 == 0) { memcpy(lfy, ws->lft_y + ly0, 8u); memcpy(lfu, ws->lft_u + cly0, 4u); memcpy(lfv, ws->lft_v + cly0, 4u); }
         else {
-            for (int r = 0; r < 16; ++r) lfy[r] = rec->recon_y[(ly0 + r) * 64 + (lx0 - 1)];
-            for (int r = 0; r < 8; ++r) { lfu[r] = rec->recon_u[(cly0 + r) * 32 + (clx0 - 1)]; lfv[r] = rec->recon_v[(cly0 + r) * 32 + (clx0 - 1)]; }
+            for (int r = 0; r < 8; ++r) lfy[r] = rec->recon_y[(ly0 + r) * 64 + (lx0 - 1)];
+            for (int r = 0; r < 4; ++r) { lfu[r] = rec->recon_u[(cly0 + r) * 32 + (clx0 - 1)]; lfv[r] = rec->recon_v[(cly0 + r) * 32 + (clx0 - 1)]; }
         }
     }
     if (has_ab && has_lf) {
@@ -963,64 +1066,43 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b16_v3(
     }
 
     unsigned best_m = 0u;
-    uint32_t best_ps = av1v3_pick_intra_mode_sse(16, sy, aby, lfy, tly, has_ab, has_lf, &best_m);
+    uint32_t best_ps = av1v3_pick_intra_mode_sse(8, sy, aby, lfy, tly, has_ab, has_lf, &best_m);
     if (is_inter && static_cast<uint64_t>(best_ps) > best->cost * 3ULL) return;
+    uint8_t best_py[64];
+    av1v3_predict_nxn(best_py, 8, aby, lfy, tly, has_ab, has_lf, best_m);
 
-    av1v3_predict_nxn(ws->u.enc.pu, 8, abu, lfu, 128u, has_ab, has_lf, 0u);
-    av1v3_predict_nxn(ws->u.enc.pv, 8, abv, lfv, 128u, has_ab, has_lf, 0u);
-    const uint8_t *sp[8], *pp[8]; int16_t *lp[8]; uint8_t *rp[8]; uint32_t nzo[8], sseo[8], bito[8];
-
-    /* Wavefront 0: U + V + Y(0,0) in ONE 3-block SFPU batch (zero repack memcpy)! */
-    uint32_t nz_y = 0u, bits_y = 0u, sse_y = 0u;
-    {
-        av1v3_predict_nxn(ws->u.enc.pb8[0], 8, aby, lfy, tly, has_ab, has_lf, best_m);
-        sp[0] = su; pp[0] = ws->u.enc.pu; lp[0] = ws->u.enc.clu; rp[0] = ws->u.enc.cru;
-        sp[1] = sv; pp[1] = ws->u.enc.pv; lp[1] = ws->u.enc.clv; rp[1] = ws->u.enc.crv;
-        sp[2] = sy; pp[2] = ws->u.enc.pb8[0]; lp[2] = ws->u.enc.cly[0][0]; rp[2] = ws->u.enc.cry;
-        sfpu_tx8_batch(3u, sp, 4u, pp, 0u, lambda, lp, rp, 4u, nzo, sseo, bito);
-        nz_y += nzo[2]; sse_y += sseo[2]; bits_y += bito[2];
-    }
-    uint32_t nz_uv = nzo[0] + nzo[1];
-    uint32_t sse_uv_coded = sseo[0] + sseo[1];
-    uint32_t bits_uv = bito[0] + bito[1];
-
-    /* Wavefront 1: Y(0,1) + Y(1,0) in ONE 2-block SFPU batch! */
-    {
-        uint8_t l8_01[8];
-        for (int r = 0; r < 8; ++r) l8_01[r] = ws->u.enc.cry[r * 16 + 7];
-        av1v3_predict_nxn(ws->u.enc.pb8[0], 8, aby + 8, l8_01, has_ab ? aby[7] : 128u, has_ab, 1, best_m);
-        av1v3_predict_nxn(ws->u.enc.pb8[1], 8, ws->u.enc.cry + 7 * 16, lfy + 8, has_lf ? lfy[7] : 128u, 1, has_lf, best_m);
-        sp[0] = sy + 8;   pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[0][1]; rp[0] = ws->u.enc.cry + 8;
-        sp[1] = sy + 128; pp[1] = ws->u.enc.pb8[1]; lp[1] = ws->u.enc.cly[1][0]; rp[1] = ws->u.enc.cry + 128;
-        sfpu_tx8_batch(2u, sp, 3u, pp, 0u, lambda, lp, rp, 3u, nzo, sseo, bito);
-        nz_y += nzo[0] + nzo[1]; sse_y += sseo[0] + sseo[1];
-        bits_y += bito[0] + bito[1];
-    }
-    /* Wavefront 2: Y(1,1) */
-    {
-        uint8_t l8_11[8];
-        for (int r = 0; r < 8; ++r) l8_11[r] = ws->u.enc.cry[(8 + r) * 16 + 7];
-        av1v3_predict_nxn(ws->u.enc.pb8[0], 8, ws->u.enc.cry + 7 * 16 + 8, l8_11, ws->u.enc.cry[7 * 16 + 7], 1, 1, best_m);
-        sp[0] = sy + 136; pp[0] = ws->u.enc.pb8[0]; lp[0] = ws->u.enc.cly[1][1]; rp[0] = ws->u.enc.cry + 136;
-        sfpu_tx8_batch(1u, sp, 1u, pp, 0u, lambda, lp, rp, 1u, nzo, sseo, bito);
-        nz_y += nzo[0]; sse_y += sseo[0]; bits_y += bito[0];
-    }
-
+    uint8_t pu[16], pv[16], cru[16], crv[16]; int16_t clu[16], clv[16];
+    av1v3_predict_nxn(pu, 4, abu, lfu, 128u, has_ab, has_lf, 0u);
+    av1v3_predict_nxn(pv, 4, abv, lfv, 128u, has_ab, has_lf, 0u);
+    uint32_t su_c, sv_c, su_s, sv_s, bu_c, bv_c;
+    uint32_t nz_uv = tx4_rv32_fast(su, pu, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clu, cru, &su_c, &su_s, &bu_c)
+                   + tx4_rv32_fast(sv, pv, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clv, crv, &sv_c, &sv_s, &bv_c);
+    uint32_t sse_uv_coded = su_c + sv_c;
+    uint32_t sse_uv_skip  = su_s + sv_s;
+    uint32_t bits_uv = bu_c + bv_c;
+    uint8_t cry[64]; int16_t cly[64];
+    const uint8_t *sp[8] = {sy};
+    const uint8_t *pp[8] = {best_py};
+    int16_t *lp[8] = {cly};
+    uint8_t *rp[8] = {cry};
+    uint32_t nzo[8], sseo[8], bito[8];
+    sfpu_tx8_batch(1u, sp, 0u, pp, 0u, lambda, lp, rp, 0u, nzo, sseo, bito);
+    uint32_t nz_y = nzo[0];
     uint32_t mb = (is_inter ? 8u : 4u) + ((best_m == 1u || best_m == 2u) ? 2u : 0u);
     uint32_t is_skip = (nz_y == 0u && nz_uv == 0u);
-    uint32_t sse = sse_y + sse_uv_coded;
-    uint32_t bits = mb + (is_skip ? 1u : (bits_y + bits_uv + 3u));
+    uint32_t sse = sseo[0] + (is_skip ? sse_uv_skip : sse_uv_coded);
+    uint32_t bits = mb + (is_skip ? 1u : (bito[0] + bits_uv + 2u));
     uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(bits);
     if (cost < best->cost) {
         best->cost = cost;
-        best->info = { 0, 0, av1v3_bsize_enc(AV1V3_B16), 0u, static_cast<uint8_t>(best_m), 0u, static_cast<uint8_t>(is_skip), AV1V3_TX8 };
-        memcpy(best->ry, ws->u.enc.cry, 256u);
-        memcpy(best->ru, is_skip ? ws->u.enc.pu : ws->u.enc.cru, 64u);
-        memcpy(best->rv, is_skip ? ws->u.enc.pv : ws->u.enc.crv, 64u);
+        best->info = { 0, 0, av1v3_bsize_enc(AV1V3_B8), 0u, static_cast<uint8_t>(best_m), 0u, static_cast<uint8_t>(is_skip), AV1V3_TX8 };
+        memcpy(best->ry, cry, 64u);
+        memcpy(best->ru, is_skip ? pu : cru, 16u);
+        memcpy(best->rv, is_skip ? pv : crv, 16u);
         if (!is_skip) {
-            memcpy(best->ly, ws->u.enc.cly, sizeof(best->ly));
-            memcpy(best->lu, ws->u.enc.clu, 128u);
-            memcpy(best->lv, ws->u.enc.clv, 128u);
+            memcpy(best->ly, cly, 128u);
+            memcpy(best->lu, clu, 32u);
+            memcpy(best->lv, clv, 32u);
         }
     }
 }
@@ -1158,66 +1240,8 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b8_v3(
         if (best->cost <= static_cast<uint64_t>(lambda) * 300ULL) return;
     }
 
-    int has_ab = (sby > sy0 || ly0 > 0), has_lf = (sbx > sx0 || lx0 > 0);
-    uint8_t aby[8], lfy[8], abu[4], lfu[4], abv[4], lfv[4], tly = 128u;
-    if (has_ab) {
-        if (ly0 == 0) { memcpy(aby, ws->abv_y + lx0, 8u); memcpy(abu, ws->abv_u + clx0, 4u); memcpy(abv, ws->abv_v + clx0, 4u); }
-        else { memcpy(aby, rec->recon_y + (ly0 - 1) * 64 + lx0, 8u); memcpy(abu, rec->recon_u + (cly0 - 1) * 32 + clx0, 4u); memcpy(abv, rec->recon_v + (cly0 - 1) * 32 + clx0, 4u); }
-    }
-    if (has_lf) {
-        if (lx0 == 0) { memcpy(lfy, ws->lft_y + ly0, 8u); memcpy(lfu, ws->lft_u + cly0, 4u); memcpy(lfv, ws->lft_v + cly0, 4u); }
-        else {
-            for (int r = 0; r < 8; ++r) lfy[r] = rec->recon_y[(ly0 + r) * 64 + (lx0 - 1)];
-            for (int r = 0; r < 4; ++r) { lfu[r] = rec->recon_u[(cly0 + r) * 32 + (clx0 - 1)]; lfv[r] = rec->recon_v[(cly0 + r) * 32 + (clx0 - 1)]; }
-        }
-    }
-    if (has_ab && has_lf) {
-        if (ly0 == 0 && lx0 == 0) tly = ws->al_y;
-        else if (ly0 == 0) tly = ws->abv_y[lx0 - 1];
-        else if (lx0 == 0) tly = ws->lft_y[ly0 - 1];
-        else tly = rec->recon_y[(ly0 - 1) * 64 + (lx0 - 1)];
-    }
-
-    unsigned best_m = 0u;
-    uint32_t best_ps = av1v3_pick_intra_mode_sse(8, sy, aby, lfy, tly, has_ab, has_lf, &best_m);
-    if (is_inter && static_cast<uint64_t>(best_ps) > best->cost * 3ULL) return;
-    uint8_t best_py[64];
-    av1v3_predict_nxn(best_py, 8, aby, lfy, tly, has_ab, has_lf, best_m);
-
-    uint8_t pu[16], pv[16], cru[16], crv[16]; int16_t clu[16], clv[16];
-    av1v3_predict_nxn(pu, 4, abu, lfu, 128u, has_ab, has_lf, 0u);
-    av1v3_predict_nxn(pv, 4, abv, lfv, 128u, has_ab, has_lf, 0u);
-    uint32_t su_c, sv_c, su_s, sv_s, bu_c, bv_c;
-    uint32_t nz_uv = tx4_rv32_fast(su, pu, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clu, cru, &su_c, &su_s, &bu_c)
-                   + tx4_rv32_fast(sv, pv, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clv, crv, &sv_c, &sv_s, &bv_c);
-    uint32_t sse_uv_coded = su_c + sv_c;
-    uint32_t sse_uv_skip  = su_s + sv_s;
-    uint32_t bits_uv = bu_c + bv_c;
-    uint8_t cry[64]; int16_t cly[64];
-    const uint8_t *sp[8] = {sy};
-    const uint8_t *pp[8] = {best_py};
-    int16_t *lp[8] = {cly};
-    uint8_t *rp[8] = {cry};
-    uint32_t nzo[8], sseo[8], bito[8];
-    sfpu_tx8_batch(1u, sp, 0u, pp, 0u, lambda, lp, rp, 0u, nzo, sseo, bito);
-    uint32_t nz_y = nzo[0];
-    uint32_t mb = (is_inter ? 8u : 4u) + ((best_m == 1u || best_m == 2u) ? 2u : 0u);
-    uint32_t is_skip = (nz_y == 0u && nz_uv == 0u);
-    uint32_t sse = sseo[0] + (is_skip ? sse_uv_skip : sse_uv_coded);
-    uint32_t bits = mb + (is_skip ? 1u : (bito[0] + bits_uv + 2u));
-    uint64_t cost = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(bits);
-    if (cost < best->cost) {
-        best->cost = cost;
-        best->info = { 0, 0, av1v3_bsize_enc(AV1V3_B8), 0u, static_cast<uint8_t>(best_m), 0u, static_cast<uint8_t>(is_skip), AV1V3_TX8 };
-        memcpy(best->ry, cry, 64u);
-        memcpy(best->ru, is_skip ? pu : cru, 16u);
-        memcpy(best->rv, is_skip ? pv : crv, 16u);
-        if (!is_skip) {
-            memcpy(best->ly, cly, 128u);
-            memcpy(best->lu, clu, 32u);
-            memcpy(best->lv, clv, 32u);
-        }
-    }
+    eval_b8_intra_v3(ws, rec, sy, su, sv, is_inter, sy0, sx0, sby, sbx, lx0, ly0,
+                     dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, best);
 }
 
 static __attribute__((noinline, optimize("O2"))) void commit_big_skip(

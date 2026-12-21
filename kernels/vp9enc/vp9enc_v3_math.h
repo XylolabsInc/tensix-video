@@ -118,7 +118,11 @@ static inline void vp9v3_fadst8_1d(const int32_t in[8], int32_t out[8]) {
     { int32_t ta = vp9v3_r14(x[0] * 1606 + x[7] * 16305), tb = vp9v3_r14(x[7] * 1606 - x[0] * 16305); x[7] = ta; x[0] = tb; }
     for (int i = 0; i < 8; ++i) out[i] = x[i];
 }
-static inline void vp9v3_predict_nxn(
+#ifdef VP9ENC_NO_WPP_LF
+static __attribute__((noinline, optimize("O2"))) void vp9v3_predict_nxn(
+#else
+static __attribute__((noinline, optimize("Os"))) void vp9v3_predict_nxn(
+#endif
     unsigned n, unsigned mode, int have_above, int have_left,
     const uint8_t *top, const uint8_t *left, uint8_t tl, uint8_t *pred)
 {

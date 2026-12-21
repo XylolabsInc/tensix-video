@@ -170,23 +170,40 @@ inline DeblockQpParams make_deblock_qp_params(int qp) {
 }
 
 // Left-MB vertical boundary (luma e=0 + chroma ce=0): zero dependency on top row, finalizes (mb_x - 1).
-inline void filter_mb_v_left(DeblockScratch &ds, unsigned mb_x,
-                             unsigned sy, unsigned su, unsigned sv,
-                             const DeblockQpParams &q, const DeblockMeta *cur_meta) {
+__attribute__((noinline, optimize("O2")))
+void filter_mb_v_left(DeblockScratch &ds, unsigned mb_x,
+                      unsigned sy, unsigned su, unsigned sv,
+                      const DeblockQpParams &q, const DeblockMeta *cur_meta) {
     if (mb_x == 0 || (!q.l_alpha && !q.c_alpha)) return;
     const DeblockMeta &mp = cur_meta[mb_x - 1];
     const DeblockMeta &mq = cur_meta[mb_x];
-    if (!mp.is_intra && !mq.is_intra && !mp.part_mode && !mq.part_mode) {
-        const uint16_t mpnz = uint16_t(mp.nz_mask_lo) | (uint16_t(mp.nz_mask_hi) << 8);
-        const uint16_t mqnz = uint16_t(mq.nz_mask_lo) | (uint16_t(mq.nz_mask_hi) << 8);
-        if (!((mpnz & 0x8888u) | (mqnz & 0x1111u)) &&
-            magnitude(int(mp.mv_x[0]) - int(mq.mv_x[0])) < 4 &&
-            magnitude(int(mp.mv_y[0]) - int(mq.mv_y[0])) < 4)
-            return;
-    }
     uint8_t *y_cur = ds.band_y + 4 * sy + mb_x * 16;
     uint8_t *u_cur = ds.band_u + 4 * su + mb_x * 8;
     uint8_t *v_cur = ds.band_v + 4 * sv + mb_x * 8;
+    if (!mp.is_intra && !mq.is_intra && !mp.part_mode && !mq.part_mode) {
+        const uint16_t mpnz = uint16_t(mp.nz_mask_lo) | (uint16_t(mp.nz_mask_hi) << 8);
+        const uint16_t mqnz = uint16_t(mq.nz_mask_lo) | (uint16_t(mq.nz_mask_hi) << 8);
+        if (!((mpnz & 0x8888u) | (mqnz & 0x1111u))) {
+            if (magnitude(int(mp.mv_x[0]) - int(mq.mv_x[0])) < 4 &&
+                magnitude(int(mp.mv_y[0]) - int(mq.mv_y[0])) < 4)
+                return;
+            if (q.l_alpha) {
+                const int tc0 = deblock_tc0[0][q.qp];
+                uint8_t *q0 = y_cur;
+                for (unsigned dy = 0; dy < 16; ++dy, q0 += sy)
+                    filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0);
+            }
+            if (q.c_alpha) {
+                const int tc0 = deblock_tc0[0][q.uv_qp];
+                uint8_t *qu = u_cur, *qv = v_cur;
+                for (unsigned dy = 0; dy < 8; ++dy, qu += su, qv += sv) {
+                    filter_sample_chroma_bs13_v(qu, q.c_alpha, q.c_beta, tc0);
+                    filter_sample_chroma_bs13_v(qv, q.c_alpha, q.c_beta, tc0);
+                }
+            }
+            return;
+        }
+    }
     if (mp.is_intra || mq.is_intra) {
         if (q.l_alpha) {
             uint8_t *q0 = y_cur;
@@ -226,9 +243,10 @@ inline void filter_mb_v_left(DeblockScratch &ds, unsigned mb_x,
 }
 
 // Internal vertical edges (luma e=1..3 + chroma ce=1): zero dependency on top row, overlapped with row above.
-inline void filter_mb_v_inner(DeblockScratch &ds, unsigned mb_x,
-                              unsigned sy, unsigned su, unsigned sv,
-                              const DeblockQpParams &q, const DeblockMeta &mq) {
+__attribute__((noinline, optimize("O2")))
+void filter_mb_v_inner(DeblockScratch &ds, unsigned mb_x,
+                       unsigned sy, unsigned su, unsigned sv,
+                       const DeblockQpParams &q, const DeblockMeta &mq) {
     if (!q.l_alpha && !q.c_alpha) return;
     const bool has_nz = (mq.nz_mask_lo | mq.nz_mask_hi) != 0u;
     if (!mq.is_intra && !has_nz && mq.part_mode != 2u) return;
@@ -246,6 +264,26 @@ inline void filter_mb_v_inner(DeblockScratch &ds, unsigned mb_x,
         }
         if (q.c_alpha) {
             const int tc0 = deblock_tc0[2][q.uv_qp];
+            uint8_t *qu = u_cur, *qv = v_cur;
+            for (unsigned dy = 0; dy < 8; ++dy, qu += su, qv += sv) {
+                filter_sample_chroma_bs13_v(qu, q.c_alpha, q.c_beta, tc0);
+                filter_sample_chroma_bs13_v(qv, q.c_alpha, q.c_beta, tc0);
+            }
+        }
+        return;
+    }
+    if (!has_nz) {
+        if (magnitude(int(mq.mv_x[0]) - int(mq.mv_x[1])) < 4 &&
+            magnitude(int(mq.mv_y[0]) - int(mq.mv_y[1])) < 4)
+            return;
+        if (q.l_alpha) {
+            const int tc0 = deblock_tc0[0][q.qp];
+            uint8_t *q0 = y_cur + 8;
+            for (unsigned dy = 0; dy < 16; ++dy, q0 += sy)
+                filter_sample_luma_bs13_v(q0, q.l_alpha, q.l_beta, tc0);
+        }
+        if (q.c_alpha) {
+            const int tc0 = deblock_tc0[0][q.uv_qp];
             uint8_t *qu = u_cur, *qv = v_cur;
             for (unsigned dy = 0; dy < 8; ++dy, qu += su, qv += sv) {
                 filter_sample_chroma_bs13_v(qu, q.c_alpha, q.c_beta, tc0);
@@ -281,10 +319,11 @@ inline void filter_mb_v_inner(DeblockScratch &ds, unsigned mb_x,
 }
 
 // Horizontal edges (luma e=0..3 + chroma ce=0..1): runs after top row's bottom 4 lines arrive.
-inline void filter_mb_h(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,
-                        unsigned sy, unsigned su, unsigned sv,
-                        const DeblockQpParams &q, const DeblockMeta *cur_meta,
-                        const DeblockMeta *prev_meta) {
+__attribute__((noinline, optimize("O2")))
+void filter_mb_h(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,
+                 unsigned sy, unsigned su, unsigned sv,
+                 const DeblockQpParams &q, const DeblockMeta *cur_meta,
+                 const DeblockMeta *prev_meta) {
     if (!q.l_alpha && !q.c_alpha) return;
     const DeblockMeta &mq = cur_meta[mb_x];
     const bool has_nz = (mq.nz_mask_lo | mq.nz_mask_hi) != 0u;
@@ -307,10 +346,21 @@ inline void filter_mb_h(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,
                 continue;
             }
             if (!mp.part_mode && !mq.part_mode) {
-                if (!((mp.nz_mask_hi & 0xf0u) | (mq.nz_mask_lo & 0x0fu)) &&
-                    magnitude(int(mp.mv_x[0]) - int(mq.mv_x[0])) < 4 &&
-                    magnitude(int(mp.mv_y[0]) - int(mq.mv_y[0])) < 4)
+                if (!((mp.nz_mask_hi & 0xf0u) | (mq.nz_mask_lo & 0x0fu))) {
+                    if (magnitude(int(mp.mv_x[0]) - int(mq.mv_x[0])) < 4 &&
+                        magnitude(int(mp.mv_y[0]) - int(mq.mv_y[0])) < 4)
+                        continue;
+                    if (q.l_alpha) {
+                        const int tc0 = deblock_tc0[0][q.qp];
+                        filter_span_luma_bs13_h(y_cur, int(sy), 16, q.l_alpha, q.l_beta, tc0);
+                    }
+                    if (q.c_alpha) {
+                        const int tc0 = deblock_tc0[0][q.uv_qp];
+                        filter_span_chroma_bs13_h(u_cur, int(su), 8, q.c_alpha, q.c_beta, tc0);
+                        filter_span_chroma_bs13_h(v_cur, int(sv), 8, q.c_alpha, q.c_beta, tc0);
+                    }
                     continue;
+                }
             }
         } else if (mq.is_intra) {
             if (q.l_alpha) {
@@ -324,6 +374,20 @@ inline void filter_mb_h(DeblockScratch &ds, unsigned mb_x, unsigned mb_y,
             }
             continue;
         } else if ((e & 1u) && !has_nz) {
+            continue;
+        } else if (e == 2 && !has_nz) {
+            if (magnitude(int(mq.mv_x[0]) - int(mq.mv_x[1])) < 4 &&
+                magnitude(int(mq.mv_y[0]) - int(mq.mv_y[1])) < 4)
+                continue;
+            if (q.l_alpha) {
+                const int tc0 = deblock_tc0[0][q.qp];
+                filter_span_luma_bs13_h(y_cur + 8 * sy, int(sy), 16, q.l_alpha, q.l_beta, tc0);
+            }
+            if (q.c_alpha) {
+                const int tc0 = deblock_tc0[0][q.uv_qp];
+                filter_span_chroma_bs13_h(u_cur + 4 * su, int(su), 8, q.c_alpha, q.c_beta, tc0);
+                filter_span_chroma_bs13_h(v_cur + 4 * sv, int(sv), 8, q.c_alpha, q.c_beta, tc0);
+            }
             continue;
         }
         const DeblockMeta &mp = (e == 0) ? prev_meta[mb_x] : mq;

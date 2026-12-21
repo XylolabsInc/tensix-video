@@ -1633,6 +1633,7 @@ inline uint32_t block_sad(const uint8_t *src, int stride, int bx, int by,
     return s;
 }
 
+__attribute__((noinline, optimize("O2")))
 inline uint32_t sad_16x16_ref_bounded(const uint8_t *src_y, const RefView &ref,
                                       int dx, int dy, uint32_t limit) {
     uint32_t s = 0;
@@ -2280,19 +2281,25 @@ uint32_t encode_inter_residual(const CtuPixels &px, const uint8_t *pred_y,
         z_sse += sse_zero;
         if (nzy[q]) {
             const uint32_t tb_bits = y_bits[q];
+            const uint32_t lhs_val = sse_zero + lam_q;
+            const uint32_t rhs_base = lam_q * tb_bits;
+            const uint32_t max_sse_coded = (lhs_val > rhs_base) ? (lhs_val - rhs_base) : 0u;
             uint32_t sse_coded = 0;
-            for (int y = 0; y < 8; ++y) {
-                const int off = (by + y) * 16 + bx;
-                const int16_t *rrq = rr_y[q] + y * 8;
-                for (int x = 0; x < 8; ++x) {
-                    const int p0 = int(pred_y[off + x]);
-                    const uint8_t r = clip_u8(p0 + int(rrq[x]));
-                    rec_y[off + x] = r;
-                    const int dc = int(src_y[off + x]) - int(r);
-                    sse_coded += uint32_t(dc * dc);
+            if (max_sse_coded > 0u) {
+                for (int y = 0; y < 8; ++y) {
+                    const int off = (by + y) * 16 + bx;
+                    const int16_t *rrq = rr_y[q] + y * 8;
+                    for (int x = 0; x < 8; ++x) {
+                        const int p0 = int(pred_y[off + x]);
+                        const uint8_t r = clip_u8(p0 + int(rrq[x]));
+                        rec_y[off + x] = r;
+                        const int dc = int(src_y[off + x]) - int(r);
+                        sse_coded += uint32_t(dc * dc);
+                    }
+                    if (sse_coded >= max_sse_coded) break;
                 }
             }
-            if (sse_zero + lam_q <= sse_coded + lam_q * tb_bits) {
+            if (sse_coded >= max_sse_coded) {
                 cy[q] = 0;
                 bits += 1u;
                 sse += sse_zero;

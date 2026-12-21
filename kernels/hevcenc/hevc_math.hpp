@@ -136,13 +136,14 @@ __attribute__((noinline, optimize("O2")))
 inline unsigned hevc_rdoq_quant_dequant_fast(const int *coeff, int16_t *level, int32_t *deq,
                                              unsigned side, const HevcRdoqParams &p,
                                              unsigned cg_mask = 0xfu,
-                                             uint32_t *out_bits = nullptr) {
+                                             uint32_t *out_bits = nullptr,
+                                             unsigned *out_nz_idx = nullptr) {
     static constexpr uint8_t diag4[16] = {
         0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15
     };
     static constexpr uint8_t cg_order[4] = {0, 2, 1, 3};
 
-    unsigned nz = 0;
+    unsigned nz = 0, first_idx = 0;
     uint32_t bits = 0;
     int last_pos_rank = -1;
     const unsigned n_cg = (side == 8) ? 4u : 1u;
@@ -183,7 +184,7 @@ inline unsigned hevc_rdoq_quant_dequant_fast(const int *coeff, int16_t *level, i
                     --lv;
             }
             if (lv > 0) {
-                if (last_pos_rank < 0) last_pos_rank = int(sx + sy);
+                if (last_pos_rank < 0) { last_pos_rank = int(sx + sy); first_idx = idx; }
                 const int slv = c < 0 ? -lv : lv;
                 level[idx] = int16_t(slv);
                 deq[idx] = (side == 8) ? hevc_dequant_8x8(slv, p.ds, p.q_div)
@@ -202,6 +203,7 @@ inline unsigned hevc_rdoq_quant_dequant_fast(const int *coeff, int16_t *level, i
         }
     }
     if (out_bits) *out_bits = nz ? (bits + 5u) : 1u;
+    if (out_nz_idx) *out_nz_idx = first_idx;
     return nz;
 }
 

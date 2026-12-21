@@ -128,6 +128,33 @@ struct TileMath {
         release_result();
     }
 
+    // Exact scalar 1-nonzero-coeff 8x8 IDCT (ITU-T H.265 8.6.4): skips SFPU Handshake #2 when all active quads have nz <= 1.
+    __attribute__((noinline, optimize("O2")))
+    static void idct8_single_coeff(int v, unsigned idx, int16_t *__restrict__ rec) {
+        if (idx == 0u) {
+            const int v0 = clip_s16((v * 64 + 64) >> 7);
+            const int16_t ov = clip_s16((v0 * 64 + 2048) >> 12);
+            for (unsigned i = 0; i < 64; ++i) rec[i] = ov;
+            return;
+        }
+        const int8_t *tr = dct8_mat[idx >> 3];
+        const int8_t *tc = dct8_mat[idx & 7u];
+        const int tc0 = tc[0], tc1 = tc[1], tc2 = tc[2], tc3 = tc[3];
+        const int tc4 = tc[4], tc5 = tc[5], tc6 = tc[6], tc7 = tc[7];
+        for (unsigned y = 0; y < 8; ++y) {
+            const int cv = clip_s16((v * int(tr[y]) + 64) >> 7);
+            int16_t *__restrict__ dr = rec + y * 8;
+            dr[0] = clip_s16((cv * tc0 + 2048) >> 12);
+            dr[1] = clip_s16((cv * tc1 + 2048) >> 12);
+            dr[2] = clip_s16((cv * tc2 + 2048) >> 12);
+            dr[3] = clip_s16((cv * tc3 + 2048) >> 12);
+            dr[4] = clip_s16((cv * tc4 + 2048) >> 12);
+            dr[5] = clip_s16((cv * tc5 + 2048) >> 12);
+            dr[6] = clip_s16((cv * tc6 + 2048) >> 12);
+            dr[7] = clip_s16((cv * tc7 + 2048) >> 12);
+        }
+    }
+
     // 32-wide SFPU batch for 4x 8x8 luma blocks using in-DST hardware transpose_dest (2 handshakes, 0 RV32 transposes).
     __attribute__((noinline, optimize("O2")))
     void tx_quant_inv_8x8_quad(const int16_t res[4][64], int16_t lv[4][64], int16_t rec[4][64],
@@ -166,7 +193,8 @@ struct TileMath {
         const uint32_t as = rp.ac_span;
         int32_t deq[4][64];
         int coeff_q[64];
-        unsigned ac_mask = 0, dc_mask = 0;
+        unsigned ac_mask = 0, one_mask = 0;
+        uint8_t single_idx[4]{};
         for (unsigned q = 0; q < 4; ++q) {
             if (!(active_mask & (1u << q))) {
                 nz[q] = 0;
@@ -200,8 +228,10 @@ struct TileMath {
                 continue;
             }
             uint32_t tb_bits = 1u;
+            unsigned nz_idx = 0u;
             const unsigned cnz = hevc_rdoq_quant_dequant_fast(coeff_q, lq, dq, 8, rp, cg_mask,
-                                                              (y_sse0 || out_bits) ? &tb_bits : nullptr);
+                                                              (y_sse0 || out_bits) ? &tb_bits : nullptr,
+                                                              &nz_idx);
             if (cnz && y_sse0 && (y_sse0[q] + lam_q <= lam_q * tb_bits)) {
                 nz[q] = 0;
                 if (out_bits) out_bits[q] = 1u;
@@ -209,20 +239,19 @@ struct TileMath {
             }
             nz[q] = cnz;
             if (out_bits) out_bits[q] = tb_bits;
-            if (cnz > 1 || (cnz == 1 && lq[0] == 0))
+            if (cnz > 1u) {
                 ac_mask |= (1u << q);
-            else if (cnz == 1)
-                dc_mask |= (1u << q);
+            } else if (cnz == 1u) {
+                one_mask |= (1u << q);
+                single_idx[q] = uint8_t(nz_idx);
+            }
         }
         release_result();
 
-        if (dc_mask) {
+        if (one_mask) {
             for (unsigned q = 0; q < 4; ++q) {
-                if (dc_mask & (1u << q)) {
-                    const int v0 = clip_s16((deq[q][0] * 64 + 64) >> 7);
-                    const int16_t ov = clip_s16((v0 * 64 + 2048) >> 12);
-                    for (unsigned i = 0; i < 64; ++i) rec[q][i] = ov;
-                }
+                if (one_mask & (1u << q))
+                    idct8_single_coeff(deq[q][single_idx[q]], single_idx[q], rec[q]);
             }
         }
         if (!ac_mask) return;

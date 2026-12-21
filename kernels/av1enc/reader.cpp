@@ -392,7 +392,7 @@ static __attribute__((noinline, AV1_WRAP_OPT)) uint32_t tx4_rv32_fast(
         for (int r = 0; r < 4; ++r) coeff[r * 4 + c] = out[r];
     }
     const uint32_t dc_thr = dc_q - dc_bias, ac_thr = ac_q - ac_bias;
-    uint32_t nz = 0u, nz_bits = 0u;
+    uint32_t nz = 0u, nz_bits = 0u, row_mask = 0u;
     for (int i = 0; i < 16; ++i) {
         int32_t c = coeff[i];
         uint32_t mag = static_cast<uint32_t>(c < 0 ? -c : c);
@@ -406,6 +406,7 @@ static __attribute__((noinline, AV1_WRAP_OPT)) uint32_t tx4_rv32_fast(
         levels[i] = static_cast<int16_t>(qv);
         if (qv) {
             ++nz;
+            row_mask |= (1u << (i >> 2));
             uint32_t a = static_cast<uint32_t>(qv < 0 ? -qv : qv);
             nz_bits += 3u + (a < 4u ? a : (4u + av1enc_log2(a)));
             deq[i] = av1enc_dequant_scalar(qv, step);
@@ -413,14 +414,15 @@ static __attribute__((noinline, AV1_WRAP_OPT)) uint32_t tx4_rv32_fast(
             deq[i] = 0;
         }
     }
-    if (!nz || static_cast<uint64_t>(sse_skip) <=
-               static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nz_bits + 2u)) {
+    const uint64_t rate_pen = static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nz_bits + 2u);
+    if (!nz || static_cast<uint64_t>(sse_skip) <= rate_pen) {
         if (nz) memset(levels, 0, 16u * sizeof(int16_t));
         memcpy(recon, pred, 16u);
         *sse_out = sse_skip;
         *bits_out = 2u;
         return 0u;
     }
+    const uint32_t max_sse_coded = static_cast<uint32_t>(static_cast<uint64_t>(sse_skip) - rate_pen);
     uint32_t sse_coded = 0u;
     if (nz == 1u && deq[0] != 0) {
         int32_t r0 = av1enc_clip16(av1enc_round12(deq[0] * 2896));
@@ -433,6 +435,10 @@ static __attribute__((noinline, AV1_WRAP_OPT)) uint32_t tx4_rv32_fast(
         }
     } else {
         for (int r = 0; r < 4; ++r) {
+            if (!(row_mask & (1u << r))) {
+                row_out[r * 4 + 0] = row_out[r * 4 + 1] = row_out[r * 4 + 2] = row_out[r * 4 + 3] = 0;
+                continue;
+            }
             int32_t out[4];
             av1v3_idct4_1d(deq + r * 4, out);
             for (int c = 0; c < 4; ++c) row_out[r * 4 + c] = av1enc_clip16(out[c]);
@@ -447,10 +453,10 @@ static __attribute__((noinline, AV1_WRAP_OPT)) uint32_t tx4_rv32_fast(
                 int32_t d = static_cast<int32_t>(src[r * 4 + c]) - static_cast<int32_t>(rv);
                 sse_coded += static_cast<uint32_t>(d * d);
             }
+            if (sse_coded >= max_sse_coded) break;
         }
     }
-    if (static_cast<uint64_t>(sse_skip) <=
-        static_cast<uint64_t>(sse_coded) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(nz_bits + 2u)) {
+    if (sse_coded >= max_sse_coded) {
         memset(levels, 0, 16u * sizeof(int16_t));
         memcpy(recon, pred, 16u);
         *sse_out = sse_skip;
@@ -670,7 +676,8 @@ static __attribute__((noinline, AV1_HOT_OPT)) uint32_t av1v3_pick_intra_mode_sse
         pa_c[c] = d_av;
         pl_c[c] = static_cast<int>(av1v3_iabs(d_av));
     }
-    uint32_t s_dc = 0u, s_v = 0u, s_h = 0u, s_sm = 0u, s_pa = 0u;
+    uint32_t sum_sq = 0u, s_v = 0u, s_sm = 0u, s_pa = 0u;
+    int32_t tot_sum = 0, h_adj = 0;
     for (int r = 0; r < N; ++r) {
         const uint8_t * __restrict sr = sy + r * N;
         const int lv = lv_arr[r];
@@ -678,25 +685,28 @@ static __attribute__((noinline, AV1_HOT_OPT)) uint32_t av1v3_pick_intra_mode_sse
         const int sm_r_term = (256 - wr) * bt;
         const int base_pa = lv - tlv;
         const int pt = static_cast<int>(av1v3_iabs(base_pa));
+        int32_t row_sum = 0;
         for (int c = 0; c < N; ++c) {
             const int s = static_cast<int>(sr[c]);
             const int av = av_arr[c];
-            const int d0 = s - dc;
+            row_sum += s;
+            sum_sq += static_cast<uint32_t>(s * s);
             const int d1 = s - av;
-            const int d2 = s - lv;
             const int sm = (wr * av + sm_r_term + w_arr[c] * lv + sm_c_term[c]) >> 9;
             const int d3 = s - sm;
             const int pl = pl_c[c];
             const int ptl = static_cast<int>(av1v3_iabs(base_pa + pa_c[c]));
             const int p_pa = (pl <= pt && pl <= ptl) ? lv : ((pt <= ptl) ? av : tlv);
             const int d4 = s - p_pa;
-            s_dc += static_cast<uint32_t>(d0 * d0);
             s_v  += static_cast<uint32_t>(d1 * d1);
-            s_h  += static_cast<uint32_t>(d2 * d2);
             s_sm += static_cast<uint32_t>(d3 * d3);
             s_pa += static_cast<uint32_t>(d4 * d4);
         }
+        tot_sum += row_sum;
+        h_adj += N * lv * lv - ((lv * row_sum) << 1);
     }
+    const uint32_t s_dc = static_cast<uint32_t>(static_cast<int32_t>(sum_sq) + (N * N) * dc * dc - ((dc * tot_sum) << 1));
+    const uint32_t s_h  = static_cast<uint32_t>(static_cast<int32_t>(sum_sq) + h_adj);
     uint32_t best = s_dc;
     unsigned bm = 0u;
     if (s_v < best)  { best = s_v;  bm = 1u; }
@@ -1042,7 +1052,7 @@ static __attribute__((noinline, optimize("Os"))) void eval_b8_intra_v3(
     int is_inter, int sy0, int sx0, int sby, int sbx,
     int lx0, int ly0,
     uint32_t dc_q, uint32_t ac_q, uint32_t dc_rec, uint32_t ac_rec,
-    uint32_t dc_bias, uint32_t ac_bias, uint32_t lambda, Av1V3Cand8 *best)
+    uint32_t dc_bias, uint32_t ac_bias, uint32_t lambda, uint64_t b8_limit, Av1V3Cand8 *best)
 {
     int clx0 = lx0 >> 1, cly0 = ly0 >> 1;
     int has_ab = (sby > sy0 || ly0 > 0), has_lf = (sbx > sx0 || lx0 > 0);
@@ -1071,15 +1081,6 @@ static __attribute__((noinline, optimize("Os"))) void eval_b8_intra_v3(
     uint8_t best_py[64];
     av1v3_predict_nxn(best_py, 8, aby, lfy, tly, has_ab, has_lf, best_m);
 
-    uint8_t pu[16], pv[16], cru[16], crv[16]; int16_t clu[16], clv[16];
-    av1v3_predict_nxn(pu, 4, abu, lfu, 128u, has_ab, has_lf, 0u);
-    av1v3_predict_nxn(pv, 4, abv, lfv, 128u, has_ab, has_lf, 0u);
-    uint32_t su_c, sv_c, su_s, sv_s, bu_c, bv_c;
-    uint32_t nz_uv = tx4_rv32_fast(su, pu, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clu, cru, &su_c, &su_s, &bu_c)
-                   + tx4_rv32_fast(sv, pv, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clv, crv, &sv_c, &sv_s, &bv_c);
-    uint32_t sse_uv_coded = su_c + sv_c;
-    uint32_t sse_uv_skip  = su_s + sv_s;
-    uint32_t bits_uv = bu_c + bv_c;
     uint8_t cry[64]; int16_t cly[64];
     const uint8_t *sp[8] = {sy};
     const uint8_t *pp[8] = {best_py};
@@ -1089,6 +1090,20 @@ static __attribute__((noinline, optimize("Os"))) void eval_b8_intra_v3(
     sfpu_tx8_batch(1u, sp, 0u, pp, 0u, lambda, lp, rp, 0u, nzo, sseo, bito);
     uint32_t nz_y = nzo[0];
     uint32_t mb = (is_inter ? 8u : 4u) + ((best_m == 1u || best_m == 2u) ? 2u : 0u);
+    uint64_t cut = (best->cost < b8_limit) ? best->cost : b8_limit;
+    uint64_t min_intra = static_cast<uint64_t>(sseo[0]) +
+                         static_cast<uint64_t>(lambda) * static_cast<uint64_t>(mb + (nz_y ? (bito[0] + 6u) : 1u));
+    if (min_intra >= cut) return;
+
+    uint8_t pu[16], pv[16], cru[16], crv[16]; int16_t clu[16], clv[16];
+    av1v3_predict_nxn(pu, 4, abu, lfu, 128u, has_ab, has_lf, 0u);
+    av1v3_predict_nxn(pv, 4, abv, lfv, 128u, has_ab, has_lf, 0u);
+    uint32_t su_c, sv_c, su_s, sv_s, bu_c, bv_c;
+    uint32_t nz_uv = tx4_rv32_fast(su, pu, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clu, cru, &su_c, &su_s, &bu_c)
+                   + tx4_rv32_fast(sv, pv, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clv, crv, &sv_c, &sv_s, &bv_c);
+    uint32_t sse_uv_coded = su_c + sv_c;
+    uint32_t sse_uv_skip  = su_s + sv_s;
+    uint32_t bits_uv = bu_c + bv_c;
     uint32_t is_skip = (nz_y == 0u && nz_uv == 0u);
     uint32_t sse = sseo[0] + (is_skip ? sse_uv_skip : sse_uv_coded);
     uint32_t bits = mb + (is_skip ? 1u : (bito[0] + bits_uv + 2u));
@@ -1113,7 +1128,7 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b8_v3(
     int mi_rows, int mi_cols, int tr0, int tc0, int tr1, int tc1,
     int sy0, int sx0, int sby, int sbx, int r8, int c8,
     uint32_t dc_q, uint32_t ac_q, uint32_t dc_rec, uint32_t ac_rec,
-    uint32_t dc_bias, uint32_t ac_bias, uint32_t lambda, Av1V3Cand8 *best)
+    uint32_t dc_bias, uint32_t ac_bias, uint32_t lambda, uint64_t b8_limit, Av1V3Cand8 *best)
 {
     int lx0 = c8 * 8, ly0 = r8 * 8, clx0 = c8 * 4, cly0 = r8 * 4;
     uint8_t sy[64], su[16], sv[16];
@@ -1213,27 +1228,31 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b8_v3(
                 memset(cly, 0, sizeof(cly));
                 memcpy(cry, best->ry, 64u);
             }
-            uint32_t sse_uv_c = win_skip_uv_sse, bits_uv_c = 4u;
-            if (static_cast<uint64_t>(win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 6ULL &&
-                (nz != 0u || static_cast<uint64_t>(win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 10ULL)) {
-                uint32_t su_c, sv_c, bu_c, bv_c;
-                nz += tx4_rv32_fast(su, best->ru, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clu, cru, &su_c, nullptr, &bu_c)
-                    + tx4_rv32_fast(sv, best->rv, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clv, crv, &sv_c, nullptr, &bv_c);
-                sse_uv_c = su_c + sv_c;
-                bits_uv_c = bu_c + bv_c;
-            } else {
-                memset(clu, 0, sizeof(clu)); memset(clv, 0, sizeof(clv));
-                memcpy(cru, best->ru, 16u); memcpy(crv, best->rv, 16u);
-            }
-            if (nz) {
-                uint32_t bits = win_mb + 3u + bits_y_c + bits_uv_c;
-                uint32_t sse = sse_y_c + sse_uv_c;
-                uint64_t c = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(bits);
-                if (c < best->cost) {
-                    best->cost = c;
-                    best->info = { win_mv.y, win_mv.x, av1v3_bsize_enc(AV1V3_B8), 1u, win_mode, 0u, 0u, AV1V3_TX8 };
-                    memcpy(best->ry, cry, 64u); memcpy(best->ru, cru, 16u); memcpy(best->rv, crv, 16u);
-                    memcpy(best->ly, cly, 128u); memcpy(best->lu, clu, 32u); memcpy(best->lv, clv, 32u);
+            uint64_t min_inter_c = static_cast<uint64_t>(sse_y_c) +
+                                   static_cast<uint64_t>(lambda) * static_cast<uint64_t>(win_mb + 3u + bits_y_c + 4u);
+            if (min_inter_c < best->cost) {
+                uint32_t sse_uv_c = win_skip_uv_sse, bits_uv_c = 4u;
+                if (static_cast<uint64_t>(win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 6ULL &&
+                    (nz != 0u || static_cast<uint64_t>(win_skip_uv_sse) > static_cast<uint64_t>(lambda) * 10ULL)) {
+                    uint32_t su_c, sv_c, bu_c, bv_c;
+                    nz += tx4_rv32_fast(su, best->ru, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clu, cru, &su_c, nullptr, &bu_c)
+                        + tx4_rv32_fast(sv, best->rv, dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, clv, crv, &sv_c, nullptr, &bv_c);
+                    sse_uv_c = su_c + sv_c;
+                    bits_uv_c = bu_c + bv_c;
+                } else {
+                    memset(clu, 0, sizeof(clu)); memset(clv, 0, sizeof(clv));
+                    memcpy(cru, best->ru, 16u); memcpy(crv, best->rv, 16u);
+                }
+                if (nz) {
+                    uint32_t bits = win_mb + 3u + bits_y_c + bits_uv_c;
+                    uint32_t sse = sse_y_c + sse_uv_c;
+                    uint64_t c = static_cast<uint64_t>(sse) + static_cast<uint64_t>(lambda) * static_cast<uint64_t>(bits);
+                    if (c < best->cost) {
+                        best->cost = c;
+                        best->info = { win_mv.y, win_mv.x, av1v3_bsize_enc(AV1V3_B8), 1u, win_mode, 0u, 0u, AV1V3_TX8 };
+                        memcpy(best->ry, cry, 64u); memcpy(best->ru, cru, 16u); memcpy(best->rv, crv, 16u);
+                        memcpy(best->ly, cly, 128u); memcpy(best->lu, clu, 32u); memcpy(best->lv, clv, 32u);
+                    }
                 }
             }
         }
@@ -1241,7 +1260,7 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b8_v3(
     }
 
     eval_b8_intra_v3(ws, rec, sy, su, sv, is_inter, sy0, sx0, sby, sbx, lx0, ly0,
-                     dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, best);
+                     dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, b8_limit, best);
 }
 
 static __attribute__((noinline, optimize("O2"))) void commit_big_skip(
@@ -1367,11 +1386,12 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void encode_sb_v3(
                     c8_tot = static_cast<uint64_t>(lambda) * 4ULL;
                     bool b8_abort = false;
                     for (int dy = 0; dy < 2 && !b8_abort; ++dy) for (int dx = 0; dx < 2; ++dx) {
+                        uint64_t b8_lim = ws->u.enc.c16.cost - c8_tot;
                         eval_b8_v3(ws, rec, is_inter, allow_hp, enable_subpel,
                                    mi_rows, mi_cols, tr0, tc0, tr1, tc1, sy0, sx0, sby, sbx, br * 2 + dy, bc * 2 + dx,
-                                   dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, &ws->u.enc.c8);
+                                   dc_q, ac_q, dc_rec, ac_rec, dc_bias, ac_bias, lambda, b8_lim, &ws->u.enc.c8);
+                        if (ws->u.enc.c8.cost >= b8_lim) { c8_tot = ws->u.enc.c16.cost; b8_abort = true; break; }
                         c8_tot += ws->u.enc.c8.cost;
-                        if (c8_tot >= ws->u.enc.c16.cost) { b8_abort = true; break; }
                         commit_b8(rec, &ws->nb, br * 2 + dy, bc * 2 + dx, &ws->u.enc.c8);
                     }
                     if (c8_tot < ws->u.enc.c16.cost) use_b8 = 1;

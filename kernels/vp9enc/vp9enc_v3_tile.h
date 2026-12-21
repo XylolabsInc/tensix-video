@@ -286,7 +286,13 @@ static inline uint8_t vp9v3_tap8_f12(int a0, int a1, int a2, int a3, int a4, int
     return vp9v3_clip_s7(((a1 + a6) << 2) - (a0 + a7) - (a5 << 4) + 112 * a4 + 37 * a3 - 11 * a2);
 }
 
-static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_h_block(
+#if defined(VP9ENC_BRISC_WRITER) || defined(VP9ENC_NO_WPP_LF)
+#define VP9V3_ME_OPT optimize("O2")
+#else
+#define VP9V3_ME_OPT optimize("Os")
+#endif
+
+static __attribute__((noinline, VP9V3_ME_OPT)) void vp9v3_mc_h_block(
     uint8_t *dst, const uint8_t *src, unsigned src_stride, unsigned W, unsigned H, int fx)
 {
 #ifdef VP9ENC_NO_WPP_LF
@@ -383,7 +389,7 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_h_block(
     }
 }
 
-static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_v_block(
+static __attribute__((noinline, VP9V3_ME_OPT)) void vp9v3_mc_v_block(
     uint8_t *dst, const uint8_t *src, unsigned src_stride, unsigned W, unsigned H, int fy)
 {
 #ifdef VP9ENC_NO_WPP_LF
@@ -491,7 +497,7 @@ static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_v_block(
 }
 
 /* Exact VP9 8-tap regular MC for arbitrary WxH block inside padded ref window (Y: 104x104 off=19, UV: 56x56 off=11). */
-static __attribute__((noinline, optimize("O2"))) void vp9v3_mc_win_core(
+static __attribute__((noinline, VP9V3_ME_OPT)) void vp9v3_mc_win_core(
     uint8_t *dst, unsigned W, unsigned H, const uint8_t *win, unsigned win_stride,
     int bx, int by, int fx, int fy, uint8_t *im)
 {
@@ -536,7 +542,7 @@ static inline uint32_t vp9v3_iabs(int d) {
     return (uint32_t)((d ^ m) - m);
 }
 
-static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_int_win(
+static __attribute__((noinline, VP9V3_ME_OPT)) uint32_t vp9v3_sad_int_win(
     const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
     unsigned lx0, unsigned ly0, unsigned lw, unsigned lh, int dy, int dx, uint32_t limit = ~0u)
 {
@@ -556,7 +562,7 @@ static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_int_win(
     return sad;
 }
 
-static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
+static __attribute__((noinline, VP9V3_ME_OPT)) uint32_t vp9v3_sad_bilin_win(
     const uint8_t src_y[64 * 64], const uint8_t ref_y[104 * 104],
     unsigned lx0, unsigned ly0, unsigned lw, unsigned lh, int mv_r, int mv_c, uint32_t limit = ~0u)
 {
@@ -584,6 +590,39 @@ static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
                     if (sad >= limit) return sad;
                 }
             } else {
+#if defined(VP9ENC_NO_WPP_LF) || defined(VP9ENC_BRISC_WRITER)
+                if (qx == 1) {
+                    for (unsigned r = 0u; r < lh; ++r) {
+                        const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                        const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+                        int v0 = r0[0];
+                        for (unsigned c = 0u; c < lw; c += 4u) {
+                            int v1 = r0[c + 1u], v2 = r0[c + 2u], v3 = r0[c + 3u], v4 = r0[c + 4u];
+                            sad += vp9v3_iabs((int)s[c + 0u] - (((v0 << 1) + v0 + v1 + 2) >> 2))
+                                 + vp9v3_iabs((int)s[c + 1u] - (((v1 << 1) + v1 + v2 + 2) >> 2))
+                                 + vp9v3_iabs((int)s[c + 2u] - (((v2 << 1) + v2 + v3 + 2) >> 2))
+                                 + vp9v3_iabs((int)s[c + 3u] - (((v3 << 1) + v3 + v4 + 2) >> 2));
+                            v0 = v4;
+                        }
+                        if (sad >= limit) return sad;
+                    }
+                } else {
+                    for (unsigned r = 0u; r < lh; ++r) {
+                        const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                        const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx;
+                        int v0 = r0[0];
+                        for (unsigned c = 0u; c < lw; c += 4u) {
+                            int v1 = r0[c + 1u], v2 = r0[c + 2u], v3 = r0[c + 3u], v4 = r0[c + 4u];
+                            sad += vp9v3_iabs((int)s[c + 0u] - (((v1 << 1) + v1 + v0 + 2) >> 2))
+                                 + vp9v3_iabs((int)s[c + 1u] - (((v2 << 1) + v2 + v1 + 2) >> 2))
+                                 + vp9v3_iabs((int)s[c + 2u] - (((v3 << 1) + v3 + v2 + 2) >> 2))
+                                 + vp9v3_iabs((int)s[c + 3u] - (((v4 << 1) + v4 + v3 + 2) >> 2));
+                            v0 = v4;
+                        }
+                        if (sad >= limit) return sad;
+                    }
+                }
+#else
                 const int qx3 = (qx == 3);
                 for (unsigned r = 0u; r < lh; ++r) {
                     const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
@@ -599,6 +638,7 @@ static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
                     }
                     if (sad >= limit) return sad;
                 }
+#endif
             }
             return sad;
         }
@@ -677,6 +717,45 @@ static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
             return sad;
         }
         if (qy == 2) {
+#if defined(VP9ENC_NO_WPP_LF) || defined(VP9ENC_BRISC_WRITER)
+            if (qx == 1) {
+                for (unsigned r = 0u; r < lh; ++r) {
+                    const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                    const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx, *r1 = r0 + 104;
+                    int c0 = (int)r0[0] + (int)r1[0];
+                    for (unsigned c = 0u; c < lw; c += 4u) {
+                        int c1 = (int)r0[c + 1u] + (int)r1[c + 1u];
+                        int c2 = (int)r0[c + 2u] + (int)r1[c + 2u];
+                        int c3 = (int)r0[c + 3u] + (int)r1[c + 3u];
+                        int c4 = (int)r0[c + 4u] + (int)r1[c + 4u];
+                        sad += vp9v3_iabs((int)s[c + 0u] - (((c0 << 1) + c0 + c1 + 4) >> 3))
+                             + vp9v3_iabs((int)s[c + 1u] - (((c1 << 1) + c1 + c2 + 4) >> 3))
+                             + vp9v3_iabs((int)s[c + 2u] - (((c2 << 1) + c2 + c3 + 4) >> 3))
+                             + vp9v3_iabs((int)s[c + 3u] - (((c3 << 1) + c3 + c4 + 4) >> 3));
+                        c0 = c4;
+                    }
+                    if (sad >= limit) return sad;
+                }
+            } else {
+                for (unsigned r = 0u; r < lh; ++r) {
+                    const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
+                    const uint8_t *r0 = ref_y + (by + (int)r) * 104 + bx, *r1 = r0 + 104;
+                    int c0 = (int)r0[0] + (int)r1[0];
+                    for (unsigned c = 0u; c < lw; c += 4u) {
+                        int c1 = (int)r0[c + 1u] + (int)r1[c + 1u];
+                        int c2 = (int)r0[c + 2u] + (int)r1[c + 2u];
+                        int c3 = (int)r0[c + 3u] + (int)r1[c + 3u];
+                        int c4 = (int)r0[c + 4u] + (int)r1[c + 4u];
+                        sad += vp9v3_iabs((int)s[c + 0u] - (((c1 << 1) + c1 + c0 + 4) >> 3))
+                             + vp9v3_iabs((int)s[c + 1u] - (((c2 << 1) + c2 + c1 + 4) >> 3))
+                             + vp9v3_iabs((int)s[c + 2u] - (((c3 << 1) + c3 + c2 + 4) >> 3))
+                             + vp9v3_iabs((int)s[c + 3u] - (((c4 << 1) + c4 + c3 + 4) >> 3));
+                        c0 = c4;
+                    }
+                    if (sad >= limit) return sad;
+                }
+            }
+#else
             const int qx3 = (qx == 3);
             for (unsigned r = 0u; r < lh; ++r) {
                 const uint8_t *s = src_y + (ly0 + r) * 64u + lx0;
@@ -693,6 +772,7 @@ static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
                 }
                 if (sad >= limit) return sad;
             }
+#endif
             return sad;
         }
         const int sw = (qy == 3) ? 1 : 0;
@@ -729,12 +809,6 @@ static __attribute__((noinline, optimize("O2"))) uint32_t vp9v3_sad_bilin_win(
     }
     return sad;
 }
-
-#if defined(VP9ENC_BRISC_WRITER) || defined(VP9ENC_NO_WPP_LF)
-#define VP9V3_ME_OPT optimize("O2")
-#else
-#define VP9V3_ME_OPT optimize("Os")
-#endif
 
 /* Fast hierarchical diamond + 4-dir subpel ME (bounded early-exit + opposite-dir skip). */
 static __attribute__((noinline, VP9V3_ME_OPT)) Vp9V3Mv vp9v3_search_mv_win(

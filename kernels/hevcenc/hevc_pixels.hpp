@@ -551,7 +551,7 @@ inline void hevc_intra_predict_from_ref(uint8_t *pred, int n, bool is_chroma, ui
 }
 
 // Fused 8x8 luma intra SAD with row/column early exit (p must already be smoothed for modes {0, 2, 18, 34}).
-__attribute__((noinline, HEVC_SLICE_OPT))
+__attribute__((noinline, HEVC_I_OPT))
 inline uint32_t hevc_intra_sad_8x8(const uint8_t *src_y, int bx, int by,
                                    uint8_t mode, const uint8_t p[33], uint32_t limit) {
     const int tl = p[16];
@@ -589,16 +589,21 @@ inline uint32_t hevc_intra_sad_8x8(const uint8_t *src_y, int bx, int by,
         }
         for (int y = 1; y < 8; ++y) {
             const uint8_t *sr = src_y + (by + y) * 16 + bx;
-            s += uint32_t(iabs(int(sr[0]) - ((int(p[15 - y]) + dc3) >> 2)))
-               + uint32_t(iabs(int(sr[1]) - dc)) + uint32_t(iabs(int(sr[2]) - dc))
+            s += uint32_t(iabs(int(sr[0]) - ((int(p[15 - y]) + dc3) >> 2)));
+#ifdef HEVCENC_SLICE_I
+            s += uint32_t(iabs(int(sr[1]) - dc)) + uint32_t(iabs(int(sr[2]) - dc))
                + uint32_t(iabs(int(sr[3]) - dc)) + uint32_t(iabs(int(sr[4]) - dc))
                + uint32_t(iabs(int(sr[5]) - dc)) + uint32_t(iabs(int(sr[6]) - dc))
                + uint32_t(iabs(int(sr[7]) - dc));
+#else
+            for (int x = 1; x < 8; ++x) s += uint32_t(iabs(int(sr[x]) - dc));
+#endif
             if (s >= limit) return s;
         }
         return s;
     }
     if (mode == mode_vert) {
+#ifdef HEVCENC_SLICE_I
         const int t0 = top[0], t1 = top[1], t2 = top[2], t3 = top[3];
         const int t4 = top[4], t5 = top[5], t6 = top[6], t7 = top[7];
         for (int y = 0; y < 8; ++y) {
@@ -610,6 +615,15 @@ inline uint32_t hevc_intra_sad_8x8(const uint8_t *src_y, int bx, int by,
                + uint32_t(iabs(int(sr[6]) - t6)) + uint32_t(iabs(int(sr[7]) - t7));
             if (s >= limit) return s;
         }
+#else
+        const int t0 = top[0];
+        for (int y = 0; y < 8; ++y) {
+            const uint8_t *sr = src_y + (by + y) * 16 + bx;
+            s += uint32_t(iabs(int(sr[0]) - int(clip_u8(t0 + ((int(p[15 - y]) - tl) >> 1)))));
+            for (int x = 1; x < 8; ++x) s += uint32_t(iabs(int(sr[x]) - int(top[x])));
+            if (s >= limit) return s;
+        }
+#endif
         return s;
     }
     if (mode == mode_horiz) {
@@ -623,10 +637,14 @@ inline uint32_t hevc_intra_sad_8x8(const uint8_t *src_y, int bx, int by,
         for (int y = 1; y < 8; ++y) {
             const uint8_t *sr = src_y + (by + y) * 16 + bx;
             const int lv = p[15 - y];
+#ifdef HEVCENC_SLICE_I
             s += uint32_t(iabs(int(sr[0]) - lv)) + uint32_t(iabs(int(sr[1]) - lv))
                + uint32_t(iabs(int(sr[2]) - lv)) + uint32_t(iabs(int(sr[3]) - lv))
                + uint32_t(iabs(int(sr[4]) - lv)) + uint32_t(iabs(int(sr[5]) - lv))
                + uint32_t(iabs(int(sr[6]) - lv)) + uint32_t(iabs(int(sr[7]) - lv));
+#else
+            for (int x = 0; x < 8; ++x) s += uint32_t(iabs(int(sr[x]) - lv));
+#endif
             if (s >= limit) return s;
         }
         return s;
@@ -663,10 +681,14 @@ inline uint32_t hevc_intra_sad_8x8(const uint8_t *src_y, int bx, int by,
                     a = b;
                 }
             } else {
+#ifdef HEVCENC_SLICE_I
                 s += uint32_t(iabs(int(sr[0]) - int(rm[0]))) + uint32_t(iabs(int(sr[1]) - int(rm[1])))
                    + uint32_t(iabs(int(sr[2]) - int(rm[2]))) + uint32_t(iabs(int(sr[3]) - int(rm[3])))
                    + uint32_t(iabs(int(sr[4]) - int(rm[4]))) + uint32_t(iabs(int(sr[5]) - int(rm[5])))
                    + uint32_t(iabs(int(sr[6]) - int(rm[6]))) + uint32_t(iabs(int(sr[7]) - int(rm[7])));
+#else
+                for (int x = 0; x < 8; ++x) s += uint32_t(iabs(int(sr[x]) - int(rm[x])));
+#endif
             }
             if (s >= limit) return s;
         }
@@ -699,10 +721,14 @@ inline uint32_t hevc_intra_sad_8x8(const uint8_t *src_y, int bx, int by,
                 a = b;
             }
         } else {
+#ifdef HEVCENC_SLICE_I
             s += uint32_t(iabs(int(sc[0]) - int(rm[0])))   + uint32_t(iabs(int(sc[16]) - int(rm[1])))
                + uint32_t(iabs(int(sc[32]) - int(rm[2])))  + uint32_t(iabs(int(sc[48]) - int(rm[3])))
                + uint32_t(iabs(int(sc[64]) - int(rm[4])))  + uint32_t(iabs(int(sc[80]) - int(rm[5])))
                + uint32_t(iabs(int(sc[96]) - int(rm[6])))  + uint32_t(iabs(int(sc[112]) - int(rm[7])));
+#else
+            for (int y = 0; y < 8; ++y) s += uint32_t(iabs(int(sc[y * 16]) - int(rm[y])));
+#endif
         }
         if (s >= limit) return s;
     }
@@ -1184,38 +1210,76 @@ static uint32_t sad_rect_bilinear_qpel_compact(const uint8_t *src_y, const RefVi
             }
             return s;
         }
-        const int wx0 = 4 - fx, wx1 = fx;
+        if (fx == 2) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src_y + (oy + y) * 16 + ox, *r0 = base + y * S;
+                int v0 = r0[0];
+                for (int x = 0; x < rw; x += 2) {
+                    const int v1 = r0[x + 1], v2 = r0[x + 2];
+                    s += uint32_t(iabs(int(sr[x + 0]) - ((v0 + v1 + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 1]) - ((v1 + v2 + 1) >> 1)));
+                    v0 = v2;
+                }
+                if (s >= limit) return s;
+            }
+            return s;
+        }
+        const bool fx3 = (fx == 3);
         for (int y = 0; y < rh; ++y) {
             const uint8_t *sr = src_y + (oy + y) * 16 + ox, *r0 = base + y * S;
-            int a0 = r0[0];
-            for (int x = 0; x < rw; ++x) {
-                const int a1 = r0[x + 1];
-                s += uint32_t(iabs(int(sr[x]) - ((wx0 * a0 + wx1 * a1 + 2) >> 2)));
-                a0 = a1;
+            int v0 = r0[0];
+            for (int x = 0; x < rw; x += 2) {
+                const int v1 = r0[x + 1], v2 = r0[x + 2];
+                const int p0 = ((fx3 ? v1 : v0) << 1) + v0 + v1 + 2;
+                const int p1 = ((fx3 ? v2 : v1) << 1) + v1 + v2 + 2;
+                s += uint32_t(iabs(int(sr[x + 0]) - (p0 >> 2)))
+                   + uint32_t(iabs(int(sr[x + 1]) - (p1 >> 2)));
+                v0 = v2;
+            }
+            if (s >= limit) return s;
+        }
+        return s;
+    }
+    if (fx == 0) {
+        if (fy == 2) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+                const uint8_t *r0 = base + y * S, *r1 = r0 + S;
+                for (int x = 0; x < rw; x += 4) {
+                    s += uint32_t(iabs(int(sr[x + 0]) - ((int(r0[x + 0]) + int(r1[x + 0]) + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 1]) - ((int(r0[x + 1]) + int(r1[x + 1]) + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 2]) - ((int(r0[x + 2]) + int(r1[x + 2]) + 1) >> 1)))
+                       + uint32_t(iabs(int(sr[x + 3]) - ((int(r0[x + 3]) + int(r1[x + 3]) + 1) >> 1)));
+                }
+                if (s >= limit) return s;
+            }
+            return s;
+        }
+        const bool sw = (fy == 3);
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+            const uint8_t *ra = base + (y + (sw ? 1 : 0)) * S;
+            const uint8_t *rb = base + (y + (sw ? 0 : 1)) * S;
+            for (int x = 0; x < rw; x += 2) {
+                const int a0 = ra[x + 0], a1 = ra[x + 1];
+                s += uint32_t(iabs(int(sr[x + 0]) - (((a0 << 1) + a0 + int(rb[x + 0]) + 2) >> 2)))
+                   + uint32_t(iabs(int(sr[x + 1]) - (((a1 << 1) + a1 + int(rb[x + 1]) + 2) >> 2)));
             }
             if (s >= limit) return s;
         }
         return s;
     }
     const int wx0 = 4 - fx, wx1 = fx, wy0 = 4 - fy, wy1 = fy;
-    if (fx == 0) {
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *sr = src_y + (oy + y) * 16 + ox;
-            const uint8_t *r0 = base + y * S, *r1 = r0 + S;
-            for (int x = 0; x < rw; ++x)
-                s += uint32_t(iabs(int(sr[x]) - ((wy0 * int(r0[x]) + wy1 * int(r1[x]) + 2) >> 2)));
-            if (s >= limit) return s;
-        }
-        return s;
-    }
     for (int y = 0; y < rh; ++y) {
         const uint8_t *sr = src_y + (oy + y) * 16 + ox;
         const uint8_t *r0 = base + y * S, *r1 = r0 + S;
         int t0 = wy0 * int(r0[0]) + wy1 * int(r1[0]);
-        for (int x = 0; x < rw; ++x) {
+        for (int x = 0; x < rw; x += 2) {
             const int t1 = wy0 * int(r0[x + 1]) + wy1 * int(r1[x + 1]);
-            s += uint32_t(iabs(int(sr[x]) - ((wx0 * t0 + wx1 * t1 + 8) >> 4)));
-            t0 = t1;
+            const int t2 = wy0 * int(r0[x + 2]) + wy1 * int(r1[x + 2]);
+            s += uint32_t(iabs(int(sr[x + 0]) - ((wx0 * t0 + wx1 * t1 + 8) >> 4)))
+               + uint32_t(iabs(int(sr[x + 1]) - ((wx0 * t1 + wx1 * t2 + 8) >> 4)));
+            t0 = t2;
         }
         if (s >= limit) return s;
     }
@@ -1230,6 +1294,11 @@ __attribute__((noinline, optimize("Os"))) inline PuChoice search_pu_best(const u
     const uint32_t slam = sad_lambda[clamp_int(qp, 0, 51)];
     uint8_t tmp[128];
     auto eval_satd_pu = [&](int qx, int qy) -> uint32_t {
+        if (((qx | qy) & 3) == 0) {
+            return block_satd(src_y, 16, ox, oy,
+                              ref.y + (oy + (qy >> 2)) * ref.y_stride + (ox + (qx >> 2)),
+                              ref.y_stride, rw, rh);
+        }
         hevc_inter_predict_luma_rect(tmp, rw, ref, ox, oy, rw, rh, qx, qy);
         return block_satd(src_y, 16, ox, oy, tmp, rw, rw, rh);
     };
@@ -1927,6 +1996,13 @@ __attribute__((noinline, optimize("O2"))) inline bool search_qpel_mv_lookahead(c
     return true;
 }
 
+struct IntSadCache {
+    int8_t dx[5];
+    int8_t dy[5];
+    uint32_t sad[5];
+    unsigned n;
+};
+
 // Integer axial diamond [-16,+16], bilinear half-pel, and 8-tap quarter-pel motion search.
 // -> 8-neighbor bilinear qpel + exact 8-tap verify.
 __attribute__((noinline, HEVC_I_OPT)) inline Mv search_qpel_mv(const uint8_t *src_y, const RefView &ref,
@@ -1934,7 +2010,8 @@ __attribute__((noinline, HEVC_I_OPT)) inline Mv search_qpel_mv(const uint8_t *sr
                          uint8_t *out_py = nullptr, bool *out_has_py = nullptr,
                          uint32_t *out_sad_y = nullptr,
                          const Mv *extra_seeds = nullptr, int num_extra = 0,
-                         const MeHint *hint = nullptr) {
+                         const MeHint *hint = nullptr,
+                         const IntSadCache *sad_cache = nullptr) {
     if (out_has_py) *out_has_py = false;
     const uint32_t lam = sad_lambda[clamp_int(qp, 0, 51)];
     auto mvd_cost = [&](int qx, int qy) -> uint32_t {
@@ -1942,15 +2019,24 @@ __attribute__((noinline, HEVC_I_OPT)) inline Mv search_qpel_mv(const uint8_t *sr
         const uint32_t b1 = approx_mvd_bits(qx - amvp[1].x, qy - amvp[1].y);
         return (b0 <= b1) ? b0 : b1;
     };
+    auto lookup_or_sad = [&](int dx, int dy, uint32_t limit) -> uint32_t {
+        if (sad_cache) {
+            for (unsigned k = 0; k < sad_cache->n; ++k) {
+                if (int(sad_cache->dx[k]) == dx && int(sad_cache->dy[k]) == dy)
+                    return sad_cache->sad[k];
+            }
+        }
+        return sad_16x16_ref_bounded(src_y, ref, dx, dy, limit);
+    };
 
     int bx = 0, by = 0;
-    uint32_t best = sad_16x16_ref_bounded(src_y, ref, 0, 0, ~0u) + lam * mvd_cost(0, 0);
+    uint32_t best = lookup_or_sad(0, 0, ~0u) + lam * mvd_cost(0, 0);
     int8_t tested_x[8]{0}, tested_y[8]{0};
     unsigned n_tested = 1u;
     auto eval_int = [&](int dx, int dy) -> uint32_t {
         const uint32_t pen = lam * mvd_cost(dx * 4, dy * 4);
         if (pen >= best) return best;
-        return pen + sad_16x16_ref_bounded(src_y, ref, dx, dy, best - pen);
+        return pen + lookup_or_sad(dx, dy, best - pen);
     };
     auto try_seed_int = [&](int px, int py) {
         px = clamp_int(px, -16, 16);
@@ -2843,7 +2929,9 @@ inline void wait_me_hint_token(const MeHint *hint, uint32_t hint_token) {
 
 __attribute__((noinline, optimize("O2")))
 inline uint32_t sse_sad_16x16_strided(const uint8_t *src_y, const uint8_t *py_src, int py_str,
-                                      uint32_t &out_sady) {
+                                      uint32_t &out_sady,
+                                      uint32_t sse_lim = ~0u, uint32_t sad_lim = ~0u,
+                                      bool *out_complete = nullptr) {
     uint32_t sse = 0, sady = 0;
     for (int y = 0; y < 16; ++y) {
         const uint8_t *sr = src_y + y * 16;
@@ -2856,8 +2944,14 @@ inline uint32_t sse_sad_16x16_strided(const uint8_t *src_y, const uint8_t *py_sr
             sse += uint32_t(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
             sady += uint32_t(iabs(d0) + iabs(d1) + iabs(d2) + iabs(d3));
         }
+        if (sse >= sse_lim && sady >= sad_lim) {
+            out_sady = sady;
+            if (out_complete) *out_complete = false;
+            return sse;
+        }
     }
     out_sady = sady;
+    if (out_complete) *out_complete = true;
     return sse;
 }
 
@@ -2902,11 +2996,12 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
     uint32_t best_cost = 0xffffffffu;
     uint32_t best_inter_sad_y = 0xffffffffu;
 
-    // 1. P_Skip across unique Merge candidates (luma-first chroma skip)
+    // 1. P_Skip across unique Merge candidates (luma-first chroma skip + integer SAD reuse cache)
     unsigned best_merge_idx = 0;
     uint32_t best_skip_sse = 0xffffffffu;
     uint32_t best_merge_sad_y = 0;
     uint8_t best_m_py[256], best_m_pu[64], best_m_pv[64];
+    IntSadCache sad_cache{};
     for (unsigned mi = 0; mi < 5; ++mi) {
         bool dup = false;
         for (unsigned prev = 0; prev < mi; ++prev) {
@@ -2923,10 +3018,23 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
         } else {
             hevc_inter_predict_luma_qpel(py, ref, merge_list[mi].x, merge_list[mi].y);
         }
+        const uint32_t pen_m = lam * (2u + mi);
+        const uint32_t cost_lim = (best_cost > pen_m) ? (best_cost - pen_m) : 0u;
+        const uint32_t sse_lim = (cost_lim > best_skip_sse) ? cost_lim : best_skip_sse;
         uint32_t sady = 0;
-        uint32_t sse = sse_sad_16x16_strided(src_y, py_src, py_str, sady);
+        bool full_y = false;
+        uint32_t sse = sse_sad_16x16_strided(src_y, py_src, py_str, sady, sse_lim, best_inter_sad_y, &full_y);
+        if (full_y && int_y && sad_cache.n < 5u) {
+            const int dx = merge_list[mi].x >> 2, dy = merge_list[mi].y >> 2;
+            if (dx >= -16 && dx <= 16 && dy >= -16 && dy <= 16) {
+                sad_cache.dx[sad_cache.n] = int8_t(dx);
+                sad_cache.dy[sad_cache.n] = int8_t(dy);
+                sad_cache.sad[sad_cache.n] = sady;
+                ++sad_cache.n;
+            }
+        }
         if (sady < best_inter_sad_y) best_inter_sad_y = sady;
-        if (sse + lam * (2u + mi) >= best_cost && sse >= best_skip_sse) continue;
+        if (!full_y || (sse + pen_m >= best_cost && sse >= best_skip_sse)) continue;
         const bool int_uv = ((merge_list[mi].x | merge_list[mi].y) & 7) == 0;
         const uint8_t *pu_src = pu, *pv_src = pv;
         int uv_str = 8;
@@ -2936,17 +3044,18 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
             pu_src = ref.u + uv_off;
             pv_src = ref.v + uv_off;
             sse += sse_plane_8x8_strided(src_u, pu_src, uv_str);
-            if (sse + lam * (2u + mi) >= best_cost && sse >= best_skip_sse) continue;
+            if (sse + pen_m >= best_cost && sse >= best_skip_sse) continue;
             sse += sse_plane_8x8_strided(src_v, pv_src, uv_str);
         } else {
             hevc_inter_predict_chroma_epel(pu, ref.u, ref.uv_stride, merge_list[mi].x, merge_list[mi].y);
             sse += sse_plane_8x8_strided(src_u, pu_src, 8);
-            if (sse + lam * (2u + mi) >= best_cost && sse >= best_skip_sse) continue;
+            if (sse + pen_m >= best_cost && sse >= best_skip_sse) continue;
             hevc_inter_predict_chroma_epel(pv, ref.v, ref.uv_stride, merge_list[mi].x, merge_list[mi].y);
             sse += sse_plane_8x8_strided(src_v, pv_src, 8);
         }
-        const uint32_t cost = sse + lam * (2u + mi);
-        if (sse < best_skip_sse) {
+        const uint32_t cost = sse + pen_m;
+        const bool upd_skip = (sse < best_skip_sse);
+        if (upd_skip) {
             best_skip_sse = sse;
             best_merge_idx = mi;
             best_merge_sad_y = sady;
@@ -2966,9 +3075,15 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
             out.part_mode = 0; out.merge_flag2 = 0; out.merge_idx2 = 0; out.mvp_flag2 = 0; out.mvd2_x = 0; out.mvd2_y = 0;
             __builtin_memset(out.cbf_y, 0, 16);
             for (int i = 0; i < 4; ++i) { out.cbf_u[i] = 0; out.cbf_v[i] = 0; out.split_tu[i] = 0; }
-            copy_rect_u8(out.pixels, py_src, py_str, 16, 16);
-            copy_rect_u8(out.pixels + 256, pu_src, uv_str, 8, 8);
-            copy_rect_u8(out.pixels + 320, pv_src, uv_str, 8, 8);
+            if (upd_skip) {
+                __builtin_memcpy(out.pixels, best_m_py, 256);
+                __builtin_memcpy(out.pixels + 256, best_m_pu, 64);
+                __builtin_memcpy(out.pixels + 320, best_m_pv, 64);
+            } else {
+                copy_rect_u8(out.pixels, py_src, py_str, 16, 16);
+                copy_rect_u8(out.pixels + 256, pu_src, uv_str, 8, 8);
+                copy_rect_u8(out.pixels + 320, pv_src, uv_str, 8, 8);
+            }
             if (best_cost <= lam * 8u) break;
         }
     }
@@ -2981,7 +3096,7 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
         const uint32_t slam = sad_lambda[clamp_int(qp, 0, 51)];
         uint8_t pu[64], pv[64];
         uint32_t amvp_sad = 0;
-        const Mv mv = search_qpel_mv(src_y, ref, amvp_list, qp, amvp_py, &has_amvp_py, &amvp_sad, merge_list, 4, hint);
+        const Mv mv = search_qpel_mv(src_y, ref, amvp_list, qp, amvp_py, &has_amvp_py, &amvp_sad, merge_list, 4, hint, &sad_cache);
         const uint32_t b0 = approx_mvd_bits(mv.x - amvp_list[0].x, mv.y - amvp_list[0].y);
         const uint32_t b1 = approx_mvd_bits(mv.x - amvp_list[1].x, mv.y - amvp_list[1].y);
         const uint8_t mvp_idx = (b1 < b0) ? 1u : 0u;

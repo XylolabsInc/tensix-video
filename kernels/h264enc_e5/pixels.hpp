@@ -1482,6 +1482,7 @@ inline void analyze_i16(Pixels &w, Record &out, const Edges *above, const Edges 
 }
 
 template<class Math>
+__attribute__((noinline, optimize("O2")))
 inline void finish_inter_from_pred(Pixels &w, Record &out, int qp, Math &math) {
     math.transform(w.blocks, w.source, w.prediction);
     const int uv_qp = chroma_qp(qp);
@@ -2513,6 +2514,7 @@ bool eval_p_intra16_fallback(Pixels &w, Record &out, unsigned best_rd,
 }
 
 template<class Math>
+__attribute__((noinline, optimize("O2")))
 inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
                       const Edges *above, const Edges *left,
                       const MotionInfo *mv_a, const MotionInfo *mv_b,
@@ -2571,9 +2573,12 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
         skip_ok = true;
     } else if (have_skip_y && skip_y_sse + lambda <= best_rd) {
         inter_predict_chroma(sp + 256, ref.u, ref.uv_stride, skip_x, skip_y);
-        inter_predict_chroma(sp + 320, ref.v, ref.uv_stride, skip_x, skip_y);
-        rd_skip = skip_y_sse + fast_sse_u8(w.source + 256, sp + 256, 128) + lambda;
-        skip_ok = true;
+        const unsigned skip_yu = skip_y_sse + fast_sse_u8(w.source + 256, sp + 256, 64);
+        if (skip_yu + lambda <= best_rd) {
+            inter_predict_chroma(sp + 320, ref.v, ref.uv_stride, skip_x, skip_y);
+            rd_skip = skip_yu + fast_sse_u8(w.source + 320, sp + 320, 64) + lambda;
+            skip_ok = true;
+        }
     }
     if (skip_ok && rd_skip <= best_rd) {
         best_rd = rd_skip;

@@ -752,40 +752,96 @@ inline void hevc_interp_v_row(uint8_t *out, const int16_t *trow) {
         out[x] = clip_u8((luma_tap8_f<Fy>(trow + x, 16) + 2048) >> 12);
 }
 
+static inline int hevc_tap8_f2(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7) {
+    return (a3 + a4) * 40 - (a2 + a5) * 11 + ((a1 + a6) << 2) - (a0 + a7);
+}
+static inline int hevc_tap7_f1(int a0, int a1, int a2, int a3, int a4, int a5, int a6) {
+    return -a0 + (a1 << 2) - 10 * a2 + 58 * a3 + 17 * a4 - 5 * a5 + a6;
+}
+static inline int hevc_tap7_f3(int a0, int a1, int a2, int a3, int a4, int a5, int a6) {
+    return a0 - 5 * a1 + 17 * a2 + 58 * a3 - 10 * a4 + (a5 << 2) - a6;
+}
+
 template<int Fx>
 inline void hevc_luma_h_1d(uint8_t *dst, int dst_stride, const uint8_t *base, int S, int rw, int rh) {
-    for (int y = 0; y < rh; ++y) {
-        const uint8_t *r = base + y * S;
-        uint8_t *out = dst + y * dst_stride;
-        for (int x = 0; x < rw; ++x)
-            out[x] = clip_u8((luma_tap8_f<Fx>(r + x, 1) + 32) >> 6);
+    if constexpr (Fx == 2) {
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *r = base + y * S - 3;
+            uint8_t *out = dst + y * dst_stride;
+            int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4], a5 = r[5], a6 = r[6];
+            for (int x = 0; x < rw; x += 2) {
+                const int a7 = r[x + 7];
+                out[x + 0] = clip_u8((hevc_tap8_f2(a0, a1, a2, a3, a4, a5, a6, a7) + 32) >> 6);
+                a0 = r[x + 8];
+                out[x + 1] = clip_u8((hevc_tap8_f2(a1, a2, a3, a4, a5, a6, a7, a0) + 32) >> 6);
+                const int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
+            }
+        }
+    } else if constexpr (Fx == 1) {
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *r = base + y * S - 3;
+            uint8_t *out = dst + y * dst_stride;
+            int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4], a5 = r[5];
+            for (int x = 0; x < rw; ++x) {
+                const int a6 = r[x + 6];
+                out[x] = clip_u8((hevc_tap7_f1(a0, a1, a2, a3, a4, a5, a6) + 32) >> 6);
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6;
+            }
+        }
+    } else {
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *r = base + y * S - 2;
+            uint8_t *out = dst + y * dst_stride;
+            int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4], a5 = r[5];
+            for (int x = 0; x < rw; ++x) {
+                const int a6 = r[x + 6];
+                out[x] = clip_u8((hevc_tap7_f3(a0, a1, a2, a3, a4, a5, a6) + 32) >> 6);
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6;
+            }
+        }
     }
 }
 
 template<int Fy>
 inline void hevc_luma_v_1d(uint8_t *dst, int dst_stride, const uint8_t *base, int S, int rw, int rh) {
-    for (int y = 0; y < rh; ++y) {
-        const uint8_t *r3 = base + y * S;
-        const uint8_t *r2 = r3 - S, *r1 = r2 - S, *r0 = r1 - S;
-        const uint8_t *r4 = r3 + S, *r5 = r4 + S, *r6 = r5 + S, *r7 = r6 + S;
-        uint8_t *out = dst + y * dst_stride;
-        if constexpr (Fy == 2) {
-            for (int x = 0; x < rw; ++x) {
-                const int v = (int(r3[x]) + int(r4[x])) * 40 - (int(r2[x]) + int(r5[x])) * 11
-                            + ((int(r1[x]) + int(r6[x])) << 2) - (int(r0[x]) + int(r7[x]));
-                out[x] = clip_u8((v + 32) >> 6);
+    if constexpr (Fy == 2) {
+        for (int x = 0; x < rw; ++x) {
+            const uint8_t *p = base - 3 * S + x;
+            int a0 = p[0], a1 = p[S], a2 = p[2 * S], a3 = p[3 * S], a4 = p[4 * S], a5 = p[5 * S], a6 = p[6 * S];
+            const uint8_t *np = p + 7 * S;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; y += 2) {
+                const int a7 = *np; np += S;
+                *out = clip_u8((hevc_tap8_f2(a0, a1, a2, a3, a4, a5, a6, a7) + 32) >> 6); out += dst_stride;
+                a0 = *np; np += S;
+                *out = clip_u8((hevc_tap8_f2(a1, a2, a3, a4, a5, a6, a7, a0) + 32) >> 6); out += dst_stride;
+                const int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
             }
-        } else if constexpr (Fy == 1) {
-            for (int x = 0; x < rw; ++x) {
-                const int v = -int(r0[x]) + (int(r1[x]) << 2) - 10 * int(r2[x])
-                            + 58 * int(r3[x]) + 17 * int(r4[x]) - 5 * int(r5[x]) + int(r6[x]);
-                out[x] = clip_u8((v + 32) >> 6);
+        }
+    } else if constexpr (Fy == 1) {
+        for (int x = 0; x < rw; ++x) {
+            const uint8_t *p = base - 3 * S + x;
+            int a0 = p[0], a1 = p[S], a2 = p[2 * S], a3 = p[3 * S], a4 = p[4 * S], a5 = p[5 * S];
+            const uint8_t *np = p + 6 * S;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; ++y) {
+                const int a6 = *np; np += S;
+                *out = clip_u8((hevc_tap7_f1(a0, a1, a2, a3, a4, a5, a6) + 32) >> 6); out += dst_stride;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6;
             }
-        } else {
-            for (int x = 0; x < rw; ++x) {
-                const int v = int(r1[x]) - 5 * int(r2[x]) + 17 * int(r3[x])
-                            + 58 * int(r4[x]) - 10 * int(r5[x]) + (int(r6[x]) << 2) - int(r7[x]);
-                out[x] = clip_u8((v + 32) >> 6);
+        }
+    } else {
+        for (int x = 0; x < rw; ++x) {
+            const uint8_t *p = base - 2 * S + x;
+            int a0 = p[0], a1 = p[S], a2 = p[2 * S], a3 = p[3 * S], a4 = p[4 * S], a5 = p[5 * S];
+            const uint8_t *np = p + 6 * S;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; ++y) {
+                const int a6 = *np; np += S;
+                *out = clip_u8((hevc_tap7_f3(a0, a1, a2, a3, a4, a5, a6) + 32) >> 6); out += dst_stride;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6;
             }
         }
     }
@@ -793,44 +849,153 @@ inline void hevc_luma_v_1d(uint8_t *dst, int dst_stride, const uint8_t *base, in
 
 template<int Fx>
 inline void hevc_luma_h_tmp(int16_t *tmp, const uint8_t *base, int S, int rw, int rh) {
-    for (int y = -3; y < rh + 4; ++y) {
-        const uint8_t *r = base + y * S;
-        int16_t *trow = tmp + (y + 3) * rw;
-        for (int x = 0; x < rw; ++x)
-            trow[x] = int16_t(luma_tap8_f<Fx>(r + x, 1));
-    }
-}
-
-template<int Fy>
-inline void hevc_luma_v_tmp(uint8_t *dst, int dst_stride, const int16_t *tmp, int rw, int rh) {
-    for (int y = 0; y < rh; ++y) {
-        const int16_t *r0 = tmp + y * rw;
-        const int16_t *r1 = r0 + rw, *r2 = r1 + rw, *r3 = r2 + rw;
-        const int16_t *r4 = r3 + rw, *r5 = r4 + rw, *r6 = r5 + rw, *r7 = r6 + rw;
-        uint8_t *out = dst + y * dst_stride;
-        if constexpr (Fy == 2) {
-            for (int x = 0; x < rw; ++x) {
-                const int v = (int(r3[x]) + int(r4[x])) * 40 - (int(r2[x]) + int(r5[x])) * 11
-                            + ((int(r1[x]) + int(r6[x])) << 2) - (int(r0[x]) + int(r7[x]));
-                out[x] = clip_u8((v + 2048) >> 12);
+    if constexpr (Fx == 2) {
+        for (int y = -3; y < rh + 4; ++y) {
+            const uint8_t *r = base + y * S - 3;
+            int16_t *trow = tmp + (y + 3) * rw;
+            int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4], a5 = r[5], a6 = r[6];
+            for (int x = 0; x < rw; x += 2) {
+                const int a7 = r[x + 7];
+                trow[x + 0] = int16_t(hevc_tap8_f2(a0, a1, a2, a3, a4, a5, a6, a7));
+                a0 = r[x + 8];
+                trow[x + 1] = int16_t(hevc_tap8_f2(a1, a2, a3, a4, a5, a6, a7, a0));
+                const int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
             }
-        } else if constexpr (Fy == 1) {
+        }
+    } else if constexpr (Fx == 1) {
+        for (int y = -3; y < rh + 4; ++y) {
+            const uint8_t *r = base + y * S - 3;
+            int16_t *trow = tmp + (y + 3) * rw;
+            int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4], a5 = r[5];
             for (int x = 0; x < rw; ++x) {
-                const int v = -int(r0[x]) + (int(r1[x]) << 2) - 10 * int(r2[x])
-                            + 58 * int(r3[x]) + 17 * int(r4[x]) - 5 * int(r5[x]) + int(r6[x]);
-                out[x] = clip_u8((v + 2048) >> 12);
+                const int a6 = r[x + 6];
+                trow[x] = int16_t(hevc_tap7_f1(a0, a1, a2, a3, a4, a5, a6));
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6;
             }
-        } else {
+        }
+    } else {
+        for (int y = -3; y < rh + 4; ++y) {
+            const uint8_t *r = base + y * S - 2;
+            int16_t *trow = tmp + (y + 3) * rw;
+            int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4], a5 = r[5];
             for (int x = 0; x < rw; ++x) {
-                const int v = int(r1[x]) - 5 * int(r2[x]) + 17 * int(r3[x])
-                            + 58 * int(r4[x]) - 10 * int(r5[x]) + (int(r6[x]) << 2) - int(r7[x]);
-                out[x] = clip_u8((v + 2048) >> 12);
+                const int a6 = r[x + 6];
+                trow[x] = int16_t(hevc_tap7_f3(a0, a1, a2, a3, a4, a5, a6));
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6;
             }
         }
     }
 }
 
-// ITU-T H.265 8.5.3.3.3.2 Exact 8-tap luma quarter-pel prediction (rect & 16x16, hoisted fx/fy).
+template<int Fy>
+inline void hevc_luma_v_tmp(uint8_t *dst, int dst_stride, const int16_t *tmp, int rw, int rh) {
+    if constexpr (Fy == 2) {
+        for (int x = 0; x < rw; ++x) {
+            const int16_t *p = tmp + x;
+            int a0 = p[0], a1 = p[rw], a2 = p[2 * rw], a3 = p[3 * rw], a4 = p[4 * rw], a5 = p[5 * rw], a6 = p[6 * rw];
+            const int16_t *np = p + 7 * rw;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; y += 2) {
+                const int a7 = *np; np += rw;
+                *out = clip_u8((hevc_tap8_f2(a0, a1, a2, a3, a4, a5, a6, a7) + 2048) >> 12); out += dst_stride;
+                a0 = *np; np += rw;
+                *out = clip_u8((hevc_tap8_f2(a1, a2, a3, a4, a5, a6, a7, a0) + 2048) >> 12); out += dst_stride;
+                const int n6 = a0;
+                a0 = a2; a1 = a3; a2 = a4; a3 = a5; a4 = a6; a5 = a7; a6 = n6;
+            }
+        }
+    } else if constexpr (Fy == 1) {
+        for (int x = 0; x < rw; ++x) {
+            const int16_t *p = tmp + x;
+            int a0 = p[0], a1 = p[rw], a2 = p[2 * rw], a3 = p[3 * rw], a4 = p[4 * rw], a5 = p[5 * rw];
+            const int16_t *np = p + 6 * rw;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; ++y) {
+                const int a6 = *np; np += rw;
+                *out = clip_u8((hevc_tap7_f1(a0, a1, a2, a3, a4, a5, a6) + 2048) >> 12); out += dst_stride;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6;
+            }
+        }
+    } else {
+        for (int x = 0; x < rw; ++x) {
+            const int16_t *p = tmp + rw + x;
+            int a0 = p[0], a1 = p[rw], a2 = p[2 * rw], a3 = p[3 * rw], a4 = p[4 * rw], a5 = p[5 * rw];
+            const int16_t *np = p + 6 * rw;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; ++y) {
+                const int a6 = *np; np += rw;
+                *out = clip_u8((hevc_tap7_f3(a0, a1, a2, a3, a4, a5, a6) + 2048) >> 12); out += dst_stride;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5; a5 = a6;
+            }
+        }
+    }
+}
+
+// ITU-T H.265 8.5.3.3.3.2 Exact 8-tap luma quarter-pel prediction (rect & 16x16, sliding-register).
+#ifdef HEVCENC_BRISC_WRITER
+__attribute__((noinline, optimize("Os")))
+inline void hevc_inter_predict_luma_rect(uint8_t *dst, int dst_stride, const RefView &ref,
+                                         int ox, int oy, int rw, int rh, int qmv_x, int qmv_y) {
+    static constexpr int8_t lt[4][8] = {
+        {0, 0, 0, 64, 0, 0, 0, 0},
+        {-1, 4, -10, 58, 17, -5, 1, 0},
+        {-1, 4, -11, 40, 40, -11, 4, -1},
+        {0, 1, -5, 17, 58, -10, 4, -1},
+    };
+    const int dx = qmv_x >> 2, dy = qmv_y >> 2;
+    const int fx = qmv_x & 3, fy = qmv_y & 3;
+    const int S = ref.y_stride;
+    const uint8_t *base = ref.y + (oy + dy) * S + (ox + dx);
+    if (fx == 0 && fy == 0) {
+        for (int y = 0; y < rh; ++y)
+            __builtin_memcpy(dst + y * dst_stride, base + y * S, size_t(rw));
+    } else if (fy == 0) {
+        const int8_t *f = lt[fx];
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *r = base + y * S - 3;
+            uint8_t *out = dst + y * dst_stride;
+            for (int x = 0; x < rw; ++x) {
+                int v = 0;
+                for (int k = 0; k < 8; ++k) v += int(f[k]) * int(r[x + k]);
+                out[x] = clip_u8((v + 32) >> 6);
+            }
+        }
+    } else if (fx == 0) {
+        const int8_t *f = lt[fy];
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *r = base + (y - 3) * S;
+            uint8_t *out = dst + y * dst_stride;
+            for (int x = 0; x < rw; ++x) {
+                int v = 0;
+                for (int k = 0; k < 8; ++k) v += int(f[k]) * int(r[k * S + x]);
+                out[x] = clip_u8((v + 32) >> 6);
+            }
+        }
+    } else {
+        int16_t tmp[23 * 16];
+        const int8_t *fh = lt[fx], *fv = lt[fy];
+        for (int y = -3; y < rh + 4; ++y) {
+            const uint8_t *r = base + y * S - 3;
+            int16_t *trow = tmp + (y + 3) * rw;
+            for (int x = 0; x < rw; ++x) {
+                int v = 0;
+                for (int k = 0; k < 8; ++k) v += int(fh[k]) * int(r[x + k]);
+                trow[x] = int16_t(v);
+            }
+        }
+        for (int y = 0; y < rh; ++y) {
+            const int16_t *t = tmp + y * rw;
+            uint8_t *out = dst + y * dst_stride;
+            for (int x = 0; x < rw; ++x) {
+                int v = 0;
+                for (int k = 0; k < 8; ++k) v += int(fv[k]) * int(t[k * rw + x]);
+                out[x] = clip_u8((v + 2048) >> 12);
+            }
+        }
+    }
+}
+#else
 __attribute__((noinline, optimize("O2")))
 inline void hevc_inter_predict_luma_rect(uint8_t *dst, int dst_stride, const RefView &ref,
                                          int ox, int oy, int rw, int rh, int qmv_x, int qmv_y) {
@@ -859,13 +1024,14 @@ inline void hevc_inter_predict_luma_rect(uint8_t *dst, int dst_stride, const Ref
         else hevc_luma_v_tmp<3>(dst, dst_stride, tmp, rw, rh);
     }
 }
+#endif
 
 inline void hevc_inter_predict_luma_qpel(uint8_t *dst_y, const RefView &ref,
                                          int qmv_x, int qmv_y) {
     hevc_inter_predict_luma_rect(dst_y, 16, ref, 0, 0, 16, 16, qmv_x, qmv_y);
 }
 
-// ITU-T H.265 8.5.3.3.3.3 Exact 4-tap chroma eighth-pel prediction (row-outer hoisted pointers).
+// ITU-T H.265 8.5.3.3.3.3 Exact 4-tap chroma eighth-pel prediction (1-load/px sliding-register).
 __attribute__((noinline, HEVC_SLICE_OPT))
 inline void hevc_inter_predict_chroma_rect(uint8_t *dst, int dst_stride, const uint8_t *src, int stride,
                                            int ox, int oy, int rw, int rh, int qmv_x, int qmv_y) {
@@ -881,18 +1047,27 @@ inline void hevc_inter_predict_chroma_rect(uint8_t *dst, int dst_stride, const u
         for (int y = 0; y < rh; ++y) {
             const uint8_t *r = base + y * stride - 1;
             uint8_t *out = dst + y * dst_stride;
-            for (int x = 0; x < rw; ++x)
-                out[x] = clip_u8((c0 * r[x] + c1 * r[x + 1] + c2 * r[x + 2] + c3 * r[x + 3] + 32) >> 6);
+            int a0 = r[0], a1 = r[1], a2 = r[2];
+            for (int x = 0; x < rw; ++x) {
+                const int a3 = r[x + 3];
+                out[x] = clip_u8((c0 * a0 + c1 * a1 + c2 * a2 + c3 * a3 + 32) >> 6);
+                a0 = a1; a1 = a2; a2 = a3;
+            }
         }
     } else if (fx == 0 && fy != 0) {
         const int8_t *f = chroma_epel_flt[fy - 1];
         const int c0 = f[0], c1 = f[1], c2 = f[2], c3 = f[3];
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *r1 = base + y * stride;
-            const uint8_t *r0 = r1 - stride, *r2 = r1 + stride, *r3 = r2 + stride;
-            uint8_t *out = dst + y * dst_stride;
-            for (int x = 0; x < rw; ++x)
-                out[x] = clip_u8((c0 * r0[x] + c1 * r1[x] + c2 * r2[x] + c3 * r3[x] + 32) >> 6);
+        for (int x = 0; x < rw; ++x) {
+            const uint8_t *p = base - stride + x;
+            int a0 = p[0], a1 = p[stride], a2 = p[2 * stride];
+            const uint8_t *np = p + 3 * stride;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; ++y) {
+                const int a3 = *np; np += stride;
+                *out = clip_u8((c0 * a0 + c1 * a1 + c2 * a2 + c3 * a3 + 32) >> 6);
+                out += dst_stride;
+                a0 = a1; a1 = a2; a2 = a3;
+            }
         }
     } else {
         const int8_t *fh = chroma_epel_flt[fx - 1];
@@ -903,15 +1078,24 @@ inline void hevc_inter_predict_chroma_rect(uint8_t *dst, int dst_stride, const u
         for (int y = -1; y <= rh + 1; ++y) {
             const uint8_t *r = base + y * stride - 1;
             int16_t *trow = tmp + (y + 1) * rw;
-            for (int x = 0; x < rw; ++x)
-                trow[x] = int16_t(h0 * r[x] + h1 * r[x + 1] + h2 * r[x + 2] + h3 * r[x + 3]);
+            int a0 = r[0], a1 = r[1], a2 = r[2];
+            for (int x = 0; x < rw; ++x) {
+                const int a3 = r[x + 3];
+                trow[x] = int16_t(h0 * a0 + h1 * a1 + h2 * a2 + h3 * a3);
+                a0 = a1; a1 = a2; a2 = a3;
+            }
         }
-        for (int y = 0; y < rh; ++y) {
-            const int16_t *r0 = tmp + y * rw;
-            const int16_t *r1 = r0 + rw, *r2 = r1 + rw, *r3 = r2 + rw;
-            uint8_t *out = dst + y * dst_stride;
-            for (int x = 0; x < rw; ++x)
-                out[x] = clip_u8((v0 * r0[x] + v1 * r1[x] + v2 * r2[x] + v3 * r3[x] + 2048) >> 12);
+        for (int x = 0; x < rw; ++x) {
+            const int16_t *p = tmp + x;
+            int a0 = p[0], a1 = p[rw], a2 = p[2 * rw];
+            const int16_t *np = p + 3 * rw;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < rh; ++y) {
+                const int a3 = *np; np += rw;
+                *out = clip_u8((v0 * a0 + v1 * a1 + v2 * a2 + v3 * a3 + 2048) >> 12);
+                out += dst_stride;
+                a0 = a1; a1 = a2; a2 = a3;
+            }
         }
     }
 }
@@ -972,41 +1156,89 @@ struct PuChoice {
     uint32_t cost;
 };
 
-__attribute__((noinline, HEVC_I_OPT)) inline PuChoice search_pu_best(const uint8_t *src_y, const RefView &ref,
+#ifdef HEVCENC_BRISC_WRITER
+static uint32_t sad_rect_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
+                                       int ox, int oy, int rw, int rh,
+                                       int qmv_x, int qmv_y, uint32_t limit);
+#else
+__attribute__((noinline, HEVC_SLICE_OPT))
+static uint32_t sad_rect_bilinear_qpel_compact(const uint8_t *src_y, const RefView &ref,
+                                               int ox, int oy, int rw, int rh,
+                                               int qmv_x, int qmv_y, uint32_t limit) {
+    const int dx = qmv_x >> 2, dy = qmv_y >> 2, fx = qmv_x & 3, fy = qmv_y & 3;
+    const int S = ref.y_stride;
+    const uint8_t *base = ref.y + (oy + dy) * S + (ox + dx);
+    uint32_t s = 0;
+    if (fy == 0) {
+        if (fx == 0) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+                const uint8_t *rr = base + y * S;
+                for (int x = 0; x < rw; x += 4) {
+                    s += uint32_t(iabs(int(sr[x + 0]) - int(rr[x + 0])))
+                       + uint32_t(iabs(int(sr[x + 1]) - int(rr[x + 1])))
+                       + uint32_t(iabs(int(sr[x + 2]) - int(rr[x + 2])))
+                       + uint32_t(iabs(int(sr[x + 3]) - int(rr[x + 3])));
+                }
+                if (s >= limit) return s;
+            }
+            return s;
+        }
+        const int wx0 = 4 - fx, wx1 = fx;
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src_y + (oy + y) * 16 + ox, *r0 = base + y * S;
+            int a0 = r0[0];
+            for (int x = 0; x < rw; ++x) {
+                const int a1 = r0[x + 1];
+                s += uint32_t(iabs(int(sr[x]) - ((wx0 * a0 + wx1 * a1 + 2) >> 2)));
+                a0 = a1;
+            }
+            if (s >= limit) return s;
+        }
+        return s;
+    }
+    const int wx0 = 4 - fx, wx1 = fx, wy0 = 4 - fy, wy1 = fy;
+    if (fx == 0) {
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+            const uint8_t *r0 = base + y * S, *r1 = r0 + S;
+            for (int x = 0; x < rw; ++x)
+                s += uint32_t(iabs(int(sr[x]) - ((wy0 * int(r0[x]) + wy1 * int(r1[x]) + 2) >> 2)));
+            if (s >= limit) return s;
+        }
+        return s;
+    }
+    for (int y = 0; y < rh; ++y) {
+        const uint8_t *sr = src_y + (oy + y) * 16 + ox;
+        const uint8_t *r0 = base + y * S, *r1 = r0 + S;
+        int t0 = wy0 * int(r0[0]) + wy1 * int(r1[0]);
+        for (int x = 0; x < rw; ++x) {
+            const int t1 = wy0 * int(r0[x + 1]) + wy1 * int(r1[x + 1]);
+            s += uint32_t(iabs(int(sr[x]) - ((wx0 * t0 + wx1 * t1 + 8) >> 4)));
+            t0 = t1;
+        }
+        if (s >= limit) return s;
+    }
+    return s;
+}
+#endif
+
+__attribute__((noinline, optimize("Os"))) inline PuChoice search_pu_best(const uint8_t *src_y, const RefView &ref,
                                int ox, int oy, int rw, int rh,
                                const Mv merge_l[5], const Mv amvp_l[2],
                                Mv seed_mv, int qp, const Mv *hint_pu = nullptr) {
     const uint32_t slam = sad_lambda[clamp_int(qp, 0, 51)];
-    const int S = ref.y_stride;
     uint8_t tmp[128];
     auto eval_satd_pu = [&](int qx, int qy) -> uint32_t {
         hevc_inter_predict_luma_rect(tmp, rw, ref, ox, oy, rw, rh, qx, qy);
         return block_satd(src_y, 16, ox, oy, tmp, rw, rw, rh);
     };
     auto bilin_sad = [&](int xq, int yq, uint32_t limit) -> uint32_t {
-        const int ix = xq >> 2, iy = yq >> 2, fx = xq & 3, fy = yq & 3;
-        const uint8_t *base = ref.y + (oy + iy) * S + (ox + ix);
-        uint32_t s = 0;
-        if (fx == 0 && fy == 0) {
-            for (int y = 0; y < rh; ++y) {
-                const uint8_t *sr = src_y + (oy + y) * 16 + ox;
-                const uint8_t *rr = base + y * S;
-                for (int x = 0; x < rw; ++x) s += uint32_t(iabs(int(sr[x]) - int(rr[x])));
-                if (s >= limit) break;
-            }
-            return s;
-        }
-        const int w00 = (4 - fx) * (4 - fy), w01 = fx * (4 - fy), w10 = (4 - fx) * fy, w11 = fx * fy;
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *sr = src_y + (oy + y) * 16 + ox;
-            const uint8_t *r0 = base + y * S, *r1 = r0 + S;
-            for (int x = 0; x < rw; ++x) {
-                const int p = (w00 * int(r0[x]) + w01 * int(r0[x + 1]) + w10 * int(r1[x]) + w11 * int(r1[x + 1]) + 8) >> 4;
-                s += uint32_t(iabs(int(sr[x]) - p));
-            }
-            if (s >= limit) break;
-        }
-        return s;
+#ifdef HEVCENC_BRISC_WRITER
+        return sad_rect_bilinear_qpel(src_y, ref, ox, oy, rw, rh, xq, yq, limit);
+#else
+        return sad_rect_bilinear_qpel_compact(src_y, ref, ox, oy, rw, rh, xq, yq, limit);
+#endif
     };
     // Screen merge candidates by fast bilinear SAD, then run one exact 8-tap SATD on the winner.
     unsigned best_mi = 0;
@@ -1295,11 +1527,7 @@ static uint32_t sad_rect_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
 #endif
 
 // BRISC lookahead sub-PU search for PART_2NxN / PART_Nx2N (integer diamond + 4-dir bilinear qpel).
-#ifdef HEVCENC_BRISC_WRITER
-__attribute__((noinline, optimize("O2")))
-#else
 __attribute__((noinline, optimize("Os")))
-#endif
 inline Mv search_pu_lookahead(const uint8_t *src_y, const RefView &ref,
                                int ox, int oy, int rw, int rh,
                                int seed_x, int seed_y, int prev_x, int prev_y, int qp) {
@@ -1564,35 +1792,9 @@ inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref
     return sad_rect_bilinear_qpel(src_y, ref, 0, 0, 16, 16, qmv_x, qmv_y, limit);
 }
 #else
-__attribute__((noinline, HEVC_I_OPT)) inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
+inline uint32_t sad_16x16_bilinear_qpel(const uint8_t *src_y, const RefView &ref,
                                         int qmv_x, int qmv_y, uint32_t limit) {
-    const int dx = qmv_x >> 2, dy = qmv_y >> 2, fx = qmv_x & 3, fy = qmv_y & 3;
-    if (fx == 0 && fy == 0)
-        return sad_16x16_ref_bounded(src_y, ref, dx, dy, limit);
-    const int S = ref.y_stride;
-    const uint8_t *base = ref.y + dy * S + dx;
-    const int wx0 = 4 - fx, wx1 = fx, wy0 = 4 - fy, wy1 = fy;
-    uint32_t s = 0;
-    if (fy == 0) {
-        for (int y = 0; y < 16; ++y) {
-            const uint8_t *sr = src_y + y * 16, *r0 = base + y * S;
-            for (int x = 0; x < 16; ++x)
-                s += uint32_t(iabs(int(sr[x]) - ((wx0 * int(r0[x]) + wx1 * int(r0[x + 1]) + 2) >> 2)));
-            if (s >= limit) return s;
-        }
-        return s;
-    }
-    for (int y = 0; y < 16; ++y) {
-        const uint8_t *sr = src_y + y * 16, *r0 = base + y * S, *r1 = r0 + S;
-        int t0 = wy0 * int(r0[0]) + wy1 * int(r1[0]);
-        for (int x = 0; x < 16; ++x) {
-            const int t1 = wy0 * int(r0[x + 1]) + wy1 * int(r1[x + 1]);
-            s += uint32_t(iabs(int(sr[x]) - ((wx0 * t0 + wx1 * t1 + 8) >> 4)));
-            t0 = t1;
-        }
-        if (s >= limit) return s;
-    }
-    return s;
+    return sad_rect_bilinear_qpel_compact(src_y, ref, 0, 0, 16, 16, qmv_x, qmv_y, limit);
 }
 #endif
 
@@ -2650,6 +2852,25 @@ inline uint32_t sse_sad_16x16_strided(const uint8_t *src_y, const uint8_t *py_sr
     return sse;
 }
 
+__attribute__((noinline, optimize("O2")))
+inline uint32_t sse_chroma_8x8_strided(const uint8_t *src_u, const uint8_t *src_v,
+                                       const uint8_t *pu_src, const uint8_t *pv_src, int uv_str) {
+    uint32_t sse = 0;
+    for (int y = 0; y < 8; ++y) {
+        const uint8_t *su = src_u + y * 8, *sv = src_v + y * 8;
+        const uint8_t *ru = pu_src + y * uv_str, *rv = pv_src + y * uv_str;
+        for (int x = 0; x < 8; x += 4) {
+            const int du0 = int(su[x + 0]) - int(ru[x + 0]), dv0 = int(sv[x + 0]) - int(rv[x + 0]);
+            const int du1 = int(su[x + 1]) - int(ru[x + 1]), dv1 = int(sv[x + 1]) - int(rv[x + 1]);
+            const int du2 = int(su[x + 2]) - int(ru[x + 2]), dv2 = int(sv[x + 2]) - int(rv[x + 2]);
+            const int du3 = int(su[x + 3]) - int(ru[x + 3]), dv3 = int(sv[x + 3]) - int(rv[x + 3]);
+            sse += uint32_t(du0 * du0 + dv0 * dv0 + du1 * du1 + dv1 * dv1
+                          + du2 * du2 + dv2 * dv2 + du3 * du3 + dv3 * dv3);
+        }
+    }
+    return sse;
+}
+
 template<class Math>
 __attribute__((noinline, optimize("Os")))
 void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
@@ -2704,15 +2925,7 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
             hevc_inter_predict_chroma_epel(pu, ref.u, ref.uv_stride, merge_list[mi].x, merge_list[mi].y);
             hevc_inter_predict_chroma_epel(pv, ref.v, ref.uv_stride, merge_list[mi].x, merge_list[mi].y);
         }
-        for (int y = 0; y < 8; ++y) {
-            const uint8_t *su = src_u + y * 8, *sv = src_v + y * 8;
-            const uint8_t *ru = pu_src + y * uv_str, *rv = pv_src + y * uv_str;
-            for (int x = 0; x < 8; ++x) {
-                int du = int(su[x]) - int(ru[x]);
-                int dv = int(sv[x]) - int(rv[x]);
-                sse += uint32_t(du * du + dv * dv);
-            }
-        }
+        sse += sse_chroma_8x8_strided(src_u, src_v, pu_src, pv_src, uv_str);
         const uint32_t cost = sse + lam * (2u + mi);
         if (sse < best_skip_sse) {
             best_skip_sse = sse;

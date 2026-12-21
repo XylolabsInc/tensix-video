@@ -533,7 +533,7 @@ inline void inter_predict_luma_qpel(uint8_t *dst, const RefView &ref, int qmv_x,
                 int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4];
                 for (int x = 0; x < 16; ++x) {
                     const int a5 = r[x + 5];
-                    out[x] = clip_u8(((a0 + a5) - 5 * (a1 + a4) + 20 * (a2 + a3) + 16) >> 5);
+                    out[x] = clip_u8((six_tap_comb(a0 + a5, a1 + a4, a2 + a3) + 16) >> 5);
                     a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
                 }
             }
@@ -545,7 +545,7 @@ inline void inter_predict_luma_qpel(uint8_t *dst, const RefView &ref, int qmv_x,
                 int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4];
                 for (int x = 0; x < 16; ++x) {
                     const int a5 = r[x + 5];
-                    const int b = clip_u8(((a0 + a5) - 5 * (a1 + a4) + 20 * (a2 + a3) + 16) >> 5);
+                    const int b = clip_u8((six_tap_comb(a0 + a5, a1 + a4, a2 + a3) + 16) >> 5);
                     out[x] = uint8_t(((xoff ? a3 : a2) + b + 1) >> 1);
                     a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
                 }
@@ -562,7 +562,7 @@ inline void inter_predict_luma_qpel(uint8_t *dst, const RefView &ref, int qmv_x,
                 uint8_t *out = dst + x;
                 for (int y = 0; y < 16; ++y) {
                     const int a5 = *np; np += S;
-                    *out = clip_u8(((a0 + a5) - 5 * (a1 + a4) + 20 * (a2 + a3) + 16) >> 5);
+                    *out = clip_u8((six_tap_comb(a0 + a5, a1 + a4, a2 + a3) + 16) >> 5);
                     out += 16;
                     a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
                 }
@@ -576,7 +576,7 @@ inline void inter_predict_luma_qpel(uint8_t *dst, const RefView &ref, int qmv_x,
                 uint8_t *out = dst + x;
                 for (int y = 0; y < 16; ++y) {
                     const int a5 = *np; np += S;
-                    const int h = clip_u8(((a0 + a5) - 5 * (a1 + a4) + 20 * (a2 + a3) + 16) >> 5);
+                    const int h = clip_u8((six_tap_comb(a0 + a5, a1 + a4, a2 + a3) + 16) >> 5);
                     *out = uint8_t(((yoff ? a3 : a2) + h + 1) >> 1);
                     out += 16;
                     a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
@@ -589,14 +589,29 @@ inline void inter_predict_luma_qpel(uint8_t *dst, const RefView &ref, int qmv_x,
     if ((fx & 1) && (fy & 1)) {
         const int by_off = (fy == 3) ? S : 0;
         const int hx_off = (fx == 3) ? 1 : 0;
+        uint8_t b_buf[256];
         for (int y = 0; y < 16; ++y) {
-            const uint8_t *row = base + y * S;
-            const uint8_t *brow = row + by_off;
-            uint8_t *out = dst + y * 16;
+            const uint8_t *r = base + y * S + by_off - 2;
+            uint8_t *bo = b_buf + y * 16;
+            int a0 = r[0], a1 = r[1], a2 = r[2], a3 = r[3], a4 = r[4];
             for (int x = 0; x < 16; ++x) {
-                const int b = clip_u8((six_tap_s(brow + x, 1) + 16) >> 5);
-                const int h = clip_u8((six_tap_s(row + x + hx_off, S) + 16) >> 5);
-                out[x] = uint8_t((b + h + 1) >> 1);
+                const int a5 = r[x + 5];
+                bo[x] = clip_u8((six_tap_comb(a0 + a5, a1 + a4, a2 + a3) + 16) >> 5);
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+            }
+        }
+        for (int x = 0; x < 16; ++x) {
+            const uint8_t *p = base - 2 * S + x + hx_off;
+            int a0 = p[0], a1 = p[S], a2 = p[2 * S], a3 = p[3 * S], a4 = p[4 * S];
+            const uint8_t *np = p + 5 * S;
+            uint8_t *out = dst + x;
+            const uint8_t *bp = b_buf + x;
+            for (int y = 0; y < 16; ++y) {
+                const int a5 = *np; np += S;
+                const int h = clip_u8((six_tap_comb(a0 + a5, a1 + a4, a2 + a3) + 16) >> 5);
+                *out = uint8_t((int(*bp) + h + 1) >> 1);
+                out += 16; bp += 16;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
         return;
@@ -604,27 +619,54 @@ inline void inter_predict_luma_qpel(uint8_t *dst, const RefView &ref, int qmv_x,
 
     int16_t tmp[21][16];
     for (int r = 0; r < 21; ++r) {
-        const uint8_t *row = base + (r - 2) * S;
-        for (int x = 0; x < 16; ++x)
-            tmp[r][x] = int16_t(six_tap_s(row + x, 1));
-    }
-    for (int y = 0; y < 16; ++y) {
-        const int r = y + 2;
-        uint8_t *out = dst + y * 16;
-        const uint8_t *vrow = base + y * S + (fx == 3 ? 1 : 0);
+        const uint8_t *row = base + (r - 2) * S - 2;
+        int16_t *tr = tmp[r];
+        int a0 = row[0], a1 = row[1], a2 = row[2], a3 = row[3], a4 = row[4];
         for (int x = 0; x < 16; ++x) {
-            const int jsum = (int(tmp[r][x]) + int(tmp[r + 1][x])) * 20
-                           - (int(tmp[r - 1][x]) + int(tmp[r + 2][x])) * 5
-                           + (int(tmp[r - 2][x]) + int(tmp[r + 3][x]));
-            const int j = clip_u8((jsum + 512) >> 10);
-            if (fx == 2 && fy == 2) {
-                out[x] = uint8_t(j);
-            } else if (fx == 2) {
-                const int b = clip_u8((int(tmp[r + (fy == 3)][x]) + 16) >> 5);
-                out[x] = uint8_t((b + j + 1) >> 1);
-            } else {
-                const int h = clip_u8((six_tap_s(vrow + x, S) + 16) >> 5);
-                out[x] = uint8_t((h + j + 1) >> 1);
+            const int a5 = row[x + 5];
+            tr[x] = int16_t(six_tap_comb(a0 + a5, a1 + a4, a2 + a3));
+            a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
+        }
+    }
+    if (fx == 2 && fy != 2) {
+        const int yoff = (fy == 3) ? 1 : 0;
+        for (int x = 0; x < 16; ++x) {
+            int t0 = tmp[0][x], t1 = tmp[1][x], t2 = tmp[2][x], t3 = tmp[3][x], t4 = tmp[4][x];
+            uint8_t *out = dst + x;
+            for (int y = 0; y < 16; ++y) {
+                const int t5 = tmp[y + 5][x];
+                const int j = clip_u8((six_tap_comb(t0 + t5, t1 + t4, t2 + t3) + 512) >> 10);
+                const int b = clip_u8(((yoff ? t3 : t2) + 16) >> 5);
+                *out = uint8_t((b + j + 1) >> 1);
+                out += 16;
+                t0 = t1; t1 = t2; t2 = t3; t3 = t4; t4 = t5;
+            }
+        }
+        return;
+    }
+    for (int x = 0; x < 16; ++x) {
+        int t0 = tmp[0][x], t1 = tmp[1][x], t2 = tmp[2][x], t3 = tmp[3][x], t4 = tmp[4][x];
+        uint8_t *out = dst + x;
+        for (int y = 0; y < 16; ++y) {
+            const int t5 = tmp[y + 5][x];
+            *out = clip_u8((six_tap_comb(t0 + t5, t1 + t4, t2 + t3) + 512) >> 10);
+            out += 16;
+            t0 = t1; t1 = t2; t2 = t3; t3 = t4; t4 = t5;
+        }
+    }
+    if (fx != 2) {
+        const int hx_off = (fx == 3) ? 1 : 0;
+        for (int x = 0; x < 16; ++x) {
+            const uint8_t *p = base - 2 * S + x + hx_off;
+            int a0 = p[0], a1 = p[S], a2 = p[2 * S], a3 = p[3 * S], a4 = p[4 * S];
+            const uint8_t *np = p + 5 * S;
+            uint8_t *out = dst + x;
+            for (int y = 0; y < 16; ++y) {
+                const int a5 = *np; np += S;
+                const int h = clip_u8((six_tap_comb(a0 + a5, a1 + a4, a2 + a3) + 16) >> 5);
+                *out = uint8_t((h + int(*out) + 1) >> 1);
+                out += 16;
+                a0 = a1; a1 = a2; a2 = a3; a3 = a4; a4 = a5;
             }
         }
     }
@@ -761,47 +803,69 @@ inline void inter_predict_chroma(uint8_t *dst, const uint8_t *plane, int stride,
             for (int iy = 0; iy < 8; ++iy) {
                 const uint8_t *r0 = base + iy * stride;
                 uint8_t *out = dst + iy * 8;
-                for (int ix = 0; ix < 8; ++ix) out[ix] = uint8_t((unsigned(r0[ix]) + unsigned(r0[ix + 1]) + 1u) >> 1);
+                int a0 = r0[0];
+                for (int ix = 0; ix < 8; ++ix) {
+                    const int a1 = r0[ix + 1];
+                    out[ix] = uint8_t((a0 + a1 + 1) >> 1);
+                    a0 = a1;
+                }
             }
             return;
         }
-        const unsigned w0 = 8u - fx;
+        const int fxi = int(fx);
         for (int iy = 0; iy < 8; ++iy) {
             const uint8_t *r0 = base + iy * stride;
             uint8_t *out = dst + iy * 8;
-            for (int ix = 0; ix < 8; ++ix) out[ix] = uint8_t((w0 * r0[ix] + fx * r0[ix + 1] + 4u) >> 3);
+            int a0 = r0[0];
+            for (int ix = 0; ix < 8; ++ix) {
+                const int a1 = r0[ix + 1];
+                out[ix] = uint8_t(((a0 << 3) + fxi * (a1 - a0) + 4) >> 3);
+                a0 = a1;
+            }
         }
         return;
     }
     if (fx == 0) {
         if (fy == 4) {
-            for (int iy = 0; iy < 8; ++iy) {
-                const uint8_t *r0 = base + iy * stride, *r1 = r0 + stride;
-                uint8_t *out = dst + iy * 8;
-                for (int ix = 0; ix < 8; ++ix) out[ix] = uint8_t((unsigned(r0[ix]) + unsigned(r1[ix]) + 1u) >> 1);
+            for (int ix = 0; ix < 8; ++ix) {
+                const uint8_t *p = base + ix;
+                uint8_t *out = dst + ix;
+                int a0 = *p;
+                for (int iy = 0; iy < 8; ++iy) {
+                    p += stride;
+                    const int a1 = *p;
+                    *out = uint8_t((a0 + a1 + 1) >> 1);
+                    out += 8;
+                    a0 = a1;
+                }
             }
             return;
         }
-        const unsigned w0 = 8u - fy;
-        for (int iy = 0; iy < 8; ++iy) {
-            const uint8_t *r0 = base + iy * stride, *r1 = r0 + stride;
-            uint8_t *out = dst + iy * 8;
-            for (int ix = 0; ix < 8; ++ix) out[ix] = uint8_t((w0 * r0[ix] + fy * r1[ix] + 4u) >> 3);
+        const int fyi = int(fy);
+        for (int ix = 0; ix < 8; ++ix) {
+            const uint8_t *p = base + ix;
+            uint8_t *out = dst + ix;
+            int a0 = *p;
+            for (int iy = 0; iy < 8; ++iy) {
+                p += stride;
+                const int a1 = *p;
+                *out = uint8_t(((a0 << 3) + fyi * (a1 - a0) + 4) >> 3);
+                out += 8;
+                a0 = a1;
+            }
         }
         return;
     }
-    const unsigned w00 = (8 - fx) * (8 - fy);
-    const unsigned w10 = fx * (8 - fy);
-    const unsigned w01 = (8 - fx) * fy;
-    const unsigned w11 = fx * fy;
+    const int fxi = int(fx), fyi = int(fy);
     for (int iy = 0; iy < 8; ++iy) {
         const uint8_t *r0 = base + iy * stride;
         const uint8_t *r1 = r0 + stride;
         uint8_t *out = dst + iy * 8;
+        int t0 = (int(r0[0]) << 3) + fyi * (int(r1[0]) - int(r0[0]));
         for (int ix = 0; ix < 8; ++ix) {
-            const unsigned sum = w00 * r0[ix] + w10 * r0[ix + 1] +
-                                 w01 * r1[ix] + w11 * r1[ix + 1] + 32;
-            out[ix] = uint8_t(sum >> 6);
+            const int t1 = (int(r0[ix + 1]) << 3) + fyi * (int(r1[ix + 1]) - int(r0[ix + 1]));
+            out[ix] = uint8_t(((t0 << 3) + fxi * (t1 - t0) + 32) >> 6);
+            t0 = t1;
         }
     }
 }
@@ -1079,7 +1143,8 @@ struct ScalarMath {
         }
     }
 
-    void reconstruct(uint8_t *dst, int blocks[24][16], const uint8_t *pred) {
+    void reconstruct(uint8_t *dst, int blocks[24][16], const uint8_t *pred,
+                     const Record * = nullptr, bool = false) {
         for (unsigned b = 0; b < 24; ++b)
             separable(blocks[b], 4, [](const int *x, int *y) {
                 inverse_line(x, y, [](int v) { return floor_shift(v, 1); });
@@ -1152,6 +1217,20 @@ inline unsigned coeff_bit_estimate(const int16_t *c, unsigned start, unsigned en
     return 2u + ((last_pos + 2u) >> 1) + nz + lv_bits;
 }
 
+inline unsigned coeff_bit_estimate_nz(const int16_t *c, unsigned start, unsigned target_nz) {
+    if (!target_nz) return 1u;
+    unsigned nz = 0, lv_bits = 0, last_pos = 0;
+    for (unsigned zz = start; zz < 16u; ++zz) {
+        const unsigned a = unsigned(magnitude(c[h264_zigzag[zz]]));
+        if (a) {
+            ++nz; last_pos = zz - start;
+            lv_bits += (a == 1u) ? 2u : (a < 15u ? a + 1u : 16u);
+            if (nz == target_nz) break;
+        }
+    }
+    return 2u + ((last_pos + 2u) >> 1) + nz + lv_bits;
+}
+
 inline unsigned estimate_bits(const Record &m, bool is_p) {
     if (m.mb_kind == mb_pskip)
         return 1;
@@ -1168,8 +1247,10 @@ inline unsigned estimate_bits(const Record &m, bool is_p) {
             for (unsigned q = 0; q < 4; ++q) {
                 if ((m.luma_cbp >> q) & 1) {
                     const unsigned qx = (q & 1) * 2, qy = (q >> 1) * 2;
-                    for (unsigned sb = 0; sb < 4; ++sb)
-                        bits += coeff_bit_estimate(m.ac[4 * (qy + (sb >> 1)) + qx + (sb & 1)], 0, 16);
+                    for (unsigned sb = 0; sb < 4; ++sb) {
+                        const unsigned b = 4 * (qy + (sb >> 1)) + qx + (sb & 1);
+                        bits += coeff_bit_estimate_nz(m.ac[b], 0, m.nz[b]);
+                    }
                 }
             }
             if (m.chroma_cbp) {
@@ -1178,7 +1259,7 @@ inline unsigned estimate_bits(const Record &m, bool is_p) {
             }
             if (m.chroma_cbp == 2) {
                 for (unsigned b = 16; b < 24; ++b)
-                    bits += coeff_bit_estimate(m.ac[b], 1, 16);
+                    bits += coeff_bit_estimate_nz(m.ac[b], 1, m.nz[b]);
             }
         }
         return bits;
@@ -1188,7 +1269,7 @@ inline unsigned estimate_bits(const Record &m, bool is_p) {
     bits += coeff_bit_estimate(m.dc[0], 0, 16);
     if (m.luma_cbp) {
         for (unsigned b = 0; b < 16; ++b)
-            bits += coeff_bit_estimate(m.ac[b], 1, 16);
+            bits += coeff_bit_estimate_nz(m.ac[b], 1, m.nz[b]);
     }
     if (m.chroma_cbp) {
         bits += coeff_bit_estimate(m.dc[1], 0, 4);
@@ -1196,7 +1277,7 @@ inline unsigned estimate_bits(const Record &m, bool is_p) {
     }
     if (m.chroma_cbp == 2) {
         for (unsigned b = 16; b < 24; ++b)
-            bits += coeff_bit_estimate(m.ac[b], 1, 16);
+            bits += coeff_bit_estimate_nz(m.ac[b], 1, m.nz[b]);
     }
     return bits;
 }
@@ -1396,7 +1477,7 @@ inline void analyze_i16(Pixels &w, Record &out, const Edges *above, const Edges 
             if (out.nz[block_offset(p) + i]) out.chroma_cbp = 2;
         }
     }
-    math.reconstruct(out.pixels, w.blocks, w.prediction);
+    math.reconstruct(out.pixels, w.blocks, w.prediction, &out, false);
     store_edges(out);
 }
 
@@ -1452,10 +1533,9 @@ inline void finish_inter_from_pred(Pixels &w, Record &out, int qp, Math &math) {
         }
     }
     if (out.luma_cbp == 0 && out.chroma_cbp == 0) {
-        for (unsigned i = 0; i < 384; ++i)
-            out.pixels[i] = w.prediction[i];
+        __builtin_memcpy(out.pixels, w.prediction, 384);
     } else {
-        math.reconstruct(out.pixels, w.blocks, w.prediction);
+        math.reconstruct(out.pixels, w.blocks, w.prediction, &out, true);
     }
 }
 
@@ -2465,7 +2545,7 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
                     if (intra.nz[block_offset(p) + i]) intra.chroma_cbp = 2;
                 }
             }
-            math.reconstruct(intra.pixels, w.blocks, w.prediction);
+            math.reconstruct(intra.pixels, w.blocks, w.prediction, &intra, false);
             store_edges(intra);
             const unsigned rd_intra = fast_sse_u8(w.source, intra.pixels, 384) + lambda * estimate_bits(intra, true);
             if (rd_intra < best_rd) {

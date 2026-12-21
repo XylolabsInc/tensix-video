@@ -16,7 +16,7 @@ def program_image():
     """Return packed SFPU instruction image verified against multiply hazards.
 
     Directory order agrees with Operation in tile_layout.hpp:
-      0: forward_transform (24 x 4x4 fused residual + forward integer butterfly)
+      0: forward_transform (24 x 4x4 forward integer butterfly on Tile 0 residual)
       1: inverse_recon     (24 x 4x4 fused inverse butterfly + round + add pred + clip)
     """
     return pack_programs([
@@ -94,23 +94,10 @@ def inverse_line_4(p, p0, p1, p2, p3):
 
 
 def forward_transform():
-    """Fused residual (A - B) + 4x4 H.264 forward integer transform in A[0..15]."""
+    """4x4 H.264 forward integer transform in A[0..15] (host/NCRISC packs src - pred in Tile 0)."""
     p = SFPU()
     for r in range(4):
-        p0, p1, p2, p3 = A + 4 * r, A + 4 * r + 1, A + 4 * r + 2, A + 4 * r + 3
-        b0, b1, b2, b3 = B + 4 * r, B + 4 * r + 1, B + 4 * r + 2, B + 4 * r + 3
-        p.load(0, p0); p.load(4, b0); p.subtract_from(4, 0)
-        p.load(1, p3); p.load(5, b3); p.subtract_from(5, 1)
-        p.move(0, 4); p.add(0, 5)
-        p.subtract_from(5, 4)
-        p.load(2, p1); p.load(4, b1); p.subtract_from(4, 2)
-        p.load(3, p2); p.load(1, b2); p.subtract_from(1, 3)
-        p.move(2, 4); p.add(2, 1)
-        p.subtract_from(1, 4)
-        p.move(3, 0); p.add(3, 2); p.store(3, p0)
-        p.subtract_from(2, 0); p.store(2, p2)
-        p.shift(3, 5, 1); p.add(3, 1); p.store(3, p1)
-        p.shift(3, 1, 1); p.subtract_from(3, 5); p.store(3, p3)
+        forward_line_4(p, A + 4 * r, A + 4 * r + 1, A + 4 * r + 2, A + 4 * r + 3)
     for c in range(4):
         forward_line_4(p, A + c, A + c + 4, A + c + 8, A + c + 12)
     return p

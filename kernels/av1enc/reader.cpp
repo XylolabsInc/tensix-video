@@ -609,7 +609,7 @@ static __attribute__((noinline, optimize("Os"))) void read_sb_ref_window(
     }
 }
 
-static __attribute__((noinline, AV1_HOT_OPT)) uint32_t sse_rect_u8(const uint8_t *a, int a_str, const uint8_t *b, int b_str, int N) {
+static __attribute__((noinline, AV1_HOT_OPT)) uint32_t sse_rect_u8(const uint8_t *a, int a_str, const uint8_t *b, int b_str, int N, uint32_t limit = ~0u) {
     uint32_t s = 0u;
     for (int r = 0; r < N; ++r) {
         const uint8_t *ar = a + r * a_str;
@@ -621,6 +621,7 @@ static __attribute__((noinline, AV1_HOT_OPT)) uint32_t sse_rect_u8(const uint8_t
             int32_t d3 = static_cast<int32_t>(ar[c + 3]) - static_cast<int32_t>(br[c + 3]);
             s += static_cast<uint32_t>(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
         }
+        if (s >= limit) return s;
     }
     return s;
 }
@@ -733,21 +734,28 @@ static __attribute__((noinline, AV1_WRAP_OPT)) uint64_t eval_big_skip(
     for (int i = 0; i < nc; ++i) {
         uint64_t pen = static_cast<uint64_t>(lambda) * static_cast<uint64_t>(cmbits[i] + 2u);
         if (pen >= best_c) continue;
+        uint64_t rem64 = best_c - pen;
+        uint32_t rem = (rem64 > 0xffffffffULL) ? ~0u : static_cast<uint32_t>(rem64);
         int dx = cmv[i].x >> 3, dy = cmv[i].y >> 3;
-        uint32_t sse_y = sse_rect_u8(sy0, 64, ws->ref_y + (ly0 + 19 + dy) * 104 + (lx0 + 19 + dx), 104, N);
-        if (static_cast<uint64_t>(sse_y) + pen >= best_c) continue;
-        uint32_t sse_uv;
+        uint32_t sse_y = sse_rect_u8(sy0, 64, ws->ref_y + (ly0 + 19 + dy) * 104 + (lx0 + 19 + dx), 104, N, rem);
+        if (sse_y >= rem) continue;
+        uint32_t rem_uv = rem - sse_y;
+        uint32_t sse_u, sse_v;
         if (((cmv[i].x | cmv[i].y) & 15) == 0) {
             int cdx = cmv[i].x >> 4, cdy = cmv[i].y >> 4;
-            sse_uv = sse_rect_u8(su0, 32, ws->ref_u + (cly0 + 11 + cdy) * 56 + (clx0 + 11 + cdx), 56, cN)
-                   + sse_rect_u8(sv0, 32, ws->ref_v + (cly0 + 11 + cdy) * 56 + (clx0 + 11 + cdx), 56, cN);
+            sse_u = sse_rect_u8(su0, 32, ws->ref_u + (cly0 + 11 + cdy) * 56 + (clx0 + 11 + cdx), 56, cN, rem_uv);
+            if (sse_u >= rem_uv) continue;
+            sse_v = sse_rect_u8(sv0, 32, ws->ref_v + (cly0 + 11 + cdy) * 56 + (clx0 + 11 + cdx), 56, cN, rem_uv - sse_u);
+            if (sse_v >= rem_uv - sse_u) continue;
         } else {
             av1v3_mc_win(ws->u.enc.pu, cN, cN, ws->ref_u, 56, 56, clx0 + 11, cly0 + 11, cmv[i].x, cmv[i].y, ws->u.enc.im_scratch);
+            sse_u = sse_rect_u8(su0, 32, ws->u.enc.pu, cN, cN, rem_uv);
+            if (sse_u >= rem_uv) continue;
             av1v3_mc_win(ws->u.enc.pv, cN, cN, ws->ref_v, 56, 56, clx0 + 11, cly0 + 11, cmv[i].x, cmv[i].y, ws->u.enc.im_scratch);
-            sse_uv = sse_rect_u8(su0, 32, ws->u.enc.pu, cN, cN)
-                   + sse_rect_u8(sv0, 32, ws->u.enc.pv, cN, cN);
+            sse_v = sse_rect_u8(sv0, 32, ws->u.enc.pv, cN, cN, rem_uv - sse_u);
+            if (sse_v >= rem_uv - sse_u) continue;
         }
-        uint64_t c = static_cast<uint64_t>(sse_y + sse_uv) + pen;
+        uint64_t c = static_cast<uint64_t>(sse_y + sse_u + sse_v) + pen;
         if (c < best_c) {
             best_c = c;
             *out_info = { cmv[i].y, cmv[i].x, av1v3_bsize_enc(static_cast<unsigned>(bsize)), 1u, cmode[i], 0u, 1u,
@@ -820,29 +828,38 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b16_v3(
             for (int i = i0; i < i1; ++i) {
                 uint64_t pen = static_cast<uint64_t>(lambda) * static_cast<uint64_t>(cmbits[i] + 2u);
                 if (pen >= best->cost) continue;
+                uint64_t rem64 = best->cost - pen;
+                uint32_t rem = (rem64 > 0xffffffffULL) ? ~0u : static_cast<uint32_t>(rem64);
                 int int_y = ((cmv[i].x | cmv[i].y) & 7) == 0;
                 int bx_y = lx0 + 19 + (cmv[i].x >> 3), by_y = ly0 + 19 + (cmv[i].y >> 3);
                 uint32_t sse_y;
                 if (int_y && bx_y >= 0 && bx_y + 16 <= 104 && by_y >= 0 && by_y + 16 <= 104) {
-                    sse_y = sse_rect_u8(sy, 16, ws->ref_y + by_y * 104 + bx_y, 104, 16);
+                    sse_y = sse_rect_u8(sy, 16, ws->ref_y + by_y * 104 + bx_y, 104, 16, rem);
                 } else {
                     int_y = 0;
                     av1v3_mc_win(ws->u.enc.py, 16, 16, ws->ref_y, 104, 104, lx0 + 19, ly0 + 19, cmv[i].x << 1, cmv[i].y << 1, ws->u.enc.im_scratch);
-                    sse_y = sse_u8(sy, ws->u.enc.py, 256u);
+                    sse_y = sse_rect_u8(sy, 16, ws->u.enc.py, 16, 16, rem);
                 }
-                if (static_cast<uint64_t>(sse_y) + pen >= best->cost) continue;
+                if (sse_y >= rem) continue;
+                uint32_t rem_uv = rem - sse_y;
                 int int_uv = ((cmv[i].x | cmv[i].y) & 15) == 0;
                 int bx_c = clx0 + 11 + (cmv[i].x >> 4), by_c = cly0 + 11 + (cmv[i].y >> 4);
-                uint32_t sse_uv;
+                uint32_t sse_u, sse_v;
                 if (int_uv && bx_c >= 0 && bx_c + 8 <= 56 && by_c >= 0 && by_c + 8 <= 56) {
-                    sse_uv = sse_rect_u8(su, 8, ws->ref_u + by_c * 56 + bx_c, 56, 8)
-                           + sse_rect_u8(sv, 8, ws->ref_v + by_c * 56 + bx_c, 56, 8);
+                    sse_u = sse_rect_u8(su, 8, ws->ref_u + by_c * 56 + bx_c, 56, 8, rem_uv);
+                    if (sse_u >= rem_uv) continue;
+                    sse_v = sse_rect_u8(sv, 8, ws->ref_v + by_c * 56 + bx_c, 56, 8, rem_uv - sse_u);
+                    if (sse_v >= rem_uv - sse_u) continue;
                 } else {
                     int_uv = 0;
                     av1v3_mc_win(ws->u.enc.pu, 8, 8, ws->ref_u, 56, 56, clx0 + 11, cly0 + 11, cmv[i].x, cmv[i].y, ws->u.enc.im_scratch);
+                    sse_u = sse_rect_u8(su, 8, ws->u.enc.pu, 8, 8, rem_uv);
+                    if (sse_u >= rem_uv) continue;
                     av1v3_mc_win(ws->u.enc.pv, 8, 8, ws->ref_v, 56, 56, clx0 + 11, cly0 + 11, cmv[i].x, cmv[i].y, ws->u.enc.im_scratch);
-                    sse_uv = sse_u8(su, ws->u.enc.pu, 64u) + sse_u8(sv, ws->u.enc.pv, 64u);
+                    sse_v = sse_rect_u8(sv, 8, ws->u.enc.pv, 8, 8, rem_uv - sse_u);
+                    if (sse_v >= rem_uv - sse_u) continue;
                 }
+                uint32_t sse_uv = sse_u + sse_v;
                 uint32_t sse = sse_y + sse_uv;
                 uint64_t c = static_cast<uint64_t>(sse) + pen;
                 if (c < best->cost) {
@@ -1046,29 +1063,38 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void eval_b8_v3(
         for (int i = 0; i < nc; ++i) {
             uint64_t pen = static_cast<uint64_t>(lambda) * static_cast<uint64_t>(cmbits[i] + 2u);
             if (pen >= best->cost) continue;
+            uint64_t rem64 = best->cost - pen;
+            uint32_t rem = (rem64 > 0xffffffffULL) ? ~0u : static_cast<uint32_t>(rem64);
             int int_y = ((cmv[i].x | cmv[i].y) & 7) == 0;
             int bx_y = lx0 + 19 + (cmv[i].x >> 3), by_y = ly0 + 19 + (cmv[i].y >> 3);
             uint32_t sse_y;
             if (int_y && bx_y >= 0 && bx_y + 8 <= 104 && by_y >= 0 && by_y + 8 <= 104) {
-                sse_y = sse_rect_u8(sy, 8, ws->ref_y + by_y * 104 + bx_y, 104, 8);
+                sse_y = sse_rect_u8(sy, 8, ws->ref_y + by_y * 104 + bx_y, 104, 8, rem);
             } else {
                 int_y = 0;
                 av1v3_mc_win(py, 8, 8, ws->ref_y, 104, 104, lx0 + 19, ly0 + 19, cmv[i].x << 1, cmv[i].y << 1, ws->u.enc.im_scratch);
-                sse_y = sse_u8(sy, py, 64u);
+                sse_y = sse_rect_u8(sy, 8, py, 8, 8, rem);
             }
-            if (static_cast<uint64_t>(sse_y) + pen >= best->cost) continue;
+            if (sse_y >= rem) continue;
+            uint32_t rem_uv = rem - sse_y;
             int int_uv = ((cmv[i].x | cmv[i].y) & 15) == 0;
             int bx_c = clx0 + 11 + (cmv[i].x >> 4), by_c = cly0 + 11 + (cmv[i].y >> 4);
-            uint32_t sse_uv;
+            uint32_t sse_u, sse_v;
             if (int_uv && bx_c >= 0 && bx_c + 4 <= 56 && by_c >= 0 && by_c + 4 <= 56) {
-                sse_uv = sse_rect_u8(su, 4, ws->ref_u + by_c * 56 + bx_c, 56, 4)
-                       + sse_rect_u8(sv, 4, ws->ref_v + by_c * 56 + bx_c, 56, 4);
+                sse_u = sse_rect_u8(su, 4, ws->ref_u + by_c * 56 + bx_c, 56, 4, rem_uv);
+                if (sse_u >= rem_uv) continue;
+                sse_v = sse_rect_u8(sv, 4, ws->ref_v + by_c * 56 + bx_c, 56, 4, rem_uv - sse_u);
+                if (sse_v >= rem_uv - sse_u) continue;
             } else {
                 int_uv = 0;
                 av1v3_mc_win(pu, 4, 4, ws->ref_u, 56, 56, clx0 + 11, cly0 + 11, cmv[i].x, cmv[i].y, ws->u.enc.im_scratch);
+                sse_u = sse_u8(su, pu, 16u);
+                if (sse_u >= rem_uv) continue;
                 av1v3_mc_win(pv, 4, 4, ws->ref_v, 56, 56, clx0 + 11, cly0 + 11, cmv[i].x, cmv[i].y, ws->u.enc.im_scratch);
-                sse_uv = sse_u8(su, pu, 16u) + sse_u8(sv, pv, 16u);
+                sse_v = sse_u8(sv, pv, 16u);
+                if (sse_v >= rem_uv - sse_u) continue;
             }
+            uint32_t sse_uv = sse_u + sse_v;
             uint32_t sse = sse_y + sse_uv;
             uint64_t c = static_cast<uint64_t>(sse) + pen;
             if (c < best->cost) {

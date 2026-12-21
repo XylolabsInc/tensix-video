@@ -117,15 +117,23 @@ class TileMath {
         }
     }
 
-    inline void pack_24_pair(const uint8_t * __restrict__ src, const uint8_t * __restrict__ pred) {
+    static inline void pack_4x4_diff(int32_t * __restrict__ a, const uint8_t * __restrict__ sp,
+                                     const uint8_t * __restrict__ pp, unsigned stride) {
+        const uint8_t *s0 = sp, *s1 = sp + stride, *s2 = sp + 2 * stride, *s3 = sp + 3 * stride;
+        const uint8_t *p0 = pp, *p1 = pp + stride, *p2 = pp + 2 * stride, *p3 = pp + 3 * stride;
+        a[0]   = int(s0[0]) - int(p0[0]); a[1]   = int(s0[1]) - int(p0[1]); a[64]  = int(s0[2]) - int(p0[2]); a[65]  = int(s0[3]) - int(p0[3]);
+        a[128] = int(s1[0]) - int(p1[0]); a[129] = int(s1[1]) - int(p1[1]); a[192] = int(s1[2]) - int(p1[2]); a[193] = int(s1[3]) - int(p1[3]);
+        a[256] = int(s2[0]) - int(p2[0]); a[257] = int(s2[1]) - int(p2[1]); a[320] = int(s2[2]) - int(p2[2]); a[321] = int(s2[3]) - int(p2[3]);
+        a[384] = int(s3[0]) - int(p3[0]); a[385] = int(s3[1]) - int(p3[1]); a[448] = int(s3[2]) - int(p3[2]); a[449] = int(s3[3]) - int(p3[3]);
+    }
+
+    inline void pack_24_diff(const uint8_t * __restrict__ src, const uint8_t * __restrict__ pred) {
         int32_t * __restrict__ t0 = tile[0];
-        int32_t * __restrict__ t1 = tile[1];
         for (unsigned by = 0; by < 4; ++by) {
             for (unsigned bx = 0; bx < 4; ++bx) {
                 const unsigned lb = lane_base(by * 4 + bx);
                 const unsigned off = by * 64 + bx * 4;
-                pack_4x4_u8(t0 + lb, src + off, 16);
-                pack_4x4_u8(t1 + lb, pred + off, 16);
+                pack_4x4_diff(t0 + lb, src + off, pred + off, 16);
             }
         }
         for (unsigned p = 1; p < 3; ++p) {
@@ -134,8 +142,7 @@ class TileMath {
                 for (unsigned bx = 0; bx < 2; ++bx) {
                     const unsigned lb = lane_base(bbase + by * 2 + bx);
                     const unsigned off = poff + by * 32 + bx * 4;
-                    pack_4x4_u8(t0 + lb, src + off, 8);
-                    pack_4x4_u8(t1 + lb, pred + off, 8);
+                    pack_4x4_diff(t0 + lb, src + off, pred + off, 8);
                 }
             }
         }
@@ -196,9 +203,9 @@ public:
     }
 
     __attribute__((noinline)) void transform(int blocks[24][16], const uint8_t *src, const uint8_t *pred) {
-        begin(3);
-        pack_24_pair(src, pred);
-        const int32_t * __restrict__ out = run(op_forward, 3);
+        begin(1);
+        pack_24_diff(src, pred);
+        const int32_t * __restrict__ out = run(op_forward, 1);
         for (unsigned b = 0; b < 24; ++b) {
             const int32_t * __restrict__ o = out + lane_base(b);
             int * __restrict__ dst = blocks[b];
@@ -230,18 +237,40 @@ public:
         scale_chroma_blocks(record, blocks, chroma);
     }
 
-    __attribute__((noinline)) void reconstruct(uint8_t * __restrict__ dst, int blocks[24][16], const uint8_t * __restrict__ pred) {
+    __attribute__((noinline)) void reconstruct(uint8_t * __restrict__ dst, int blocks[24][16],
+                                               const uint8_t * __restrict__ pred,
+                                               const Record *record = nullptr, bool is_inter = false) {
         uint32_t ac_mask = 0u, dc_mask = 0u;
         unsigned n_ac = 0u;
-        for (unsigned b = 0; b < 24; ++b) {
-            const int * __restrict__ bp = blocks[b];
-            int ac_or = bp[1] | bp[2] | bp[3] | bp[4] | bp[5] | bp[6] | bp[7] |
-                        bp[8] | bp[9] | bp[10] | bp[11] | bp[12] | bp[13] | bp[14] | bp[15];
-            if (ac_or != 0) {
-                ac_mask |= (1u << b);
-                ++n_ac;
-            } else if (bp[0] != 0) {
-                dc_mask |= (1u << b);
+        if (record) {
+            if (is_inter) {
+                for (unsigned b = 0; b < 16; ++b) {
+                    const unsigned nz = record->nz[b];
+                    if (!nz) continue;
+                    if (nz == 1u && blocks[b][0] != 0) dc_mask |= (1u << b);
+                    else { ac_mask |= (1u << b); ++n_ac; }
+                }
+                for (unsigned b = 16; b < 24; ++b) {
+                    if (record->nz[b]) { ac_mask |= (1u << b); ++n_ac; }
+                    else if (blocks[b][0] != 0) dc_mask |= (1u << b);
+                }
+            } else {
+                for (unsigned b = 0; b < 24; ++b) {
+                    if (record->nz[b]) { ac_mask |= (1u << b); ++n_ac; }
+                    else if (blocks[b][0] != 0) dc_mask |= (1u << b);
+                }
+            }
+        } else {
+            for (unsigned b = 0; b < 24; ++b) {
+                const int * __restrict__ bp = blocks[b];
+                int ac_or = bp[1] | bp[2] | bp[3] | bp[4] | bp[5] | bp[6] | bp[7] |
+                            bp[8] | bp[9] | bp[10] | bp[11] | bp[12] | bp[13] | bp[14] | bp[15];
+                if (ac_or != 0) {
+                    ac_mask |= (1u << b);
+                    ++n_ac;
+                } else if (bp[0] != 0) {
+                    dc_mask |= (1u << b);
+                }
             }
         }
         if (n_ac <= 8u) {

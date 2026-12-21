@@ -135,7 +135,7 @@ struct TileMath {
         const uint32_t as = rp.ac_span;
         int32_t deq[4][64];
         int coeff_q[64];
-        unsigned any_nz = 0, any_ac = 0;
+        unsigned ac_mask = 0, dc_mask = 0;
         for (unsigned q = 0; q < 4; ++q) {
             if (!(active_mask & (1u << q))) {
                 nz[q] = 0;
@@ -168,27 +168,27 @@ struct TileMath {
             }
             const unsigned cnz = hevc_rdoq_quant_dequant_fast(coeff_q, lq, dq, 8, rp, cg_mask);
             nz[q] = cnz;
-            any_nz |= cnz;
             if (cnz > 1 || (cnz == 1 && lq[0] == 0))
-                any_ac = 1;
+                ac_mask |= (1u << q);
+            else if (cnz == 1)
+                dc_mask |= (1u << q);
         }
         release_result();
 
-        if (!any_nz) return;
-        if (!any_ac) {
+        if (dc_mask) {
             for (unsigned q = 0; q < 4; ++q) {
-                if (nz[q]) {
+                if (dc_mask & (1u << q)) {
                     const int v0 = clip_s16((deq[q][0] * 64 + 64) >> 7);
                     const int16_t ov = clip_s16((v0 * 64 + 2048) >> 12);
                     for (unsigned i = 0; i < 64; ++i) rec[q][i] = ov;
                 }
             }
-            return;
         }
+        if (!ac_mask) return;
 
         int32_t *__restrict__ t2 = reserve_input();
         for (unsigned q = 0; q < 4; ++q) {
-            if (!nz[q]) continue;
+            if (!(ac_mask & (1u << q))) continue;
             const unsigned qb = gb_in_of(q);
             const int32_t *__restrict__ dq = deq[q];
             for (unsigned r = 0; r < 8; ++r) {
@@ -202,7 +202,7 @@ struct TileMath {
         }
         const int32_t *__restrict__ o3 = run_op(op_inv_dct8_2d);
         for (unsigned q = 0; q < 4; ++q) {
-            if (nz[q]) {
+            if (ac_mask & (1u << q)) {
                 const unsigned qb = gb_out_of(q);
                 int16_t *__restrict__ rcq = rec[q];
                 for (unsigned r = 0; r < 8; ++r) {

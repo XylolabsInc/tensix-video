@@ -14,10 +14,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-C-007ec6" alt="Language C">
   <a href="https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
-  <a href="#install-and-quick-start"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="#quickstart-for-agents"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Decode and encode VP9, H.264, HEVC, and AV1 on Tenstorrent Tensix. After [installing the package and fetching the test streams](#install-and-quick-start), decode the VP9 sample.
+Decode and encode VP9, H.264, HEVC, and AV1 on Tenstorrent Tensix. After [installing the package and fetching the test streams](#quickstart-for-agents), decode the VP9 sample.
 
 ```sh
 python -m tensix_video decode "$TENSIX_VIDEO_STREAMS/vp90-2-02-size-08x08.webm" --md5 --out frames.i420
@@ -38,27 +38,86 @@ All eight decoders and encoders pass bit-exact checks on Tenstorrent Blackhole p
 | HEVC | Main 8-bit 4:2:0 | Main 8-bit, rate control | Yes |
 | AV1 | Main 8-bit 4:2:0, L1 and DRAM-backed | Main 8-bit, rate control | Yes |
 
-## Install and quick start
+## Quickstart (for agents)
 
-Linux x86_64, Python 3.10 or 3.12, with SFPI unpacked under `ttnn/runtime/`:
+Prerequisites:
 
 ```sh
-./scripts/install.sh            # creates .venv with tensix-video and pytest (add --with-lib for libtensixvideo)
-source .venv/bin/activate
+uname -sm                                # Linux x86_64
+python3.12 --version                     # Python 3.12.x (ttnn 0.81.1 has cp310 and cp312 wheels only)
+uv --version                             # optional; install.sh falls back to python3 -m venv
+cc --version | head -1                   # any C11 compiler, for libtensixvideo
+df -Pk . | awk 'NR==2 {print ($4 >= 4194304) ? "disk-ok" : "need 4 GiB"}'
+lspci -d 1e52:b140                       # needs the device: one line per Blackhole chip
+cat /sys/module/tenstorrent/version      # needs the device: tenstorrent driver version (2.12.0 on the test host)
+```
 
-# Optional ttsim setup (requires libttsim.so + matching soc_descriptor.yaml in TT_METAL_SIMULATOR_HOME)
+Install from `main`; the `v0.1.0` tag predates `scripts/install.sh`. There is no lockfile: `pyproject.toml` pins `ttnn==0.81.1` and leaves `pytest` open.
+
+```sh
+git clone https://github.com/XylolabsInc/tensix-video.git && cd tensix-video
+uv venv --python 3.12 .venv              # install.sh reuses .venv; its own uv venv picks the newest Python
+./scripts/install.sh --with-lib --prefix "$HOME/.local" --fetch-streams "$PWD/streams"
+source .venv/bin/activate
+export TENSIX_VIDEO_STREAMS="$PWD/streams"
+```
+
+Smoke test, no device (the C API test talks to `libtensixvideo/tests/mock_plugin.py` through the worker):
+
+```sh
+TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests" make -s -C libtensixvideo test
+# libtensixvideo C11 API v0.2.0 comprehensive test suite PASSED
+python -m pytest -q tests/test_cli_and_containers.py | tail -1 | cut -d' ' -f1,2
+# 9 passed
+```
+
+Needs the device or ttsim. Kernels build with SFPI, which the wheel names in `ttnn/tt_metal/sfpi-version` but does not ship; unpack it under `ttnn/runtime/`:
+
+```sh
+TTNN=.venv/lib/python3.12/site-packages/ttnn
+ver=$(sed -n "s/^sfpi_version='\(.*\)'$/\1/p" $TTNN/tt_metal/sfpi-version)
+sha=$(sed -n "s/^sfpi_x86_64_debian_txz_hash='\(.*\)'$/\1/p" $TTNN/tt_metal/sfpi-version)
+curl -fsSLo sfpi.txz "https://github.com/tenstorrent/sfpi/releases/download/$ver/sfpi_${ver}_x86_64_debian.txz"
+echo "$sha  sfpi.txz" | sha256sum -c     # sfpi.txz: OK
+tar -xJf sfpi.txz -C $TTNN/runtime
+
+# ttsim (libttsim.so and a matching soc_descriptor.yaml in TT_METAL_SIMULATOR_HOME)
 export TT_METAL_SIMULATOR="$TT_METAL_SIMULATOR_HOME/libttsim.so" \
        TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1
-
-# Conformance streams and tests
-python scripts/fetch_streams.py --dir "$TENSIX_VIDEO_STREAMS"
 python -m pytest -s --streams-dir "$TENSIX_VIDEO_STREAMS"
-
-# Decode (VP9 WebM/IVF, H.264/HEVC Annex B, AV1 IVF/WebM/OBU; --codec auto)
 python -m tensix_video decode "$TENSIX_VIDEO_STREAMS/vp90-2-02-size-08x08.webm" --md5 --out frames.i420
-python -m tensix_video decode input.264 --md5 --out frames.i420   # also .265, .ivf
+```
 
-# Encode (8-bit 4:2:0 Y4M -> H.264/HEVC Annex B or VP9/AV1 IVF)
+Check `tt-smi` for other holders first: one process per chip. Kernel or parser edits must keep bit-exact MD5 parity on all eight codec implementations.
+
+Common failures:
+
+- ``You require CPython 3.14 (`cp314`), but we only found wheels for `ttnn` `` → `rm -rf .venv && uv venv --python 3.12 .venv`, then rerun `install.sh`.
+- `No module named 'mock_plugin'`, then ``Assertion `ret == TENSIX_OK' failed``, in `make test` → set `TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests"`.
+- `TT_METAL_SIMULATOR must select a public ttsim library` → the pytest device fixture requires the ttsim exports above.
+- `ffmpeg is required to derive display-order I420 frame MD5s` → put any `ffmpeg` on `PATH` before `fetch_streams.py`.
+- `libtensixvideo is version3 and --enable-version3 is not specified.` → add `--enable-version3` to the FFmpeg `configure` line.
+- `error while loading shared libraries: libtensixvideo.so.0` → `export LD_LIBRARY_PATH="$HOME/.local/lib"`.
+
+Outputs: `.venv/` (editable `tensix-video`, `ttnn==0.81.1`, `pytest`); `$HOME/.local/lib/libtensixvideo.so.0.2.0`, `lib/pkgconfig/tensixvideo.pc`, `include/tensix_video.h` and `share/tensixvideo/tensix_video_worker.py`; `streams/` (coded inputs and `<name>.frames` references, one `index width height md5` line per frame); `--md5` prints one MD5 per decoded frame and `--out` writes raw I420.
+
+### Slow start (for humans)
+
+tensix-video runs VP9, H.264, HEVC and AV1 decoders and encoders as Tensix kernels driven from Python through TT-NN. `libtensixvideo` is a small C library that lets FFmpeg call those codecs through a Python worker process.
+
+1. Clone the repo and create a Python 3.12 virtual environment; `ttnn` has no wheels for newer Pythons.
+2. `scripts/install.sh` installs the package with `ttnn` and `pytest`, builds and installs `libtensixvideo` with `--with-lib`, and downloads the conformance streams with `--fetch-streams`.
+3. `make -C libtensixvideo test` checks the C API against a mock backend, so it runs without a chip.
+4. Decoding and the conformance suite need a Blackhole chip or ttsim, plus SFPI under `ttnn/runtime/`.
+
+The [repository map](AGENTS.md) lists the source directories, and [docs/parsers.md](docs/parsers.md) documents the bitstream parsers.
+
+## Decode and encode
+
+Containers: VP9 WebM/IVF, H.264/HEVC Annex B, AV1 IVF/WebM/OBU (`--codec auto`). Encoders take 8-bit 4:2:0 Y4M and write H.264/HEVC Annex B or VP9/AV1 IVF.
+
+```sh
+python -m tensix_video decode input.264 --md5 --out frames.i420   # also .265, .ivf
 python -m tensix_video encode input.y4m --codec h264 --profile main --target-bps 1000000 --gop 32 --out out.264
 python -m tensix_video encode input.y4m --codec vp9  --qp 96 --gop 32 --out out.ivf
 python -m tensix_video encode input.y4m --codec hevc --qp 26 --gop 32 --out out.265
@@ -69,40 +128,30 @@ Python classes in `tensix_video`: `VP9Decoder`, `VP9DecoderStreamed`, `H264Decod
 
 ## FFmpeg 9.1 (`libtensixvideo`)
 
-Build `libtensixvideo` and the `third_party/ffmpeg` submodule (`XylolabsInc/ffmpeg`):
+Build the `third_party/ffmpeg` submodule ([XylolabsInc/ffmpeg](https://github.com/XylolabsInc/ffmpeg), branch `n9.1-tensix`) against the `libtensixvideo` that `install.sh --with-lib` put in `$HOME/.local`. FFmpeg lists libtensixvideo as a version 3 library, so `configure` needs `--enable-version3`.
 
 ```sh
 git submodule update --init --depth 1 third_party/ffmpeg
-make -C libtensixvideo PREFIX=/usr/local install
-(cd third_party/ffmpeg && PKG_CONFIG_PATH=/usr/local/lib/pkgconfig ./configure --enable-libtensixvideo && make -j"$(nproc)" && make install)
-ffmpeg -hide_banner -codecs | grep libtensix
+(cd third_party/ffmpeg && PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig" ./configure --prefix="$HOME/.local" --enable-version3 --enable-libtensixvideo && make -j"$(nproc)" && make install)
+export PATH="$HOME/.local/bin:$PATH" LD_LIBRARY_PATH="$HOME/.local/lib" TENSIX_VIDEO_PYTHON="$PWD/.venv/bin/python"
+ffmpeg -hide_banner -decoders | grep libtensix
+# V....D libtensix_av1        Tensix Neo AV1 decoder (libtensixvideo) (codec av1)
+# V....D libtensix_h264       Tensix Neo H.264 decoder (libtensixvideo) (codec h264)
+# V....D libtensix_hevc       Tensix Neo HEVC decoder (libtensixvideo) (codec hevc)
+# V....D libtensix_vp9        Tensix Neo VP9 decoder (libtensixvideo) (codec vp9)
+TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests" TENSIX_VIDEO_PLUGINS="encode:h264=mock_plugin:MockEncoder" \
+ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=size=64x64:rate=1 -frames:v 2 -c:v libtensix_h264 -f md5 -
+# MD5=802e69f61f1ade43605c4d927e8328b8 (mock backend, no device)
+```
 
-# Decode / encode examples (codecs: libtensix_vp9, libtensix_h264, libtensix_hevc, libtensix_av1)
+The codecs start `tensix_video_worker.py` with `TENSIX_VIDEO_PYTHON` (default `python3`), which must import `tensix_video`. Decode and encode need the device (codecs: `libtensix_vp9`, `libtensix_h264`, `libtensix_hevc`, `libtensix_av1`):
+
+```sh
 ffmpeg -c:v libtensix_h264 -i in.mp4 -f null -
 ffmpeg -i input.y4m -c:v libtensix_h264 -b:v 1M out.mp4
 ffmpeg -i input.y4m -c:v libtensix_hevc -qp 26 out.mp4
 ffmpeg -i input.y4m -c:v libtensix_av1  -qp 96 out.mkv
 ```
-
-## Quickstart for Agents
-
-Non-interactive setup, conformance stream fetch, and verification loop (see [AGENTS.md](AGENTS.md)):
-
-```sh
-# 1. Install package, fetch conformance streams, and run pytest
-./scripts/install.sh --fetch-streams /tmp/tensix-video-streams
-source .venv/bin/activate
-python -m pytest -s --streams-dir /tmp/tensix-video-streams
-
-# 2. Decode smoke with MD5 check
-python -m tensix_video decode /tmp/tensix-video-streams/vp90-2-02-size-08x08.webm --md5 --out /tmp/frames.i420
-
-# 3. C wrapper library API test (no hardware required for build/link checks)
-make -C libtensixvideo test
-```
-
-- Check active Tenstorrent device holders (`tt-smi`) before running hardware conformance suites; only one process may hold a chip at a time.
-- Keep bit-exact MD5 parity across all eight codec implementations on kernel or parser edits.
 
 ## License
 

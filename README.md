@@ -44,7 +44,7 @@ Prerequisites:
 
 ```sh
 uname -sm                                # Linux x86_64
-python3.12 --version                     # Python 3.12.x (ttnn 0.81.1 has cp310 and cp312 wheels only)
+python3.12 --version                     # Python 3.12.x: ttnn 0.81.1 has cp310 and cp312 wheels, the host tests need tomllib (3.11+)
 uv --version                             # optional; install.sh falls back to python3 -m venv
 cc --version | head -1                   # any C11 compiler, for libtensixvideo
 ffmpeg -version | head -1                # any FFmpeg; fetch_streams.py derives reference frame MD5s with it
@@ -53,7 +53,7 @@ lspci -d 1e52:b140                       # needs the device: one line per Blackh
 cat /sys/module/tenstorrent/version      # needs the device: tenstorrent driver version (2.12.0 on the test host)
 ```
 
-Install from `main`; the `v0.1.0` tag predates `scripts/install.sh`. There is no lockfile: `pyproject.toml` pins `ttnn==0.81.1` and leaves `pytest` open.
+Install from `main`; the `v0.1.0` tag predates `scripts/install.sh`. There is no lockfile: `pyproject.toml` pins `ttnn==0.81.1` and leaves `pytest` open. The codec status above was measured with TT-NN 0.83.0.
 
 ```sh
 git clone https://github.com/XylolabsInc/tensix-video.git && cd tensix-video

@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 [project]
 authors = [{ name = "Jiyong Youn (hletrd), Xylolabs Inc." }]
 name = "tensix-video"
-version = "0.1.0"
+version = "0.2.0"
 description = "VP9, H.264, HEVC, and AV1 decoding and encoding on Tenstorrent Tensix"
 license = "Apache-2.0"
 requires-python = ">=3.10"

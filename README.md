@@ -53,10 +53,10 @@ lspci -d 1e52:b140                       # needs the device: one line per Blackh
 cat /sys/module/tenstorrent/version      # needs the device: tenstorrent driver version (2.12.0 on the test host)
 ```
 
-Install from `main`; the `v0.1.0` tag predates `scripts/install.sh`. There is no lockfile: `pyproject.toml` pins `ttnn==0.81.1` and leaves `pytest` open. The codec status above was measured with TT-NN 0.83.0.
+Install v0.2.0. There is no lockfile: `pyproject.toml` pins `ttnn==0.81.1` and leaves `pytest` open. The codec status above was measured with TT-NN 0.83.0.
 
 ```sh
-git clone https://github.com/XylolabsInc/tensix-video.git && cd tensix-video
+git clone --branch v0.2.0 --depth 1 https://github.com/XylolabsInc/tensix-video.git && cd tensix-video
 uv venv --python 3.12 .venv              # install.sh reuses .venv; its own uv venv picks the newest Python
 ./scripts/install.sh --with-lib --prefix "$HOME/.local" --fetch-streams "$PWD/streams"
 source .venv/bin/activate

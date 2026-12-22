@@ -27,6 +27,28 @@ All [eight codec implementations](#codec-status) passed bit-exact checks on Blac
 
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb) · [Xylolabs](https://xylolabs.com)
 
+## How to start with agents
+
+Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/tensix-video for me.
+1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+2. Run the prerequisite checks and tell me what is missing before you install anything.
+3. Follow the quickstart with the release it names: build the C library and run the tests that need no chip. Note: create the environment with Python 3.12.
+4. Run the smoke test. It should end with:
+   9 passed
+5. Show me the real output, say whether it matches, and list what you installed and where.
+Ask me before you use sudo, install or load a driver, or open a card.
+```
+
+Then ask for what you need, for example:
+
+- "Decode one of the VP9 test streams on ttsim and check its MD5."
+- "Build the FFmpeg fork with the Tensix codecs."
+
+The smoke test uses a mock backend. Real decoding and encoding need a Blackhole chip or ttsim, and the agent asks before it opens a chip. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+
 ## Codec status
 
 All eight decoders and encoders pass bit-exact checks on Tenstorrent Blackhole p300c (`11x10` Tensix grid, TT-NN 0.83.0).

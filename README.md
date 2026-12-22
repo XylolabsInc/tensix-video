@@ -33,9 +33,9 @@ Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder 
 
 ```text
 Set up https://github.com/XylolabsInc/tensix-video for me.
-1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
 2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow the quickstart with the release it names: build the C library and run the tests that need no chip. Note: create the environment with Python 3.12.
+3. Follow "Quickstart (for agents)" in the README with the release it names: build the C library and run the tests that need no chip. Note: create the environment with Python 3.12.
 4. Run the smoke test. It should end with:
    9 passed
 5. Show me the real output, say whether it matches, and list what you installed and where.
@@ -47,7 +47,7 @@ Then ask for what you need, for example:
 - "Decode one of the VP9 test streams on ttsim and check its MD5."
 - "Build the FFmpeg fork with the Tensix codecs."
 
-The smoke test uses a mock backend. Real decoding and encoding need a Blackhole chip or ttsim, and the agent asks before it opens a chip. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+The smoke test uses a mock backend. Real decoding and encoding need a Blackhole chip or ttsim, and the agent asks before it opens a chip. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](AGENTS.md) has the rules for working on the code.
 
 ## Codec status
 

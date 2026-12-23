@@ -42,6 +42,8 @@ All eight decoders and encoders pass bit-exact checks on Tenstorrent Blackhole p
 
 tensix-video runs VP9, H.264, HEVC and AV1 decoders and encoders as Tensix kernels driven from Python through TT-NN. `libtensixvideo` is a small C library that lets FFmpeg call those codecs through a Python worker process.
 
+Installing needs uv, a C11 compiler and FFmpeg on Linux x86_64:
+
 ```sh
 git clone --branch v0.2.0 --depth 1 https://github.com/XylolabsInc/tensix-video.git
 cd tensix-video
@@ -51,10 +53,10 @@ source .venv/bin/activate
 export TENSIX_VIDEO_STREAMS="$PWD/streams"
 ```
 
-1. Clone the repo and create a Python 3.12 virtual environment; `ttnn` has no wheels for newer Pythons.
-2. `scripts/install.sh` installs the package with `ttnn` and `pytest`, builds and installs `libtensixvideo` with `--with-lib`, and downloads the conformance streams with `--fetch-streams`.
-3. `make -C libtensixvideo test` checks the C API against a mock backend, so it runs without a chip.
-4. Decoding and the conformance suite need a Blackhole chip or ttsim, plus SFPI under `ttnn/runtime/`.
+The environment uses Python 3.12 because `ttnn` has no wheels for newer Pythons. `scripts/install.sh` installs the package with `ttnn` 0.81.1 and `pytest`, builds and installs `libtensixvideo` (`--with-lib`), and downloads the conformance streams (`--fetch-streams`).
+
+1. `TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests" make -C libtensixvideo test` checks the C API against a mock backend, so it runs without a chip.
+2. Decoding and the conformance suite need a Blackhole chip or ttsim, plus SFPI under `ttnn/runtime/` ([commands](docs/agent-quickstart.md#steps)).
 
 The [repository map](AGENTS.md) lists the source directories, and [docs/parsers.md](docs/parsers.md) documents the bitstream parsers.
 

@@ -80,6 +80,7 @@ Check `tt-smi` for other holders first: one process per chip. Kernel or parser e
 
 Common failures:
 
+- `ImportError: libatomic.so.1` from `import ttnn`, or `libmpc.so.3: cannot open shared object file` when a kernel compiles → `sudo apt install libatomic1 libmpc3` (Debian and Ubuntu).
 - ``You require CPython 3.14 (`cp314`), but we only found wheels for `ttnn` `` → `rm -rf .venv && uv venv --python 3.12 .venv`, then rerun `install.sh`.
 - `No module named 'mock_plugin'`, then ``Assertion `ret == TENSIX_OK' failed``, in `make test` → set `TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests"`.
 - `TT_METAL_SIMULATOR must select a public ttsim library` → the pytest device fixture requires the ttsim exports above.

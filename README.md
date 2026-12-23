@@ -14,10 +14,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-C-007ec6" alt="Language C">
   <a href="https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
-  <a href="#quickstart"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="#quickstart-for-humans"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Decode and encode VP9, H.264, HEVC, and AV1 on Tenstorrent Tensix. After [installing the package and fetching the test streams](#quickstart), decode the VP9 sample.
+Decode and encode VP9, H.264, HEVC, and AV1 on Tenstorrent Tensix. After [installing the package and fetching the test streams](#quickstart-for-humans), decode the VP9 sample.
 
 ```sh
 python -m tensix_video decode "$TENSIX_VIDEO_STREAMS/vp90-2-02-size-08x08.webm" --md5 --out frames.i420
@@ -26,6 +26,58 @@ python -m tensix_video decode "$TENSIX_VIDEO_STREAMS/vp90-2-02-size-08x08.webm" 
 All [eight codec implementations](#codec-status) passed bit-exact checks on Blackhole p300c using TT-NN 0.83.0.
 
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb) · [Xylolabs](https://xylolabs.com)
+
+## Quickstart for humans
+
+These steps are for Ubuntu on x86-64. They install the package with [uv](https://docs.astral.sh/uv/), build the C library `libtensixvideo` and test the library against a stand-in for the codecs, so you need no chip:
+
+```sh
+sudo apt install -y build-essential curl ffmpeg git
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+git clone --branch v0.2.0 --depth 1 https://github.com/XylolabsInc/tensix-video.git
+cd tensix-video
+uv venv --python 3.12 .venv
+./scripts/install.sh --with-lib --prefix "$HOME/.local"
+source .venv/bin/activate
+TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests" make -s -C libtensixvideo test
+```
+
+```text
+libtensixvideo C11 API v0.2.0 comprehensive test suite PASSED
+```
+
+To decode a real clip you need a Blackhole chip, Tenstorrent's driver and firmware ([tt-installer](https://github.com/tenstorrent/tt-installer)) and Tenstorrent's kernel compiler (SFPI), which the `ttnn` package leaves out:
+
+```sh
+sudo apt install -y libatomic1 libmpc3 xz-utils
+TTNN=.venv/lib/python3.12/site-packages/ttnn
+ver=$(sed -n "s/^sfpi_version='\(.*\)'$/\1/p" $TTNN/tt_metal/sfpi-version)
+sha=$(sed -n "s/^sfpi_x86_64_debian_txz_hash='\(.*\)'$/\1/p" $TTNN/tt_metal/sfpi-version)
+curl -fsSLo sfpi.txz "https://github.com/tenstorrent/sfpi/releases/download/$ver/sfpi_${ver}_x86_64_debian.txz"
+echo "$sha  sfpi.txz" | sha256sum -c   # sfpi.txz: OK
+tar -xJf sfpi.txz -C $TTNN/runtime
+
+python scripts/fetch_streams.py --dir "$PWD/streams"
+export TENSIX_VIDEO_STREAMS="$PWD/streams"
+python -m tensix_video decode "$TENSIX_VIDEO_STREAMS/vp90-2-02-size-08x08.webm" --md5 --out frames.i420
+```
+
+[Decode and encode](#decode-and-encode) covers the other formats, and [docs/parsers.md](docs/parsers.md) describes the bitstream parsers.
+
+## Quickstart for agents
+
+Start Claude Code, Codex or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/tensix-video for me.
+Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
+docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
+9 passed
+Ask me before you use sudo, install a driver or open a card.
+```
+
+[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
 
 ## Codec status
 
@@ -37,30 +89,6 @@ All eight decoders and encoders pass bit-exact checks on Tenstorrent Blackhole p
 | H.264 | Baseline/Main/High 8-bit 4:2:0, up to 1080p | Baseline CAVLC, Main CABAC, qpel, rate control | Yes |
 | HEVC | Main 8-bit 4:2:0 | Main 8-bit, rate control | Yes |
 | AV1 | Main 8-bit 4:2:0, L1 and DRAM-backed | Main 8-bit, rate control | Yes |
-
-## Quickstart
-
-tensix-video runs VP9, H.264, HEVC and AV1 decoders and encoders as Tensix kernels driven from Python through TT-NN. `libtensixvideo` is a small C library that lets FFmpeg call those codecs through a Python worker process.
-
-Installing needs uv, a C11 compiler and FFmpeg on Linux x86_64:
-
-```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/XylolabsInc/tensix-video.git
-cd tensix-video
-uv venv --python 3.12 .venv
-./scripts/install.sh --with-lib --prefix "$HOME/.local" --fetch-streams "$PWD/streams"
-source .venv/bin/activate
-export TENSIX_VIDEO_STREAMS="$PWD/streams"
-```
-
-The environment uses Python 3.12 because `ttnn` has no wheels for newer Pythons. `scripts/install.sh` installs the package with `ttnn` 0.81.1 and `pytest`, builds and installs `libtensixvideo` (`--with-lib`), and downloads the conformance streams (`--fetch-streams`).
-
-1. `TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests" make -C libtensixvideo test` checks the C API against a mock backend, so it runs without a chip.
-2. Decoding and the conformance suite need a Blackhole chip or ttsim, plus SFPI under `ttnn/runtime/` ([commands](docs/agent-quickstart.md#steps)).
-
-The [repository map](AGENTS.md) lists the source directories, and [docs/parsers.md](docs/parsers.md) documents the bitstream parsers.
-
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has a prompt for coding agents, the host checks and the common failures.
 
 ## Decode and encode
 

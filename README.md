@@ -14,25 +14,27 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-C-007ec6" alt="Language C">
   <a href="https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
-  <a href="#quickstart-for-humans"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="docs/"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Decode and encode VP9, H.264, HEVC, and AV1 on Tenstorrent Tensix. After [installing the package and fetching the test streams](#quickstart-for-humans), decode the VP9 sample.
-
-```sh
-python -m tensix_video decode "$TENSIX_VIDEO_STREAMS/vp90-2-02-size-08x08.webm" --md5 --out frames.i420
-```
-
-All [eight codec implementations](#codec-status) passed bit-exact checks on Blackhole p300c using TT-NN 0.83.0.
+Decode and encode VP9, H.264, HEVC, and AV1 on Tenstorrent Tensix. All [eight codec implementations](#codec-status) passed bit-exact checks on Blackhole p300c using TT-NN 0.83.0.
 
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb) · [Xylolabs](https://xylolabs.com)
 
-## Quickstart for humans
+## Quickstart with agents
+
+```sh
+claude "Set up https://github.com/XylolabsInc/tensix-video by following its docs/agent-quickstart.md"
+```
+
+Codex and other coding agents take the same text.
+
+## Slowstart for humans
 
 These steps are for Ubuntu on x86-64. They install the package with [uv](https://docs.astral.sh/uv/), build the C library `libtensixvideo` and test the library against a stand-in for the codecs, so you need no chip:
 
 ```sh
-sudo apt install -y build-essential curl ffmpeg git
+sudo apt update && sudo apt install -y build-essential curl ffmpeg git
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 git clone --branch v0.2.0 --depth 1 https://github.com/XylolabsInc/tensix-video.git
@@ -63,21 +65,7 @@ export TENSIX_VIDEO_STREAMS="$PWD/streams"
 python -m tensix_video decode "$TENSIX_VIDEO_STREAMS/vp90-2-02-size-08x08.webm" --md5 --out frames.i420
 ```
 
-[Decode and encode](#decode-and-encode) covers the other formats, and [docs/parsers.md](docs/parsers.md) describes the bitstream parsers.
-
-## Quickstart for agents
-
-Start Claude Code, Codex or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/tensix-video for me.
-Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
-docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
-9 passed
-Ask me before you use sudo, install a driver or open a card.
-```
-
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
+`--md5` prints one MD5 per frame. They should equal the last column of `streams/vp90-2-02-size-08x08.frames`. [Decode and encode](#decode-and-encode) covers the other formats, and [docs/parsers.md](docs/parsers.md) describes the bitstream parsers.
 
 ## Codec status
 

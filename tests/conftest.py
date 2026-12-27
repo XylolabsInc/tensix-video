@@ -24,6 +24,21 @@ def pytest_addoption(parser):
     parser.addoption("--stage", choices=list(STAGES))
 
 
+def pytest_terminal_summary(terminalreporter):
+    lines = [
+        value
+        for outcome in ("passed", "failed")
+        for report in terminalreporter.getreports(outcome)
+        if report.when == "call"
+        for name, value in report.user_properties
+        if name == "frames"
+    ]
+    if lines:
+        terminalreporter.section("frames compared with the reference")
+        for line in lines:
+            terminalreporter.write_line(line)
+
+
 def pytest_generate_tests(metafunc):
     if "stream" in metafunc.fixturenames:
         option = metafunc.config.getoption

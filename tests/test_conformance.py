@@ -206,6 +206,7 @@ def test_displayed_frames(stream, device, request):
     assert sha256(reference).hexdigest() == FRAME_LIST_SHA256[stream]
     expected = [line.split() for line in reference.decode("ascii").splitlines()]
     assert expected
+    total = len(expected)
 
     stage = request.config.getoption("--stage")
     max_frames = request.config.getoption("--max-frames")
@@ -260,4 +261,5 @@ def test_displayed_frames(stream, device, request):
         if hasattr(device, "clear_program_cache"):
             device.clear_program_cache()
         print(f"{stream} {equal}/{checked} displayed frames matched, {len(expected)} expected")
+        request.node.user_properties.append(("frames", f"{stream}: compared {checked} of {total} frames"))
     assert not mismatches, mismatches[:5]

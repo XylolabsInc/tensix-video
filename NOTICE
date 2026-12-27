@@ -37,10 +37,3 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-The files kernels/h264_grid/parser/cabac_init.inc, kernels/hevc_grid/parser/cabac_tables.inc,
-kernels/vp9enc/vp9enc_v5_tables.h, kernels/vp9enc/vp9enc_tables.h and kernels/vp9_streamed/vp9/tables.c
-contain tables derived from FFmpeg and are licensed under the GNU Lesser General Public License
-version 2.1 or later (see COPYING.LGPLv2.1); FFmpeg is copyright its contributors.
-kernels/vp9_streamed/rom.bin is generated from kernels/vp9_streamed/vp9/tables.c and
-kernels/vp9_streamed/quant_tables.h.

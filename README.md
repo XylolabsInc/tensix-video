@@ -11,7 +11,7 @@
 <h1 align="center">tensix-video</h1>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0%2C%20LGPL--2.1%2B%20tables-555555" alt="Apache-2.0 license, five table files under LGPL-2.1-or-later"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-C-007ec6" alt="Language C">
   <a href="https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
   <a href="docs/"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
@@ -119,7 +119,7 @@ ffmpeg -i input.y4m -c:v libtensix_av1  -qp 96 out.mkv
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)), except for five table files under LGPL-2.1-or-later ([COPYING.LGPLv2.1](COPYING.LGPLv2.1)): `kernels/h264_grid/parser/cabac_init.inc`, `kernels/hevc_grid/parser/cabac_tables.inc`, `kernels/vp9_streamed/vp9/tables.c`, `kernels/vp9enc/vp9enc_tables.h` and `kernels/vp9enc/vp9enc_v5_tables.h`. Some VP9 tables come from libvpx (BSD-3-Clause, notice in [NOTICE](NOTICE)). Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. `third_party/ffmpeg` follows upstream FFmpeg LGPL/GPL licensing.
+Apache-2.0 ([LICENSE](LICENSE)). Some VP9 tables come from libvpx (BSD-3-Clause, notice in [NOTICE](NOTICE)). Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. `third_party/ffmpeg` follows upstream FFmpeg LGPL/GPL licensing.
 
 ## Trademarks
 

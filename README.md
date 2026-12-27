@@ -19,8 +19,6 @@
 
 Decode and encode VP9, H.264, HEVC, and AV1 on Tenstorrent Tensix. All [eight codec implementations](#codec-status) passed bit-exact checks on Blackhole p300c using TT-NN 0.83.0.
 
-[Hugging Face collection](https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb) · [Xylolabs](https://xylolabs.com)
-
 ## Quickstart with agents
 
 Give your coding agent this prompt:

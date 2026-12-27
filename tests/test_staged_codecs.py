@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import ttnn
 
-from tensix_video import H264Decoder, H264Encoder, HEVCEncoder
+from tensix_video import H264MainEncoder, H264MultiCoreDecoder, HEVCEncoder
 
 
 def _make_i420_sequence(width: int, height: int, count: int = 2) -> list[bytes]:
@@ -87,7 +87,7 @@ def device():
 def h264_e5_encoded(device):
     width, height = 128, 96
     frames = _make_i420_sequence(width, height, count=2)
-    with H264Encoder(
+    with H264MainEncoder(
         width,
         height,
         target_bps=256000,
@@ -122,7 +122,7 @@ def test_h264_decoder_grid_bit_exact(device, h264_e5_encoded):
     width, height, out, _, _ = h264_e5_encoded
     ref = _ffmpeg_decode(out[0].annex_b + out[1].annex_b, "h264", width, height, 2)
     units = [f.annex_b for f in out]
-    with H264Decoder(device=device, max_mbs=(width // 16) * (height // 16), width_mbs=width // 16, max_input=65536) as dec:
+    with H264MultiCoreDecoder(device=device, max_mbs=(width // 16) * (height // 16), width_mbs=width // 16, max_input=65536) as dec:
         decoded = list(dec.decode(units))
     assert len(decoded) == 2
     for idx, (dec_f, ref_f) in enumerate(zip(decoded, ref)):

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// Tables derived from libvpx vp9/common/vp9_quant_common.c and FFmpeg libavcodec/vp9data.c.
+// Tables from the VP9 specification v0.7 and libvpx vp9/common/vp9_quant_common.c.
 // The libvpx notice is in NOTICE.
 
 /* VP9 v0.7 section 8.6.1, BitDepth = 8. */

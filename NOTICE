@@ -42,3 +42,5 @@ The files kernels/h264_grid/parser/cabac_init.inc, kernels/hevc_grid/parser/caba
 kernels/vp9enc/vp9enc_v5_tables.h, kernels/vp9enc/vp9enc_tables.h and kernels/vp9_streamed/vp9/tables.c
 contain tables derived from FFmpeg and are licensed under the GNU Lesser General Public License
 version 2.1 or later (see COPYING.LGPLv2.1); FFmpeg is copyright its contributors.
+kernels/vp9_streamed/rom.bin is generated from kernels/vp9_streamed/vp9/tables.c and
+kernels/vp9_streamed/quant_tables.h.

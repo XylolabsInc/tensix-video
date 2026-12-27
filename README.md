@@ -121,7 +121,7 @@ ffmpeg -i input.y4m -c:v libtensix_av1  -qp 96 out.mkv
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)). Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. `third_party/ffmpeg` follows upstream FFmpeg LGPL/GPL licensing.
+Apache-2.0 ([LICENSE](LICENSE)), except for five table files under LGPL-2.1-or-later ([COPYING.LGPLv2.1](COPYING.LGPLv2.1)): `kernels/h264_grid/parser/cabac_init.inc`, `kernels/hevc_grid/parser/cabac_tables.inc`, `kernels/vp9_streamed/vp9/tables.c`, `kernels/vp9enc/vp9enc_tables.h` and `kernels/vp9enc/vp9enc_v5_tables.h`. Some VP9 tables come from libvpx (BSD-3-Clause, notice in [NOTICE](NOTICE)). Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. `third_party/ffmpeg` follows upstream FFmpeg LGPL/GPL licensing.
 
 ## Trademarks
 

@@ -31,5 +31,5 @@ TENSIX_VIDEO_PYTHONPATH="$PWD/libtensixvideo/tests" make -C libtensixvideo test
 - Verify bit-exact MD5 conformance against the reference streams on every decoder or encoder kernel change.
 - Run one process per Tenstorrent chip; inspect active holders (`tt-smi`) before running hardware tests.
 - Keep `third_party/ffmpeg` submodule commits synced immediately after pushing `XylolabsInc/ffmpeg`.
-- Preserve license boundaries: repository code is Apache-2.0 (`LICENSE`), while `third_party/ffmpeg` carries upstream FFmpeg LGPL/GPL licensing (`COPYING.LGPLv2.1`).
+- Preserve license boundaries: repository code is Apache-2.0 (`LICENSE`), except for the five LGPL-2.1-or-later table files listed in `NOTICE` and the VP9 tables from libvpx (BSD-3-Clause, `NOTICE`), while `third_party/ffmpeg` carries upstream FFmpeg LGPL/GPL licensing (`COPYING.LGPLv2.1`).
 - Keep commits GPG-signed (`git commit -S`) and retain the Tenstorrent trademark notice in `README.md`.

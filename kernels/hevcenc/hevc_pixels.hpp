@@ -2359,6 +2359,14 @@ uint32_t encode_inter_residual(const CtuPixels &px, const uint8_t *pred_y,
     if (c_active_mask)
         math.tx_quant_inv_4x4_batch8(res_c, lv_c, rr_c, nzc, qpc, true, c_active_mask, c_bits);
 
+    if (!out_zero_sse &&
+        !(nzy[0] | nzy[1] | nzy[2] | nzy[3] |
+          nzc[0] | nzc[1] | nzc[2] | nzc[3] | nzc[4] | nzc[5] | nzc[6] | nzc[7])) {
+        out_any_nz = false;
+        out_bits = 12u;
+        return 0u;
+    }
+
     uint32_t sse = 0, z_sse = 0, bits = 0;
     out_any_nz = false;
     for (int q = 0; q < 4; ++q) {
@@ -2850,9 +2858,22 @@ __attribute__((noinline, HEVC_SLICE_OPT)) void analyze_ctu_i(const CtuPixels &px
     finalize_ctu_edges(out);
 }
 
+__attribute__((noinline, optimize("Os")))
 inline void copy_rect_u8(uint8_t *dst, const uint8_t *src, int src_stride, int w, int h) {
     for (int y = 0; y < h; ++y)
         __builtin_memcpy(dst + y * w, src + y * src_stride, size_t(w));
+}
+
+__attribute__((noinline, optimize("Os")))
+inline void copy_ref_y_16x16(uint8_t *dy, const RefView &ref, Mv mv) {
+    copy_rect_u8(dy, ref.y + (mv.y >> 2) * ref.y_stride + (mv.x >> 2), ref.y_stride, 16, 16);
+}
+
+__attribute__((noinline, optimize("Os")))
+inline void copy_ref_uv_8x8(uint8_t *du, uint8_t *dv, const RefView &ref, Mv mv) {
+    const int uv_off = (mv.y >> 3) * ref.uv_stride + (mv.x >> 3);
+    copy_rect_u8(du, ref.u + uv_off, ref.uv_stride, 8, 8);
+    copy_rect_u8(dv, ref.v + uv_off, ref.uv_stride, 8, 8);
 }
 
 template<class Math>
@@ -2979,6 +3000,143 @@ inline uint32_t sse_chroma_8x8_strided(const uint8_t *src_u, const uint8_t *src_
          + sse_plane_8x8_strided(src_v, pv_src, uv_str);
 }
 
+__attribute__((noinline, optimize("Os")))
+inline void store_inter_cu_res(CtuRecord &out, bool use_res,
+                               const uint8_t *cy, const uint8_t *cu, const uint8_t *cv,
+                               const int16_t *yc, const int16_t *uc, const int16_t *vc,
+                               const uint8_t *y_pix, const uint8_t *u_pix, const uint8_t *v_pix) {
+    for (int q = 0; q < 4; ++q) {
+        out.cbf_y[q * 4] = use_res ? cy[q] : 0;
+        out.cbf_y[q * 4 + 1] = out.cbf_y[q * 4 + 2] = out.cbf_y[q * 4 + 3] = 0;
+        out.cbf_u[q] = use_res ? cu[q] : 0;
+        out.cbf_v[q] = use_res ? cv[q] : 0;
+        out.split_tu[q] = 0;
+    }
+    __builtin_memcpy(out.y_coeff, yc, 256 * sizeof(int16_t));
+    __builtin_memcpy(out.pixels, y_pix, 256);
+    __builtin_memcpy(out.u_coeff, uc, 64 * sizeof(int16_t));
+    __builtin_memcpy(out.v_coeff, vc, 64 * sizeof(int16_t));
+    __builtin_memcpy(out.pixels + 256, u_pix, 64);
+    __builtin_memcpy(out.pixels + 320, v_pix, 64);
+}
+
+template<class Math>
+__attribute__((noinline, optimize("Os")))
+void eval_p_subpu_part(const CtuPixels &px, CtuRecord &out, uint32_t &best_cost,
+                       const RefView &ref, const CtuNeighbors &nb, int qp, uint32_t lam,
+                       const Math &math, const MeHint *hint,
+                       const uint8_t *amvp_py, bool has_amvp_py, const uint8_t *best_m_py) {
+    const uint8_t *src_y = px.source;
+    const Mv seed_mv = out.motion.is_inter ? Mv{out.motion.mv_x[0], out.motion.mv_y[0]} : Mv{0, 0};
+    const uint32_t slam_p = sad_lambda[clamp_int(qp, 0, 51)];
+    const uint8_t *p16_ptr = nullptr;
+    uint8_t p16_tmp[256];
+    if (out.cu_kind == cu_pamvp && has_amvp_py) {
+        p16_ptr = amvp_py;
+    } else if (out.cu_kind == cu_pskip || out.cu_kind == cu_pmerge) {
+        p16_ptr = best_m_py;
+    } else {
+        hevc_inter_predict_luma_qpel(p16_tmp, ref, seed_mv.x, seed_mv.y);
+        p16_ptr = p16_tmp;
+    }
+    const uint32_t satd_16 = block_satd(src_y, 16, 0, 0, p16_ptr, 16, 16, 16);
+    const uint32_t p16_hdr = (out.cu_kind == cu_pskip || out.cu_kind == cu_pmerge)
+                           ? (2u + out.merge_idx)
+                           : (4u + approx_mvd_bits(out.mvd_x, out.mvd_y));
+    const uint32_t cost_16_satd = satd_16 + slam_p * p16_hdr;
+
+    Mv ml[5], al[2];
+    const bool hp = hint && (hint->has_part != 0u);
+    const Mv hm_h0 = hp ? Mv{hint->ph0x, hint->ph0y} : Mv{0, 0};
+    const Mv hm_h1 = hp ? Mv{hint->ph1x, hint->ph1y} : Mv{0, 0};
+    const Mv hm_v0 = hp ? Mv{hint->pv0x, hint->pv0y} : Mv{0, 0};
+    const Mv hm_v1 = hp ? Mv{hint->pv1x, hint->pv1y} : Mv{0, 0};
+    // PART_2NxN (pmode = 1)
+    derive_part_lists(nb, 1u, 0, Mv{0, 0}, ml, al);
+    const PuChoice h0 = search_pu_best(src_y, ref, 0, 0, 16, 8, ml, al, seed_mv, qp, hp ? &hm_h0 : nullptr);
+    PuChoice h1{};
+    uint32_t cost_h = 0xffffffffu;
+    if (h0.cost < cost_16_satd) {
+        derive_part_lists(nb, 1u, 1, h0.mv, ml, al);
+        h1 = search_pu_best(src_y, ref, 0, 8, 16, 8, ml, al, seed_mv, qp, hp ? &hm_h1 : nullptr);
+        cost_h = same_mv(h0.mv, h1.mv) ? 0xffffffffu : (h0.cost + h1.cost);
+    }
+
+    // PART_Nx2N (pmode = 2)
+    const uint32_t limit_v = (cost_h < cost_16_satd) ? cost_h : cost_16_satd;
+    derive_part_lists(nb, 2u, 0, Mv{0, 0}, ml, al);
+    const PuChoice v0 = search_pu_best(src_y, ref, 0, 0, 8, 16, ml, al, seed_mv, qp, hp ? &hm_v0 : nullptr);
+    PuChoice v1{};
+    uint32_t cost_v = 0xffffffffu;
+    if (v0.cost < limit_v) {
+        derive_part_lists(nb, 2u, 1, v0.mv, ml, al);
+        v1 = search_pu_best(src_y, ref, 8, 0, 8, 16, ml, al, seed_mv, qp, hp ? &hm_v1 : nullptr);
+        cost_v = same_mv(v0.mv, v1.mv) ? 0xffffffffu : (v0.cost + v1.cost);
+    }
+
+    const uint32_t best_pc = cost_h <= cost_v ? cost_h : cost_v;
+    const bool pick_h = (cost_h <= cost_v) && (best_pc < cost_16_satd);
+    const bool pick_v = (cost_v < cost_h) && (best_pc < cost_16_satd);
+    if (pick_h || pick_v) {
+        uint8_t py[256], pu[64], pv[64];
+        const PuChoice &p0 = pick_h ? h0 : v0;
+        const PuChoice &p1 = pick_h ? h1 : v1;
+        if (pick_h) {
+            hevc_inter_predict_luma_rect(py, 16, ref, 0, 0, 16, 8, p0.mv.x, p0.mv.y);
+            hevc_inter_predict_luma_rect(py + 128, 16, ref, 0, 8, 16, 8, p1.mv.x, p1.mv.y);
+            hevc_inter_predict_chroma_rect(pu, 8, ref.u, ref.uv_stride, 0, 0, 8, 4, p0.mv.x, p0.mv.y);
+            hevc_inter_predict_chroma_rect(pu + 32, 8, ref.u, ref.uv_stride, 0, 4, 8, 4, p1.mv.x, p1.mv.y);
+            hevc_inter_predict_chroma_rect(pv, 8, ref.v, ref.uv_stride, 0, 0, 8, 4, p0.mv.x, p0.mv.y);
+            hevc_inter_predict_chroma_rect(pv + 32, 8, ref.v, ref.uv_stride, 0, 4, 8, 4, p1.mv.x, p1.mv.y);
+        } else {
+            hevc_inter_predict_luma_rect(py, 16, ref, 0, 0, 8, 16, p0.mv.x, p0.mv.y);
+            hevc_inter_predict_luma_rect(py + 8, 16, ref, 8, 0, 8, 16, p1.mv.x, p1.mv.y);
+            hevc_inter_predict_chroma_rect(pu, 8, ref.u, ref.uv_stride, 0, 0, 4, 8, p0.mv.x, p0.mv.y);
+            hevc_inter_predict_chroma_rect(pu + 4, 8, ref.u, ref.uv_stride, 4, 0, 4, 8, p1.mv.x, p1.mv.y);
+            hevc_inter_predict_chroma_rect(pv, 8, ref.v, ref.uv_stride, 0, 0, 4, 8, p0.mv.x, p0.mv.y);
+            hevc_inter_predict_chroma_rect(pv + 4, 8, ref.v, ref.uv_stride, 4, 0, 4, 8, p1.mv.x, p1.mv.y);
+        }
+        const uint32_t hdr_bits = 4u +
+            (p0.is_merge ? (2u + p0.merge_idx) : (3u + approx_mvd_bits(p0.mvd_x, p0.mvd_y))) +
+            (p1.is_merge ? (2u + p1.merge_idx) : (3u + approx_mvd_bits(p1.mvd_x, p1.mvd_y)));
+        int16_t yc[256], uc[64], vc[64];
+        uint8_t cy[4], cu[4], cv[4], ry[256], ru[64], rv[64];
+        uint32_t rbits = 0, zero_sse = 0; bool any_nz = false;
+        const uint32_t res_sse = encode_inter_residual(px, py, pu, pv, qp, math,
+                                                       yc, uc, vc, cy, cu, cv, ry, ru, rv, rbits, any_nz, &zero_sse);
+        const uint32_t cost_zero = zero_sse + lam * (hdr_bits + 1u);
+        const uint32_t cost_res = any_nz ? (res_sse + lam * (hdr_bits + 1u + rbits)) : 0xffffffffu;
+        const bool use_res = cost_res < cost_zero;
+        const uint32_t pcost = use_res ? cost_res : cost_zero;
+        if (pcost < best_cost) {
+            best_cost = pcost;
+            out.cu_kind = cu_pamvp;
+            out.split_cu = 0;
+            out.part_mode = pick_h ? 1u : 2u;
+            out.merge_flag2 = uint8_t((p0.is_merge ? 1u : 0u) | (p1.is_merge ? 2u : 0u));
+            out.merge_idx = p0.merge_idx; out.merge_idx2 = p1.merge_idx;
+            out.mvp_flag = p0.mvp_flag; out.mvp_flag2 = p1.mvp_flag;
+            out.mvd_x = p0.mvd_x; out.mvd_y = p0.mvd_y;
+            out.mvd2_x = p1.mvd_x; out.mvd2_y = p1.mvd_y;
+            out.root_cbf = use_res ? 1u : 0u;
+            out.motion.is_inter = 1; out.motion.is_skip = 0;
+            if (pick_h) {
+                out.motion.mv_x[0] = out.motion.mv_x[1] = p0.mv.x;
+                out.motion.mv_y[0] = out.motion.mv_y[1] = p0.mv.y;
+                out.motion.mv_x[2] = out.motion.mv_x[3] = p1.mv.x;
+                out.motion.mv_y[2] = out.motion.mv_y[3] = p1.mv.y;
+            } else {
+                out.motion.mv_x[0] = out.motion.mv_x[2] = p0.mv.x;
+                out.motion.mv_y[0] = out.motion.mv_y[2] = p0.mv.y;
+                out.motion.mv_x[1] = out.motion.mv_x[3] = p1.mv.x;
+                out.motion.mv_y[1] = out.motion.mv_y[3] = p1.mv.y;
+            }
+            store_inter_cu_res(out, use_res, cy, cu, cv, yc, uc, vc,
+                               use_res ? ry : py, use_res ? ru : pu, use_res ? rv : pv);
+        }
+    }
+}
+
 template<class Math>
 __attribute__((noinline, optimize("Os")))
 void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
@@ -2996,11 +3154,13 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
     uint32_t best_cost = 0xffffffffu;
     uint32_t best_inter_sad_y = 0xffffffffu;
 
-    // 1. P_Skip across unique Merge candidates (luma-first chroma skip + integer SAD reuse cache)
-    unsigned best_merge_idx = 0;
+    // 1. P_Skip across unique Merge candidates (luma-first chroma skip + integer SAD reuse cache + deferred copies)
+    unsigned best_merge_idx = 0, out_merge_idx = 0;
     uint32_t best_skip_sse = 0xffffffffu;
     uint32_t best_merge_sad_y = 0;
     uint8_t best_m_py[256], best_m_pu[64], best_m_pv[64];
+    bool best_m_y_loaded = false, best_m_uv_loaded = false;
+    bool out_y_loaded = false, out_uv_loaded = false;
     IntSadCache sad_cache{};
     for (unsigned mi = 0; mi < 5; ++mi) {
         bool dup = false;
@@ -3059,39 +3219,42 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
             best_skip_sse = sse;
             best_merge_idx = mi;
             best_merge_sad_y = sady;
-            copy_rect_u8(best_m_py, py_src, py_str, 16, 16);
-            copy_rect_u8(best_m_pu, pu_src, uv_str, 8, 8);
-            copy_rect_u8(best_m_pv, pv_src, uv_str, 8, 8);
+            if (!int_y) { __builtin_memcpy(best_m_py, py, 256); best_m_y_loaded = true; }
+            else { best_m_y_loaded = false; }
+            if (!int_uv) { __builtin_memcpy(best_m_pu, pu, 64); __builtin_memcpy(best_m_pv, pv, 64); best_m_uv_loaded = true; }
+            else { best_m_uv_loaded = false; }
         }
         if (cost < best_cost) {
             best_cost = cost;
-            out.cu_kind = cu_pskip;
-            out.split_cu = 0;
-            out.merge_idx = uint8_t(mi);
-            out.mvp_flag = 0;
-            out.root_cbf = 0;
-            out.mvd_x = 0; out.mvd_y = 0;
-            set_motion_uniform(out.motion, merge_list[mi].x, merge_list[mi].y, 1, 1);
-            out.part_mode = 0; out.merge_flag2 = 0; out.merge_idx2 = 0; out.mvp_flag2 = 0; out.mvd2_x = 0; out.mvd2_y = 0;
-            __builtin_memset(out.cbf_y, 0, 16);
-            for (int i = 0; i < 4; ++i) { out.cbf_u[i] = 0; out.cbf_v[i] = 0; out.split_tu[i] = 0; }
-            if (upd_skip) {
-                __builtin_memcpy(out.pixels, best_m_py, 256);
-                __builtin_memcpy(out.pixels + 256, best_m_pu, 64);
-                __builtin_memcpy(out.pixels + 320, best_m_pv, 64);
-            } else {
-                copy_rect_u8(out.pixels, py_src, py_str, 16, 16);
-                copy_rect_u8(out.pixels + 256, pu_src, uv_str, 8, 8);
-                copy_rect_u8(out.pixels + 320, pv_src, uv_str, 8, 8);
-            }
+            out_merge_idx = mi;
+            if (!int_y) { __builtin_memcpy(out.pixels, py, 256); out_y_loaded = true; }
+            else { out_y_loaded = false; }
+            if (!int_uv) { __builtin_memcpy(out.pixels + 256, pu, 64); __builtin_memcpy(out.pixels + 320, pv, 64); out_uv_loaded = true; }
+            else { out_uv_loaded = false; }
             if (best_cost <= lam * 8u) break;
         }
+    }
+    out.cu_kind = cu_pskip;
+    out.split_cu = 0;
+    out.merge_idx = uint8_t(out_merge_idx);
+    out.mvp_flag = 0;
+    out.root_cbf = 0;
+    out.mvd_x = 0; out.mvd_y = 0;
+    set_motion_uniform(out.motion, merge_list[out_merge_idx].x, merge_list[out_merge_idx].y, 1, 1);
+    out.part_mode = 0; out.merge_flag2 = 0; out.merge_idx2 = 0; out.mvp_flag2 = 0; out.mvd2_x = 0; out.mvd2_y = 0;
+    __builtin_memset(out.cbf_y, 0, 16);
+    for (int i = 0; i < 4; ++i) { out.cbf_u[i] = 0; out.cbf_v[i] = 0; out.split_tu[i] = 0; }
+    if (!out_y_loaded) copy_ref_y_16x16(out.pixels, ref, merge_list[out_merge_idx]);
+    if (!out_uv_loaded) copy_ref_uv_8x8(out.pixels + 256, out.pixels + 320, ref, merge_list[out_merge_idx]);
+    if (best_cost <= lam * 18u) {
+        finalize_ctu_edges(out);
+        return;
     }
 
     // 2+3. Smart single-residual inter decision: run ME first (if skip not cheap), encode Merge+AMVP only when close!
     uint8_t amvp_py[256];
     bool has_amvp_py = false;
-    if (best_cost > lam * 18u) {
+    {
         wait_me_hint_token(hint, hint_token);
         const uint32_t slam = sad_lambda[clamp_int(qp, 0, 51)];
         uint8_t pu[64], pv[64];
@@ -3118,6 +3281,14 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
         const bool try_amvp = have_amvp && (!try_merge || amvp_score * 100u <= merge_score * 105u);
 
         if (try_merge) {
+            if (!best_m_y_loaded) {
+                copy_ref_y_16x16(best_m_py, ref, merge_list[best_merge_idx]);
+                best_m_y_loaded = true;
+            }
+            if (!best_m_uv_loaded) {
+                copy_ref_uv_8x8(best_m_pu, best_m_pv, ref, merge_list[best_merge_idx]);
+                best_m_uv_loaded = true;
+            }
             int16_t yc[256], uc[64], vc[64];
             uint8_t cy[4], cu[4], cv[4], ry[256], ru[64], rv[64];
             uint32_t rbits = 0; bool any_nz = false;
@@ -3127,20 +3298,10 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
                 const uint32_t cost = sse + lam * (4u + best_merge_idx + rbits);
                 if (cost < best_cost) {
                     best_cost = cost;
-                    out.cu_kind = cu_pmerge; out.split_cu = 0; out.merge_idx = uint8_t(best_merge_idx);
+                    out.cu_kind = cu_pmerge; out.merge_idx = uint8_t(best_merge_idx);
                     out.mvp_flag = 0; out.root_cbf = 1; out.mvd_x = 0; out.mvd_y = 0;
                     set_motion_uniform(out.motion, merge_list[best_merge_idx].x, merge_list[best_merge_idx].y, 1, 0);
-                    out.part_mode = 0; out.merge_flag2 = 0; out.merge_idx2 = 0; out.mvp_flag2 = 0; out.mvd2_x = 0; out.mvd2_y = 0;
-                    for (int q = 0; q < 4; ++q) {
-                        out.cbf_y[q * 4] = cy[q]; out.cbf_y[q * 4 + 1] = out.cbf_y[q * 4 + 2] = out.cbf_y[q * 4 + 3] = 0;
-                        out.cbf_u[q] = cu[q]; out.cbf_v[q] = cv[q]; out.split_tu[q] = 0;
-                    }
-                    __builtin_memcpy(out.y_coeff, yc, 256 * sizeof(int16_t));
-                    __builtin_memcpy(out.pixels, ry, 256);
-                    __builtin_memcpy(out.u_coeff, uc, 64 * sizeof(int16_t));
-                    __builtin_memcpy(out.v_coeff, vc, 64 * sizeof(int16_t));
-                    __builtin_memcpy(out.pixels + 256, ru, 64);
-                    __builtin_memcpy(out.pixels + 320, rv, 64);
+                    store_inter_cu_res(out, true, cy, cu, cv, yc, uc, vc, ry, ru, rv);
                 }
             }
         }
@@ -3163,148 +3324,23 @@ void analyze_ctu_p(const CtuPixels &px, CtuRecord &out, const RefView &ref,
             any_nz = keep_res;
             if (cost < best_cost) {
                 best_cost = cost;
-                out.cu_kind = cu_pamvp; out.split_cu = 0; out.merge_idx = 0;
+                out.cu_kind = cu_pamvp; out.merge_idx = 0;
                 out.mvp_flag = mvp_idx; out.root_cbf = any_nz ? 1u : 0u;
                 out.mvd_x = int16_t(mv.x - amvp_list[mvp_idx].x);
                 out.mvd_y = int16_t(mv.y - amvp_list[mvp_idx].y);
                 set_motion_uniform(out.motion, mv.x, mv.y, 1, 0);
-                out.part_mode = 0; out.merge_flag2 = 0; out.merge_idx2 = 0; out.mvp_flag2 = 0; out.mvd2_x = 0; out.mvd2_y = 0;
-                for (int q = 0; q < 4; ++q) {
-                    out.cbf_y[q * 4] = any_nz ? cy[q] : 0; out.cbf_y[q * 4 + 1] = out.cbf_y[q * 4 + 2] = out.cbf_y[q * 4 + 3] = 0;
-                    out.cbf_u[q] = any_nz ? cu[q] : 0; out.cbf_v[q] = any_nz ? cv[q] : 0; out.split_tu[q] = 0;
-                }
-                __builtin_memcpy(out.y_coeff, yc, 256 * sizeof(int16_t));
-                __builtin_memcpy(out.pixels, any_nz ? ry : amvp_py, 256);
-                __builtin_memcpy(out.u_coeff, uc, 64 * sizeof(int16_t));
-                __builtin_memcpy(out.v_coeff, vc, 64 * sizeof(int16_t));
-                __builtin_memcpy(out.pixels + 256, any_nz ? ru : pu, 64);
-                __builtin_memcpy(out.pixels + 320, any_nz ? rv : pv, 64);
+                store_inter_cu_res(out, any_nz, cy, cu, cv, yc, uc, vc,
+                                   any_nz ? ry : amvp_py, any_nz ? ru : pu, any_nz ? rv : pv);
             }
         }
     }
 
 
-    // 3b. PART_2NxN and PART_Nx2N sub-CU partitions (gated on high residual + SATD screen + exact early prune!)
+    // 3b. PART_2NxN and PART_Nx2N sub-CU partitions (outlined cold path)
     if (best_cost > lam * 24u && best_inter_sad_y > 640u) {
-        const Mv seed_mv = out.motion.is_inter ? Mv{out.motion.mv_x[0], out.motion.mv_y[0]} : Mv{0, 0};
-        const uint32_t slam_p = sad_lambda[clamp_int(qp, 0, 51)];
-        const uint8_t *p16_ptr = nullptr;
-        uint8_t p16_tmp[256];
-        if (out.cu_kind == cu_pamvp && has_amvp_py) {
-            p16_ptr = amvp_py;
-        } else if (out.cu_kind == cu_pskip || out.cu_kind == cu_pmerge) {
-            p16_ptr = best_m_py;
-        } else {
-            hevc_inter_predict_luma_qpel(p16_tmp, ref, seed_mv.x, seed_mv.y);
-            p16_ptr = p16_tmp;
-        }
-        const uint32_t satd_16 = block_satd(src_y, 16, 0, 0, p16_ptr, 16, 16, 16);
-        const uint32_t p16_hdr = (out.cu_kind == cu_pskip || out.cu_kind == cu_pmerge)
-                               ? (2u + out.merge_idx)
-                               : (4u + approx_mvd_bits(out.mvd_x, out.mvd_y));
-        const uint32_t cost_16_satd = satd_16 + slam_p * p16_hdr;
-
-        Mv ml[5], al[2];
-        const bool hp = hint && (hint->has_part != 0u);
-        const Mv hm_h0 = hp ? Mv{hint->ph0x, hint->ph0y} : Mv{0, 0};
-        const Mv hm_h1 = hp ? Mv{hint->ph1x, hint->ph1y} : Mv{0, 0};
-        const Mv hm_v0 = hp ? Mv{hint->pv0x, hint->pv0y} : Mv{0, 0};
-        const Mv hm_v1 = hp ? Mv{hint->pv1x, hint->pv1y} : Mv{0, 0};
-        // PART_2NxN (pmode = 1)
-        derive_part_lists(nb, 1u, 0, Mv{0, 0}, ml, al);
-        const PuChoice h0 = search_pu_best(src_y, ref, 0, 0, 16, 8, ml, al, seed_mv, qp, hp ? &hm_h0 : nullptr);
-        PuChoice h1{};
-        uint32_t cost_h = 0xffffffffu;
-        if (h0.cost < cost_16_satd) {
-            derive_part_lists(nb, 1u, 1, h0.mv, ml, al);
-            h1 = search_pu_best(src_y, ref, 0, 8, 16, 8, ml, al, seed_mv, qp, hp ? &hm_h1 : nullptr);
-            cost_h = same_mv(h0.mv, h1.mv) ? 0xffffffffu : (h0.cost + h1.cost);
-        }
-
-        // PART_Nx2N (pmode = 2)
-        const uint32_t limit_v = (cost_h < cost_16_satd) ? cost_h : cost_16_satd;
-        derive_part_lists(nb, 2u, 0, Mv{0, 0}, ml, al);
-        const PuChoice v0 = search_pu_best(src_y, ref, 0, 0, 8, 16, ml, al, seed_mv, qp, hp ? &hm_v0 : nullptr);
-        PuChoice v1{};
-        uint32_t cost_v = 0xffffffffu;
-        if (v0.cost < limit_v) {
-            derive_part_lists(nb, 2u, 1, v0.mv, ml, al);
-            v1 = search_pu_best(src_y, ref, 8, 0, 8, 16, ml, al, seed_mv, qp, hp ? &hm_v1 : nullptr);
-            cost_v = same_mv(v0.mv, v1.mv) ? 0xffffffffu : (v0.cost + v1.cost);
-        }
-
-        const uint32_t best_pc = cost_h <= cost_v ? cost_h : cost_v;
-        const bool pick_h = (cost_h <= cost_v) && (best_pc < cost_16_satd);
-        const bool pick_v = (cost_v < cost_h) && (best_pc < cost_16_satd);
-        if (pick_h || pick_v) {
-            uint8_t py[256], pu[64], pv[64];
-            const PuChoice &p0 = pick_h ? h0 : v0;
-            const PuChoice &p1 = pick_h ? h1 : v1;
-            if (pick_h) {
-                hevc_inter_predict_luma_rect(py, 16, ref, 0, 0, 16, 8, p0.mv.x, p0.mv.y);
-                hevc_inter_predict_luma_rect(py + 128, 16, ref, 0, 8, 16, 8, p1.mv.x, p1.mv.y);
-                hevc_inter_predict_chroma_rect(pu, 8, ref.u, ref.uv_stride, 0, 0, 8, 4, p0.mv.x, p0.mv.y);
-                hevc_inter_predict_chroma_rect(pu + 32, 8, ref.u, ref.uv_stride, 0, 4, 8, 4, p1.mv.x, p1.mv.y);
-                hevc_inter_predict_chroma_rect(pv, 8, ref.v, ref.uv_stride, 0, 0, 8, 4, p0.mv.x, p0.mv.y);
-                hevc_inter_predict_chroma_rect(pv + 32, 8, ref.v, ref.uv_stride, 0, 4, 8, 4, p1.mv.x, p1.mv.y);
-            } else {
-                hevc_inter_predict_luma_rect(py, 16, ref, 0, 0, 8, 16, p0.mv.x, p0.mv.y);
-                hevc_inter_predict_luma_rect(py + 8, 16, ref, 8, 0, 8, 16, p1.mv.x, p1.mv.y);
-                hevc_inter_predict_chroma_rect(pu, 8, ref.u, ref.uv_stride, 0, 0, 4, 8, p0.mv.x, p0.mv.y);
-                hevc_inter_predict_chroma_rect(pu + 4, 8, ref.u, ref.uv_stride, 4, 0, 4, 8, p1.mv.x, p1.mv.y);
-                hevc_inter_predict_chroma_rect(pv, 8, ref.v, ref.uv_stride, 0, 0, 4, 8, p0.mv.x, p0.mv.y);
-                hevc_inter_predict_chroma_rect(pv + 4, 8, ref.v, ref.uv_stride, 4, 0, 4, 8, p1.mv.x, p1.mv.y);
-            }
-            const uint32_t hdr_bits = 4u +
-                (p0.is_merge ? (2u + p0.merge_idx) : (3u + approx_mvd_bits(p0.mvd_x, p0.mvd_y))) +
-                (p1.is_merge ? (2u + p1.merge_idx) : (3u + approx_mvd_bits(p1.mvd_x, p1.mvd_y)));
-            int16_t yc[256], uc[64], vc[64];
-            uint8_t cy[4], cu[4], cv[4], ry[256], ru[64], rv[64];
-            uint32_t rbits = 0, zero_sse = 0; bool any_nz = false;
-            const uint32_t res_sse = encode_inter_residual(px, py, pu, pv, qp, math,
-                                                           yc, uc, vc, cy, cu, cv, ry, ru, rv, rbits, any_nz, &zero_sse);
-            const uint32_t cost_zero = zero_sse + lam * (hdr_bits + 1u);
-            const uint32_t cost_res = any_nz ? (res_sse + lam * (hdr_bits + 1u + rbits)) : 0xffffffffu;
-            const bool use_res = cost_res < cost_zero;
-            const uint32_t pcost = use_res ? cost_res : cost_zero;
-            if (pcost < best_cost) {
-                best_cost = pcost;
-                out.cu_kind = cu_pamvp;
-                out.split_cu = 0;
-                out.part_mode = pick_h ? 1u : 2u;
-                out.merge_flag2 = uint8_t((p0.is_merge ? 1u : 0u) | (p1.is_merge ? 2u : 0u));
-                out.merge_idx = p0.merge_idx; out.merge_idx2 = p1.merge_idx;
-                out.mvp_flag = p0.mvp_flag; out.mvp_flag2 = p1.mvp_flag;
-                out.mvd_x = p0.mvd_x; out.mvd_y = p0.mvd_y;
-                out.mvd2_x = p1.mvd_x; out.mvd2_y = p1.mvd_y;
-                out.root_cbf = use_res ? 1u : 0u;
-                out.motion.is_inter = 1; out.motion.is_skip = 0;
-                if (pick_h) {
-                    out.motion.mv_x[0] = out.motion.mv_x[1] = p0.mv.x;
-                    out.motion.mv_y[0] = out.motion.mv_y[1] = p0.mv.y;
-                    out.motion.mv_x[2] = out.motion.mv_x[3] = p1.mv.x;
-                    out.motion.mv_y[2] = out.motion.mv_y[3] = p1.mv.y;
-                } else {
-                    out.motion.mv_x[0] = out.motion.mv_x[2] = p0.mv.x;
-                    out.motion.mv_y[0] = out.motion.mv_y[2] = p0.mv.y;
-                    out.motion.mv_x[1] = out.motion.mv_x[3] = p1.mv.x;
-                    out.motion.mv_y[1] = out.motion.mv_y[3] = p1.mv.y;
-                }
-                for (int q = 0; q < 4; ++q) {
-                    out.cbf_y[q * 4] = use_res ? cy[q] : 0;
-                    out.cbf_y[q * 4 + 1] = out.cbf_y[q * 4 + 2] = out.cbf_y[q * 4 + 3] = 0;
-                    out.cbf_u[q] = use_res ? cu[q] : 0;
-                    out.cbf_v[q] = use_res ? cv[q] : 0;
-                    out.split_tu[q] = 0;
-                }
-                __builtin_memcpy(out.y_coeff, yc, 256 * sizeof(int16_t));
-                __builtin_memcpy(out.pixels, use_res ? ry : py, 256);
-                __builtin_memcpy(out.u_coeff, uc, 64 * sizeof(int16_t));
-                __builtin_memcpy(out.v_coeff, vc, 64 * sizeof(int16_t));
-                __builtin_memcpy(out.pixels + 256, use_res ? ru : pu, 64);
-                __builtin_memcpy(out.pixels + 320, use_res ? rv : pv, 64);
-            }
-        }
+        if (!best_m_y_loaded && (out.cu_kind == cu_pskip || out.cu_kind == cu_pmerge))
+            copy_ref_y_16x16(best_m_py, ref, merge_list[best_merge_idx]);
+        eval_p_subpu_part(px, out, best_cost, ref, nb, qp, lam, math, hint, amvp_py, has_amvp_py, best_m_py);
     }
 
     // 4. 16x16 Intra fallback in P-slice (provably skipped if best_cost <= lam*20, Stage-1 SAD gated)

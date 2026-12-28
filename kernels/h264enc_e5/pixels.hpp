@@ -1578,6 +1578,11 @@ inline unsigned sad_rect_int_bounded(const uint8_t *src, int src_stride, const R
 
 inline unsigned satd_rect_qpel(const uint8_t *src, int src_stride, const RefView &ref,
                                int ox, int oy, int rw, int rh, int qx, int qy) {
+    if (((qx | qy) & 3) == 0) {
+        return satd_rect(src, src_stride,
+                         ref.y + (oy + (qy >> 2)) * ref.y_stride + (ox + (qx >> 2)),
+                         ref.y_stride, unsigned(rw), unsigned(rh));
+    }
     uint8_t tmp[128];
     inter_predict_luma_rect(tmp, rw, ref, ox, oy, rw, rh, qx, qy);
     return satd_rect(src, src_stride, tmp, rw, unsigned(rw), unsigned(rh));
@@ -1604,6 +1609,109 @@ inline bool better_mv(const MvScore &a, const MvScore &b) {
 #define H264_SLICE_OPT optimize("Os")
 #endif
 
+// Zero-multiply sliding-register bilinear qpel SAD for sub-MB search and BRISC partition lookahead.
+__attribute__((noinline, optimize("Os")))
+inline unsigned sad_rect_bilin_lookahead(const uint8_t *src, const RefView &ref,
+                                         int ox, int oy, int rw, int rh,
+                                         int qx, int qy, unsigned lim) {
+    const int S = ref.y_stride;
+    const int ix = floor_shift(qx, 2), iy = floor_shift(qy, 2);
+    const int fx = qx & 3, fy = qy & 3;
+    if (fx == 0 && fy == 0)
+        return sad_rect_int_bounded(src, 16, ref, ox, oy, rw, rh, ix, iy, lim);
+    const uint8_t *base = ref.y + (oy + iy) * S + (ox + ix);
+    unsigned s = 0;
+    if (fy == 0) {
+        if (fx == 2) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src + y * 16, *r0 = base + y * S;
+                int v0 = r0[0];
+                for (int x = 0; x < rw; x += 4) {
+                    const int v1 = r0[x + 1], v2 = r0[x + 2], v3 = r0[x + 3], v4 = r0[x + 4];
+                    s += abs_diff_u8(sr[x + 0], (v0 + v1 + 1) >> 1)
+                       + abs_diff_u8(sr[x + 1], (v1 + v2 + 1) >> 1)
+                       + abs_diff_u8(sr[x + 2], (v2 + v3 + 1) >> 1)
+                       + abs_diff_u8(sr[x + 3], (v3 + v4 + 1) >> 1);
+                    v0 = v4;
+                }
+                if (s >= lim) return s;
+            }
+            return s;
+        }
+        const bool fx3 = (fx == 3);
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src + y * 16, *r0 = base + y * S;
+            int v0 = r0[0];
+            for (int x = 0; x < rw; x += 2) {
+                const int v1 = r0[x + 1], v2 = r0[x + 2];
+                const int p0 = ((fx3 ? v1 : v0) << 1) + v0 + v1 + 2;
+                const int p1 = ((fx3 ? v2 : v1) << 1) + v1 + v2 + 2;
+                s += abs_diff_u8(sr[x + 0], p0 >> 2)
+                   + abs_diff_u8(sr[x + 1], p1 >> 2);
+                v0 = v2;
+            }
+            if (s >= lim) return s;
+        }
+        return s;
+    }
+    if (fx == 0) {
+        if (fy == 2) {
+            for (int y = 0; y < rh; ++y) {
+                const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
+                for (int x = 0; x < rw; x += 4) {
+                    s += abs_diff_u8(sr[x + 0], (int(r0[x + 0]) + int(r1[x + 0]) + 1) >> 1)
+                       + abs_diff_u8(sr[x + 1], (int(r0[x + 1]) + int(r1[x + 1]) + 1) >> 1)
+                       + abs_diff_u8(sr[x + 2], (int(r0[x + 2]) + int(r1[x + 2]) + 1) >> 1)
+                       + abs_diff_u8(sr[x + 3], (int(r0[x + 3]) + int(r1[x + 3]) + 1) >> 1);
+                }
+                if (s >= lim) return s;
+            }
+            return s;
+        }
+        const bool swap_y = (fy == 3);
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src + y * 16;
+            const uint8_t *ra = base + (y + (swap_y ? 1 : 0)) * S;
+            const uint8_t *rb = base + (y + (swap_y ? 0 : 1)) * S;
+            for (int x = 0; x < rw; x += 2) {
+                const int a0 = ra[x + 0], a1 = ra[x + 1];
+                s += abs_diff_u8(sr[x + 0], ((a0 << 1) + a0 + int(rb[x + 0]) + 2) >> 2)
+                   + abs_diff_u8(sr[x + 1], ((a1 << 1) + a1 + int(rb[x + 1]) + 2) >> 2);
+            }
+            if (s >= lim) return s;
+        }
+        return s;
+    }
+    if (fx == 2 && fy == 2) {
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
+            int c0 = int(r0[0]) + int(r1[0]);
+            for (int x = 0; x < rw; x += 2) {
+                const int c1 = int(r0[x + 1]) + int(r1[x + 1]);
+                const int c2 = int(r0[x + 2]) + int(r1[x + 2]);
+                s += abs_diff_u8(sr[x + 0], (c0 + c1 + 2) >> 2)
+                   + abs_diff_u8(sr[x + 1], (c1 + c2 + 2) >> 2);
+                c0 = c2;
+            }
+            if (s >= lim) return s;
+        }
+        return s;
+    }
+    const int wy0 = 4 - fy, wy1 = fy;
+    const int wx0 = 4 - fx, wx1 = fx;
+    for (int y = 0; y < rh; ++y) {
+        const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
+        int t0 = wy0 * int(r0[0]) + wy1 * int(r1[0]);
+        for (int x = 0; x < rw; ++x) {
+            const int t1 = wy0 * int(r0[x + 1]) + wy1 * int(r1[x + 1]);
+            s += abs_diff_u8(sr[x], (wx0 * t0 + wx1 * t1 + 8) >> 4);
+            t0 = t1;
+        }
+        if (s >= lim) return s;
+    }
+    return s;
+}
+
 __attribute__((noinline, optimize("Os")))
 inline void search_part_mv(const uint8_t *src_mb, const RefView &ref,
                            int ox, int oy, int rw, int rh,
@@ -1616,49 +1724,7 @@ inline void search_part_mv(const uint8_t *src_mb, const RefView &ref,
         const int mdx = qx - mvp_x, mdy = qy - mvp_y;
         const unsigned pen = mv_weight * (se_bits(mdx) + se_bits(mdy));
         const unsigned lim = (cap_cost >= pen) ? (cap_cost - pen + 1u) : 0u;
-        if (!lim) return {pen + 1u, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
-        const int S = ref.y_stride;
-        const int ix = floor_shift(qx, 2), iy = floor_shift(qy, 2);
-        const int fx = qx & 3, fy = qy & 3;
-        if (fx == 0 && fy == 0) {
-            const unsigned s = sad_rect_int_bounded(src, 16, ref, ox, oy, rw, rh, ix, iy, lim);
-            return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
-        }
-        const uint8_t *base = ref.y + (oy + iy) * S + (ox + ix);
-        unsigned s = 0;
-        if (fy == 0) {
-            const int wx0 = 4 - fx, wx1 = fx;
-            for (int y = 0; y < rh; ++y) {
-                const uint8_t *sr = src + y * 16, *r0 = base + y * S;
-                int a0 = r0[0];
-                for (int x = 0; x < rw; ++x) {
-                    const int a1 = r0[x + 1];
-                    s += abs_diff_u8(sr[x], (wx0 * a0 + wx1 * a1 + 2) >> 2);
-                    a0 = a1;
-                }
-                if (s >= lim) break;
-            }
-        } else if (fx == 0) {
-            const int wy0 = 4 - fy, wy1 = fy;
-            for (int y = 0; y < rh; ++y) {
-                const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
-                for (int x = 0; x < rw; ++x)
-                    s += abs_diff_u8(sr[x], (wy0 * int(r0[x]) + wy1 * int(r1[x]) + 2) >> 2);
-                if (s >= lim) break;
-            }
-        } else {
-            const int wx0 = 4 - fx, wx1 = fx, wy0 = 4 - fy, wy1 = fy;
-            for (int y = 0; y < rh; ++y) {
-                const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
-                int t0 = wy0 * int(r0[0]) + wy1 * int(r1[0]);
-                for (int x = 0; x < rw; ++x) {
-                    const int t1 = wy0 * int(r0[x + 1]) + wy1 * int(r1[x + 1]);
-                    s += abs_diff_u8(sr[x], (wx0 * t0 + wx1 * t1 + 8) >> 4);
-                    t0 = t1;
-                }
-                if (s >= lim) break;
-            }
-        }
+        const unsigned s = lim ? sad_rect_bilin_lookahead(src, ref, ox, oy, rw, rh, qx, qy, lim) : 1u;
         return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
     };
 
@@ -1735,117 +1801,6 @@ inline void search_part_mv(const uint8_t *src_mb, const RefView &ref,
     best_qx = best.qx; best_qy = best.qy;
     const unsigned pen = mv_weight * (se_bits(best_qx - mvp_x) + se_bits(best_qy - mvp_y));
     out_satd = satd_rect_qpel(src, 16, ref, ox, oy, rw, rh, best_qx, best_qy) + pen;
-}
-
-// Zero-multiply sliding-register bilinear qpel SAD for BRISC partition lookahead.
-__attribute__((noinline, optimize("Os")))
-inline unsigned sad_rect_bilin_lookahead(const uint8_t *src, const RefView &ref,
-                                         int ox, int oy, int rw, int rh,
-                                         int qx, int qy, unsigned lim) {
-    const int S = ref.y_stride;
-    const int ix = floor_shift(qx, 2), iy = floor_shift(qy, 2);
-    const int fx = qx & 3, fy = qy & 3;
-    if (fx == 0 && fy == 0)
-        return sad_rect_int_bounded(src, 16, ref, ox, oy, rw, rh, ix, iy, lim);
-    const uint8_t *base = ref.y + (oy + iy) * S + (ox + ix);
-    unsigned s = 0;
-    if (fy == 0) {
-        if (fx == 2) {
-            for (int y = 0; y < rh; ++y) {
-                const uint8_t *sr = src + y * 16, *r0 = base + y * S;
-                int v0 = r0[0];
-                for (int x = 0; x < rw; x += 4) {
-                    const int v1 = r0[x + 1], v2 = r0[x + 2], v3 = r0[x + 3], v4 = r0[x + 4];
-                    s += abs_diff_u8(sr[x + 0], (v0 + v1 + 1) >> 1)
-                       + abs_diff_u8(sr[x + 1], (v1 + v2 + 1) >> 1)
-                       + abs_diff_u8(sr[x + 2], (v2 + v3 + 1) >> 1)
-                       + abs_diff_u8(sr[x + 3], (v3 + v4 + 1) >> 1);
-                    v0 = v4;
-                }
-                if (s >= lim) return s;
-            }
-            return s;
-        }
-        const bool fx3 = (fx == 3);
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *sr = src + y * 16, *r0 = base + y * S;
-            int v0 = r0[0];
-            for (int x = 0; x < rw; x += 2) {
-                const int v1 = r0[x + 1], v2 = r0[x + 2];
-                const int p0 = ((fx3 ? v1 : v0) << 1) + v0 + v1 + 2;
-                const int p1 = ((fx3 ? v2 : v1) << 1) + v1 + v2 + 2;
-                s += abs_diff_u8(sr[x + 0], p0 >> 2)
-                   + abs_diff_u8(sr[x + 1], p1 >> 2);
-                v0 = v2;
-            }
-            if (s >= lim) return s;
-        }
-        return s;
-    }
-    if (fx == 0) {
-        if (fy == 2) {
-            for (int y = 0; y < rh; ++y) {
-                const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
-                for (int x = 0; x < rw; x += 4) {
-                    s += abs_diff_u8(sr[x + 0], (int(r0[x + 0]) + int(r1[x + 0]) + 1) >> 1)
-                       + abs_diff_u8(sr[x + 1], (int(r0[x + 1]) + int(r1[x + 1]) + 1) >> 1)
-                       + abs_diff_u8(sr[x + 2], (int(r0[x + 2]) + int(r1[x + 2]) + 1) >> 1)
-                       + abs_diff_u8(sr[x + 3], (int(r0[x + 3]) + int(r1[x + 3]) + 1) >> 1);
-                }
-                if (s >= lim) return s;
-            }
-            return s;
-        }
-        const bool swap_y = (fy == 3);
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *sr = src + y * 16;
-            const uint8_t *ra = base + (y + (swap_y ? 1 : 0)) * S;
-            const uint8_t *rb = base + (y + (swap_y ? 0 : 1)) * S;
-            for (int x = 0; x < rw; x += 4) {
-                const int a0 = ra[x + 0], a1 = ra[x + 1], a2 = ra[x + 2], a3 = ra[x + 3];
-                s += abs_diff_u8(sr[x + 0], ((a0 << 1) + a0 + int(rb[x + 0]) + 2) >> 2)
-                   + abs_diff_u8(sr[x + 1], ((a1 << 1) + a1 + int(rb[x + 1]) + 2) >> 2)
-                   + abs_diff_u8(sr[x + 2], ((a2 << 1) + a2 + int(rb[x + 2]) + 2) >> 2)
-                   + abs_diff_u8(sr[x + 3], ((a3 << 1) + a3 + int(rb[x + 3]) + 2) >> 2);
-            }
-            if (s >= lim) return s;
-        }
-        return s;
-    }
-    if (fx == 2 && fy == 2) {
-        for (int y = 0; y < rh; ++y) {
-            const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
-            int c0 = int(r0[0]) + int(r1[0]);
-            for (int x = 0; x < rw; x += 4) {
-                const int c1 = int(r0[x + 1]) + int(r1[x + 1]);
-                const int c2 = int(r0[x + 2]) + int(r1[x + 2]);
-                const int c3 = int(r0[x + 3]) + int(r1[x + 3]);
-                const int c4 = int(r0[x + 4]) + int(r1[x + 4]);
-                s += abs_diff_u8(sr[x + 0], (c0 + c1 + 2) >> 2)
-                   + abs_diff_u8(sr[x + 1], (c1 + c2 + 2) >> 2)
-                   + abs_diff_u8(sr[x + 2], (c2 + c3 + 2) >> 2)
-                   + abs_diff_u8(sr[x + 3], (c3 + c4 + 2) >> 2);
-                c0 = c4;
-            }
-            if (s >= lim) return s;
-        }
-        return s;
-    }
-    const int wy0 = 4 - fy, wy1 = fy;
-    const int wx0 = 4 - fx, wx1 = fx;
-    for (int y = 0; y < rh; ++y) {
-        const uint8_t *sr = src + y * 16, *r0 = base + y * S, *r1 = r0 + S;
-        int t0 = wy0 * int(r0[0]) + wy1 * int(r1[0]);
-        for (int x = 0; x < rw; x += 2) {
-            const int t1 = wy0 * int(r0[x + 1]) + wy1 * int(r1[x + 1]);
-            const int t2 = wy0 * int(r0[x + 2]) + wy1 * int(r1[x + 2]);
-            s += abs_diff_u8(sr[x + 0], (wx0 * t0 + wx1 * t1 + 8) >> 4)
-               + abs_diff_u8(sr[x + 1], (wx0 * t1 + wx1 * t2 + 8) >> 4);
-            t0 = t2;
-        }
-        if (s >= lim) return s;
-    }
-    return s;
 }
 
 // BRISC lookahead sub-MB partition search (integer diamond + 4-dir bilinear qpel).
@@ -2217,7 +2172,8 @@ inline void search_qpel_mv(Pixels &w, const RefView &ref, int mvp_x, int mvp_y,
                            const MotionInfo *mv_a = nullptr, const MotionInfo *mv_b = nullptr,
                            const MotionInfo *mv_c = nullptr,
                            const MeHint *hint = nullptr,
-                           const uint8_t *skip_luma = nullptr, int skip_qx = 999, int skip_qy = 999) {
+                           const uint8_t *skip_luma = nullptr, int skip_qx = 999, int skip_qy = 999,
+                           bool has_skip_int_sad = false, unsigned skip_int_sad = 0u) {
     const unsigned mv_weight = h264_sad_lambda[clamp_int(qp, 0, 51)];
     auto fill_pred = [&](int qx, int qy) {
         if (skip_luma && qx == skip_qx && qy == skip_qy) {
@@ -2233,7 +2189,10 @@ inline void search_qpel_mv(Pixels &w, const RefView &ref, int mvp_x, int mvp_y,
         const int mdx = qx - mvp_x, mdy = qy - mvp_y;
         const unsigned pen = mv_weight * (se_bits(mdx) + se_bits(mdy));
         const unsigned lim = (cap_cost >= pen) ? (cap_cost - pen + 1u) : 0u;
-        const unsigned s = lim ? sad_16x16_int_bounded(w.source, ref, ix, iy, lim) : 1u;
+        unsigned s;
+        if (!lim) s = 1u;
+        else if (has_skip_int_sad && ix == (skip_qx >> 2) && iy == (skip_qy >> 2)) s = skip_int_sad;
+        else s = sad_16x16_int_bounded(w.source, ref, ix, iy, lim);
         return {s + pen, unsigned(magnitude(mdx) + magnitude(mdy)), qy, qx};
     };
 
@@ -2513,6 +2472,64 @@ bool eval_p_intra16_fallback(Pixels &w, Record &out, unsigned best_rd,
     return false;
 }
 
+__attribute__((noinline, H264_SLICE_OPT))
+inline unsigned sse_sad_16x16_strided(const uint8_t *src, const uint8_t *ref, int r_str,
+                                      unsigned &out_sad) {
+    unsigned sse = 0u, sad = 0u;
+    for (int y = 0; y < 16; ++y) {
+        const uint8_t *sr = src + y * 16, *rr = ref + y * r_str;
+        for (int x = 0; x < 16; x += 4) {
+            const int d0 = int(sr[x + 0]) - int(rr[x + 0]);
+            const int d1 = int(sr[x + 1]) - int(rr[x + 1]);
+            const int d2 = int(sr[x + 2]) - int(rr[x + 2]);
+            const int d3 = int(sr[x + 3]) - int(rr[x + 3]);
+            sse += unsigned(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
+            sad += unsigned(magnitude(d0) + magnitude(d1) + magnitude(d2) + magnitude(d3));
+        }
+    }
+    out_sad = sad;
+    return sse;
+}
+
+__attribute__((noinline, H264_SLICE_OPT))
+inline unsigned sse_plane_8x8_strided(const uint8_t *src, const uint8_t *ref, int r_str) {
+    unsigned sse = 0u;
+    for (int y = 0; y < 8; ++y) {
+        const uint8_t *sr = src + y * 8, *rr = ref + y * r_str;
+        for (int x = 0; x < 8; x += 4) {
+            const int d0 = int(sr[x + 0]) - int(rr[x + 0]);
+            const int d1 = int(sr[x + 1]) - int(rr[x + 1]);
+            const int d2 = int(sr[x + 2]) - int(rr[x + 2]);
+            const int d3 = int(sr[x + 3]) - int(rr[x + 3]);
+            sse += unsigned(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
+        }
+    }
+    return sse;
+}
+
+__attribute__((noinline, optimize("Os")))
+inline void commit_pskip(Record &out, const RefView &ref, int skip_x, int skip_y,
+                         const uint8_t *sp, bool sp_y_loaded, bool sp_uv_loaded,
+                         const uint8_t *wpred) {
+    out.mb_kind = mb_pskip;
+    out.motion = make_motion_uniform(skip_x, skip_y, 1);
+    out.mvd_x = out.mvd_y = out.mvd2_x = out.mvd2_y = 0;
+    out.luma_cbp = 0;
+    out.chroma_cbp = 0;
+    __builtin_memset(out.nz, 0, 24);
+    if (wpred) {
+        __builtin_memcpy(out.pixels, wpred, 384);
+        return;
+    }
+    if (sp_y_loaded) __builtin_memcpy(out.pixels, sp, 256);
+    else inter_predict_luma_qpel(out.pixels, ref, skip_x, skip_y);
+    if (sp_uv_loaded) __builtin_memcpy(out.pixels + 256, sp + 256, 128);
+    else {
+        inter_predict_chroma(out.pixels + 256, ref.u, ref.uv_stride, skip_x, skip_y);
+        inter_predict_chroma(out.pixels + 320, ref.v, ref.uv_stride, skip_x, skip_y);
+    }
+}
+
 template<class Math>
 __attribute__((noinline, optimize("O2")))
 inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
@@ -2526,24 +2543,38 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
     const unsigned lambda = h264_rdo_lambda[clamp_int(qp, 0, 51)];
 
     bool have_skip_y = false, have_skip_tot = false;
+    bool sp_y_loaded = false, sp_uv_loaded = false;
+    bool has_skip_int_sad = false;
     uint8_t sp[384];
-    unsigned skip_y_sse = 0, skip_tot_sse = 0;
+    unsigned skip_y_sse = 0, skip_tot_sse = 0, skip_int_sad = 0;
+    const bool skip_int_y = ((skip_x | skip_y) & 3) == 0;
+    const bool skip_int_uv = ((skip_x | skip_y) & 7) == 0;
     if (skip_x >= -64 && skip_x <= 64 && skip_y >= -64 && skip_y <= 64) {
-        inter_predict_luma_qpel(sp, ref, skip_x, skip_y);
-        skip_y_sse = fast_sse_u8(w.source, sp, 256);
+        if (skip_int_y) {
+            const uint8_t *ry = ref.y + (skip_y >> 2) * ref.y_stride + (skip_x >> 2);
+            skip_y_sse = sse_sad_16x16_strided(w.source, ry, ref.y_stride, skip_int_sad);
+            has_skip_int_sad = true;
+        } else {
+            inter_predict_luma_qpel(sp, ref, skip_x, skip_y);
+            skip_y_sse = fast_sse_u8(w.source, sp, 256);
+            sp_y_loaded = true;
+        }
         have_skip_y = true;
         if (skip_y_sse <= lambda * 28u) {
-            inter_predict_chroma(sp + 256, ref.u, ref.uv_stride, skip_x, skip_y);
-            inter_predict_chroma(sp + 320, ref.v, ref.uv_stride, skip_x, skip_y);
-            skip_tot_sse = skip_y_sse + fast_sse_u8(w.source + 256, sp + 256, 128);
+            if (skip_int_uv) {
+                const int uv_off = (skip_y >> 3) * ref.uv_stride + (skip_x >> 3);
+                skip_tot_sse = skip_y_sse
+                             + sse_plane_8x8_strided(w.source + 256, ref.u + uv_off, ref.uv_stride)
+                             + sse_plane_8x8_strided(w.source + 320, ref.v + uv_off, ref.uv_stride);
+            } else {
+                inter_predict_chroma(sp + 256, ref.u, ref.uv_stride, skip_x, skip_y);
+                inter_predict_chroma(sp + 320, ref.v, ref.uv_stride, skip_x, skip_y);
+                skip_tot_sse = skip_y_sse + fast_sse_u8(w.source + 256, sp + 256, 128);
+                sp_uv_loaded = true;
+            }
             have_skip_tot = true;
             if (skip_tot_sse <= lambda * 36u) {
-                out.mb_kind = mb_pskip;
-                out.motion = make_motion_uniform(skip_x, skip_y, 1);
-                out.mvd_x = out.mvd_y = out.mvd2_x = out.mvd2_y = 0;
-                out.luma_cbp = 0; out.chroma_cbp = 0;
-                __builtin_memset(out.nz, 0, 24);
-                __builtin_memcpy(out.pixels, sp, 384);
+                commit_pskip(out, ref, skip_x, skip_y, sp, sp_y_loaded, sp_uv_loaded, nullptr);
                 store_edges(out);
                 return;
             }
@@ -2554,7 +2585,7 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
     int best_qx = 0, best_qy = 0;
     unsigned inter_sad_y = 0;
     search_qpel_mv(w, ref, mvp_x, mvp_y, qp, math, best_qx, best_qy, &inter_sad_y, mv_a, mv_b, mv_c, hint,
-                   have_skip_y ? sp : nullptr, skip_x, skip_y);
+                   sp_y_loaded ? sp : nullptr, skip_x, skip_y, has_skip_int_sad, skip_int_sad);
 
     // Candidate 1: P_L0_16x16 with quarter-pel MV (luma already in w.prediction!)
     encode_inter_candidate(w, out, ref, best_qx, best_qy, mvp_x, mvp_y, qp, math, true);
@@ -2562,33 +2593,38 @@ inline void analyze_p(Pixels &w, Record &out, const RefView &ref,
 
     // Candidate 2: Implicit P_Skip reusing cached luma/chroma skip prediction (zero duplicate MC!)
     bool skip_ok = false;
-    const uint8_t *skip_src = sp;
+    bool use_wpred = false;
     unsigned rd_skip = 0xffffffffu;
     if (best_qx == skip_x && best_qy == skip_y) {
-        skip_src = w.prediction;
+        use_wpred = true;
         rd_skip = fast_sse_u8(w.source, w.prediction, 384) + lambda;
         skip_ok = true;
     } else if (have_skip_tot) {
         rd_skip = skip_tot_sse + lambda;
         skip_ok = true;
     } else if (have_skip_y && skip_y_sse + lambda <= best_rd) {
-        inter_predict_chroma(sp + 256, ref.u, ref.uv_stride, skip_x, skip_y);
-        const unsigned skip_yu = skip_y_sse + fast_sse_u8(w.source + 256, sp + 256, 64);
-        if (skip_yu + lambda <= best_rd) {
-            inter_predict_chroma(sp + 320, ref.v, ref.uv_stride, skip_x, skip_y);
-            rd_skip = skip_yu + fast_sse_u8(w.source + 320, sp + 320, 64) + lambda;
-            skip_ok = true;
+        if (skip_int_uv) {
+            const int uv_off = (skip_y >> 3) * ref.uv_stride + (skip_x >> 3);
+            const unsigned skip_yu = skip_y_sse + sse_plane_8x8_strided(w.source + 256, ref.u + uv_off, ref.uv_stride);
+            if (skip_yu + lambda <= best_rd) {
+                rd_skip = skip_yu + sse_plane_8x8_strided(w.source + 320, ref.v + uv_off, ref.uv_stride) + lambda;
+                skip_ok = true;
+            }
+        } else {
+            inter_predict_chroma(sp + 256, ref.u, ref.uv_stride, skip_x, skip_y);
+            const unsigned skip_yu = skip_y_sse + fast_sse_u8(w.source + 256, sp + 256, 64);
+            if (skip_yu + lambda <= best_rd) {
+                inter_predict_chroma(sp + 320, ref.v, ref.uv_stride, skip_x, skip_y);
+                rd_skip = skip_yu + fast_sse_u8(w.source + 320, sp + 320, 64) + lambda;
+                sp_uv_loaded = true;
+                skip_ok = true;
+            }
         }
     }
     if (skip_ok && rd_skip <= best_rd) {
         best_rd = rd_skip;
-        out.mb_kind = mb_pskip;
-        out.motion = make_motion_uniform(skip_x, skip_y, 1);
-        out.mvd_x = out.mvd_y = out.mvd2_x = out.mvd2_y = 0;
-        out.luma_cbp = 0;
-        out.chroma_cbp = 0;
-        __builtin_memset(out.nz, 0, 24);
-        __builtin_memcpy(out.pixels, skip_src, 384);
+        commit_pskip(out, ref, skip_x, skip_y, sp, sp_y_loaded, sp_uv_loaded,
+                     use_wpred ? w.prediction : nullptr);
     }
 
     // Candidate 2b: P_L0_L0_16x8 and P_L0_L0_8x16 sub-MB partitions (outlined cold path)

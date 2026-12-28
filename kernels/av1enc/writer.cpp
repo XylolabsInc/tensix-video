@@ -238,7 +238,9 @@ static __attribute__((noinline, optimize("O2"))) void run_worker_writer() {
                             __builtin_memcpy(ws->strip_u[y] + 32u, &rec->recon_u[y * 32u], 32u);
                             __builtin_memcpy(ws->strip_v[y], &ws->prev_v[y * 32u], 32u);
                             __builtin_memcpy(ws->strip_v[y] + 32u, &rec->recon_v[y * 32u], 32u);
-                            fence_memory();
+                        }
+                        fence_memory();
+                        for (uint32_t y = 0u; y < 32u && sby * 32u + y < ch; ++y) {
                             uint32_t py = sby * 32u + y;
                             write_dram_bytes(unfilt_acc, u_off + py * uv_stride + col_off, ws->strip_u[y], DMA_ALIGN);
                             write_dram_bytes(unfilt_acc, v_off + py * uv_stride + col_off, ws->strip_v[y], DMA_ALIGN);
@@ -250,7 +252,9 @@ static __attribute__((noinline, optimize("O2"))) void run_worker_writer() {
                             __builtin_memset(ws->strip_u[y] + 32u, 0, 32u);
                             __builtin_memcpy(ws->strip_v[y], &rec->recon_v[y * 32u], 32u);
                             __builtin_memset(ws->strip_v[y] + 32u, 0, 32u);
-                            fence_memory();
+                        }
+                        fence_memory();
+                        for (uint32_t y = 0u; y < 32u && sby * 32u + y < ch; ++y) {
                             uint32_t py = sby * 32u + y;
                             write_dram_bytes(unfilt_acc, u_off + py * uv_stride + col_off, ws->strip_u[y], DMA_ALIGN);
                             write_dram_bytes(unfilt_acc, v_off + py * uv_stride + col_off, ws->strip_v[y], DMA_ALIGN);

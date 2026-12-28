@@ -5,17 +5,19 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 import pytest
 import ttnn
 
 from tensix_video import AV1Decoder, AV1Encoder, VP9DecoderStreamed, VP9Encoder
-from tensix_video.av1_encoder import ivf_frame as av1_ivf_frame, ivf_header as av1_ivf_header
-from tensix_video.vp9_encoder import ivf_frame as vp9_ivf_frame, ivf_header as vp9_ivf_header
+from tensix_video.av1_encoder import ivf_frame as av1_ivf_frame
+from tensix_video.av1_encoder import ivf_header as av1_ivf_header
+from tensix_video.vp9_encoder import ivf_frame as vp9_ivf_frame
+from tensix_video.vp9_encoder import ivf_header as vp9_ivf_header
 
 
 def _make_i420_sequence(width: int, height: int, count: int) -> list[bytes]:
@@ -154,3 +156,24 @@ def test_av1_decoder_multi_core_bit_exact(device, av1_encoded):
         assert hashlib.md5(dec_f.i420).hexdigest() == hashlib.md5(ref_f).hexdigest(), (
             f"AV1 multi-core decoder frame {idx} mismatch vs FFmpeg"
         )
+
+
+@pytest.mark.parametrize("codec", ["av1", "vp9"])
+def test_encoder_long_clip_bit_exact(device, codec):
+    """The last frame of this clip has a 32x32 block whose skip and split costs are equal in AV1."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg not found on PATH")
+    width, height, count = 640, 352, 24
+    source = f"testsrc2=size={width}x{height}:rate=30"
+    cmd = [ffmpeg, "-v", "error", "-f", "lavfi", "-i", source, "-frames:v", str(count), "-pix_fmt", "yuv420p"]
+    raw = subprocess.run([*cmd, "-f", "rawvideo", "-"], check=True, capture_output=True).stdout
+    size = width * height * 3 // 2
+    encoder, header, frame = (
+        (AV1Encoder, av1_ivf_header, av1_ivf_frame) if codec == "av1" else (VP9Encoder, vp9_ivf_header, vp9_ivf_frame)
+    )
+    with encoder(width, height, device=device, base_q_idx=96, gop=32, reconstruction=True) as enc:
+        out = [enc.encode(raw[i * size : (i + 1) * size]) for i in range(count)]
+    ivf = header(width, height, 30, 1, count) + b"".join(frame(f.payload, i) for i, f in enumerate(out))
+    for i, (got, ref) in enumerate(zip(out, _ffmpeg_decode_ivf(ivf, codec, width, height, count))):
+        assert got.reconstruction == ref, f"{codec} frame {i} differs from FFmpeg"

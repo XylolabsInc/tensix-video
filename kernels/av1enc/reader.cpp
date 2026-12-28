@@ -1425,7 +1425,8 @@ static __attribute__((noinline, AV1_WRAP_OPT)) void encode_sb_v3(
                 else { commit_b16(rec, &ws->nb, br, bc, &ws->u.enc.c16); q32_split += ws->u.enc.c16.cost; }
                 if (fit32 && q32_split >= c32) { q32_abort = true; break; }
             }
-            if (fit32 && c32 < q32_split) {
+            // An aborted split has 16x16 blocks that were never written, so the 32x32 block must be taken, also at equal cost.
+            if (q32_abort) {
                 commit_big_skip(ws, rec, qx * 32, qy * 32, AV1V3_B32, &ws->u.enc.info32);
                 sb_split += c32;
             } else {

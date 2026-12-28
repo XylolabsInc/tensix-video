@@ -1521,7 +1521,8 @@ static __attribute__((noinline, VP9_HOT_OPT)) void encode_sb_v3(
                         if (fit32 && q32_split >= ws->u.enc.c32.cost) { q32_abort = true; break; }
                     }
                 }
-                if (fit32 && ws->u.enc.c32.cost < q32_split) {
+                // An aborted split has 16x16 blocks that were never written, so the 32x32 block must be taken, also at equal cost.
+                if (q32_abort) {
                     commit_skip_large_v3(ws, rec, qx * 4u, qy * 4u, VP9V3_B32, ws->u.enc.c32.mode, ws->u.enc.c32.mv);
                     sb_split_cost += ws->u.enc.c32.cost;
                 } else {

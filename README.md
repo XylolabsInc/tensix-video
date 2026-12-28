@@ -35,7 +35,7 @@ These steps are for Ubuntu on x86-64. They install the package with [uv](https:/
 sudo apt update && sudo apt install -y build-essential curl ffmpeg git
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.2.0 --depth 1 https://github.com/XylolabsInc/tensix-video.git
+git clone --branch v0.2.1 --depth 1 https://github.com/XylolabsInc/tensix-video.git
 cd tensix-video
 uv venv --python 3.12 .venv
 ./scripts/install.sh --with-lib --prefix "$HOME/.local"
